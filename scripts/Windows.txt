@@ -1,0 +1,11 @@
+Folio CSV para Windows x64
+
+1. Extrae la carpeta completa en una ubicación de tu usuario.
+2. Mantén juntos Folio CSV.exe y WebView2Loader.dll.
+3. Ejecuta Folio CSV.exe. No hace falta instalar Folio ni ejecutarlo como administrador.
+
+Se necesita el runtime de Microsoft Edge WebView2. El archivo DLL incluido es su cargador.
+La aplicación está sin firmar. Windows o la política de tu organización pueden restringir su ejecución.
+
+Puedes arrastrar archivos a la ventana o usar Ctrl + O. Pulsa Ctrl + Mayús + F para combinar filtros.
+Haz doble clic para modificar un valor. Usa Ctrl + S para guardar los cambios en una copia UTF-8.

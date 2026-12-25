@@ -1,0 +1,1068 @@
+import React, { useEffect, useRef, useState } from 'react'
+import { createRoot } from 'react-dom/client'
+import { invoke, isTauri } from '@tauri-apps/api/core'
+import { getCurrentWindow } from '@tauri-apps/api/window'
+import { listen } from '@tauri-apps/api/event'
+import {
+  PanelLeft,
+  FolderOpen,
+  Plus,
+  ChevronDown,
+  FileSpreadsheet,
+  FileUp,
+  Bookmark,
+  Settings2,
+  Keyboard,
+  Search,
+  Undo2,
+  Redo2,
+  ListFilter,
+  ArrowDownUp,
+  Columns3,
+  Rows3,
+  X,
+  Table2,
+  HardDrive,
+  Check,
+  ArrowUpFromLine,
+  CornerDownRight,
+  LocateFixed,
+  AlertTriangle,
+  LoaderCircle,
+  Trash2,
+  ArrowRight,
+  Ellipsis,
+  BookmarkPlus,
+  CaseSensitive,
+  FileDown,
+  SlidersHorizontal,
+  CheckCircle2,
+} from 'lucide-react'
+import {
+  clean,
+  request,
+  sizeText,
+  n,
+  mod,
+  mac,
+  persist,
+  persisted,
+  formats,
+  defaultFormat,
+  demoViews,
+  hasFilters,
+  keyFor,
+  ops,
+  type Doc,
+  type Format,
+  type Info,
+  type Status,
+  type Sort,
+  type View,
+  type Query,
+  type QueryTiming,
+  type Prefs,
+} from './model'
+import {
+  Dialog,
+  Filters,
+  ImportDialog,
+  NameDialog,
+  Preferences,
+  SaveDialog,
+  Shortcuts,
+  SortDialog,
+  ColIcon,
+} from './controls'
+import { Grid, type GridApi } from './Grid'
+import { QueryTime } from './QueryTime'
+import '@fontsource-variable/inter/index.css'
+import './styles.css'
+
+type Modal = 'filters' | 'sort' | 'settings' | 'shortcuts' | 'save' | 'name' | 'goto' | 'format' | 'rename'
+type Menu = 'columns' | 'density' | 'view' | 'file'
+type Notice = { message: string; error?: boolean }
+type Task = { label: string; total: number; queryStartedAt?: number }
+type Confirmation = { title: string; body: string; action: string; accept: () => void }
+const viewColors = ['#da953e', '#5486cf', '#9a72c5', '#22a78c', '#e07186']
+const initPrefs: Prefs = { density: 'normal', sample: true, theme: 'light' }
+const native = isTauri()
+function App() {
+  const [docs, setDocs] = useState<Doc[]>([])
+  const [active, setActive] = useState<number>()
+  const doc = docs.find((d) => d.id === active)
+  const info = doc?.info,
+    status = info?.status
+  const [prefs, setPrefs] = useState(() => persisted('prefs', initPrefs))
+  const [collapsed, setCollapsed] = useState(() => persisted('collapsed', false))
+  const [menu, setMenu] = useState<Menu | null>(null)
+  const [modal, setModal] = useState<Modal | null>(null)
+  const [viewIndex, setViewIndex] = useState(0)
+  const [filterColumn, setFilterColumn] = useState<number>()
+  const [drag, setDrag] = useState(false)
+  const [confirm, ask] = useState<Confirmation | null>(null)
+  const [notice, notify] = useState<Notice | null>(null)
+  const [opening, isOpening] = useState(0)
+  const [tasks, setTasks] = useState<Record<number, Task | undefined>>({})
+  const [position, setPosition] = useState(1)
+  const [search, setSearch] = useState('')
+  const [columnSearch, setColumnSearch] = useState('')
+  const [jump, setJump] = useState('')
+  const [pendingSearch, setPendingSearch] = useState(false)
+  const searchRef = useRef<HTMLInputElement>(null)
+  const grid = useRef<GridApi>(null)
+  const latest = useRef(docs)
+  latest.current = docs
+  const activeRef = useRef(active)
+  activeRef.current = active
+  const job = useRef<Record<number, number>>({})
+  const loading = useRef(new Set<string>())
+  const task = active ? tasks[active] : undefined
+  const busy = !!task || !status?.ready || !!status.error
+  const rules = doc?.query.groups.flatMap((g) => g.rules) ?? []
+  const hasView = !!doc && (hasFilters(doc.query) || !!doc.sort)
+  const close = () => setModal(null)
+  const error = (message: unknown) => notify({ message: String(message), error: true })
+  const patch = (id: number, p: Partial<Doc> | ((d: Doc) => Partial<Doc>)) =>
+    setDocs((all) => all.map((d) => (d.id === id ? { ...d, ...(typeof p === 'function' ? p(d) : p) } : d)))
+  const update = (p: Partial<Doc>) => {
+    if (doc) patch(doc.id, p)
+  }
+  const updateStatus = (id: number, status: Status) => patch(id, (d) => ({ info: { ...d.info, status } }))
+  function switchTo(d: Doc) {
+    setActive(d.id)
+    setSearch(d.query.search)
+    setPendingSearch(false)
+    setMenu(null)
+    close()
+  }
+  function dismiss(id: number) {
+    const all = latest.current.filter((d) => d.id !== id)
+    if (activeRef.current === id) {
+      if (all.length) switchTo(all[all.length - 1])
+      else {
+        setActive(undefined)
+        setSearch('')
+      }
+    }
+    setDocs((a) => a.filter((d) => d.id !== id))
+    request('close', { id }).catch(error)
+  }
+  function confirmClose(d: Doc, accept: () => void) {
+    if (!d.info.status.changes || d.saved === d.info.status.revision) {
+      accept()
+      return
+    }
+    ask({
+      title: '¿Descartar los cambios?',
+      body: 'Hay ediciones sin guardar en ' + d.info.name + '. Guarda una copia si quieres conservarlas.',
+      action: 'Descartar',
+      accept,
+    })
+  }
+  async function open(path: string | null, format: Format = defaultFormat, replaces?: number) {
+    const found = latest.current.find((d) => d.info.path === path)
+    if (found && !replaces) {
+      switchTo(found)
+      return
+    }
+    const key = path ?? '$sample'
+    if (loading.current.has(key)) return
+    loading.current.add(key)
+    isOpening((v) => v + 1)
+    try {
+      const { id, info } = await request<{ id: number; info: Info }>('open', { path, format })
+      const views = persisted<View[]>(keyFor(info), info.path ? [] : demoViews)
+      const d: Doc = { id, info, query: clean(), sort: null, views, hidden: [], widths: {}, saved: -1 }
+      setDocs((a) => [...a.filter((x) => x.id !== replaces), d])
+      switchTo(d)
+      if (replaces) await request('close', { id: replaces })
+    } catch (e) {
+      error(e)
+    } finally {
+      isOpening((v) => v - 1)
+      loading.current.delete(key)
+    }
+  }
+  async function pick() {
+    if (!native) {
+      error('Abre Folio CSV en la aplicación de escritorio para seleccionar archivos.')
+      return
+    }
+    try {
+      for (const path of await invoke<string[]>('pick')) await open(path)
+    } catch (e) {
+      error(e)
+    }
+  }
+  function quitNow() {
+    if (latest.current.some((d) => d.info.status.changes && d.saved !== d.info.status.revision))
+      ask({
+        title: '¿Salir de Folio?',
+        body: 'Algunos archivos tienen cambios sin guardar. Si sales, esas ediciones se perderán.',
+        action: 'Salir sin guardar',
+        accept: () => {
+          void invoke('quit')
+        },
+      })
+    else void invoke('quit')
+  }
+  useEffect(() => {
+    let stopped = false
+    const off: Promise<() => void>[] = []
+    async function load(initial = false) {
+      const paths = await invoke<string[]>('pending')
+      if (stopped) return
+      if (!paths.length && initial && prefs.sample) await open(null)
+      for (const path of paths) await open(path)
+    }
+    if (native) {
+      const w = getCurrentWindow()
+      off.push(
+        w.onDragDropEvent((e) => {
+          const p = e.payload
+          setDrag(p.type === 'enter' || p.type === 'over')
+          if (p.type === 'drop') p.paths.forEach((p) => void open(p))
+        }),
+        w.onCloseRequested((e) => {
+          e.preventDefault()
+          quitNow()
+        }),
+        listen('open-files', () => void load()),
+        listen('confirm-quit', quitNow),
+      )
+      void load(true)
+        .catch(error)
+        .finally(() => w.show())
+    } else if (prefs.sample && '__TAURI_INTERNALS__' in window) void open(null)
+    return () => {
+      stopped = true
+      off.forEach((p) => p.then((f) => f()))
+    }
+  }, [])
+  useEffect(() => {
+    if (native) void getCurrentWindow().setTitle(info ? info.name + ' — Folio CSV' : 'Folio CSV')
+  }, [info?.name])
+  useEffect(() => {
+    persist('prefs', prefs)
+    const media = matchMedia('(prefers-color-scheme: dark)')
+    function setTheme() {
+      document.documentElement.dataset.theme =
+        prefs.theme === 'system' ? (media.matches ? 'dark' : 'light') : prefs.theme
+    }
+    setTheme()
+    media.addEventListener('change', setTheme)
+    return () => media.removeEventListener('change', setTheme)
+  }, [prefs])
+  useEffect(() => {
+    persist('collapsed', collapsed)
+  }, [collapsed])
+  useEffect(() => {
+    if (!notice || notice.error) return
+    const timer = setTimeout(() => notify(null), 3800)
+    return () => clearTimeout(timer)
+  }, [notice])
+  useEffect(() => {
+    if (!menu) return
+    const hide = (e: PointerEvent) => {
+      if (!(e.target as Element).closest('.popup,.poptrigger')) setMenu(null)
+    }
+    window.addEventListener('pointerdown', hide)
+    return () => window.removeEventListener('pointerdown', hide)
+  }, [menu])
+  const watch = docs
+    .filter((d) => (!d.info.status.ready && !d.info.status.error) || tasks[d.id])
+    .map((d) => d.id)
+    .join(',')
+  useEffect(() => {
+    if (!watch) return
+    let stale = false
+    async function poll() {
+      for (const id of watch.split(',').map(Number)) {
+        try {
+          const s = await request<Status>('status', { id })
+          if (stale) return
+          const d = latest.current.find((d) => d.id === id)
+          if (!d) continue
+          if (s.width !== d.info.columns.length && s.ready) {
+            const info = await request<Info>('info', { id })
+            if (!stale) patch(id, { info })
+          } else if (!d.info.status.ready || s.revision === d.info.status.revision) updateStatus(id, s)
+        } catch {
+          /* Closing an active tab also stops its status requests. */
+        }
+      }
+    }
+    void poll()
+    const t = setInterval(poll, 180)
+    return () => {
+      stale = true
+      clearInterval(t)
+    }
+  }, [watch])
+  function startTask(id: number, label: string, total: number, queryStartedAt?: number) {
+    const number = (job.current[id] ?? 0) + 1
+    job.current[id] = number
+    patch(id, (cur) => ({ info: { ...cur.info, status: { ...cur.info.status, work: 0 } } }))
+    setTasks((a) => ({ ...a, [id]: { label, total, queryStartedAt } }))
+    return number
+  }
+  function finishTask(id: number, number: number) {
+    if (job.current[id] === number) setTasks((a) => ({ ...a, [id]: undefined }))
+  }
+  async function run(d: Doc, q: Query, sort: Sort | null) {
+    const { id } = d
+    if (!d.info.status.ready) {
+      error('El archivo aún se está leyendo.')
+      return
+    }
+    const filtered = hasFilters(q)
+    const label: QueryTiming['label'] = filtered ? (sort ? 'Filtro y orden' : 'Filtro') : 'Orden'
+    const activity = filtered
+      ? sort
+        ? 'Filtrando y ordenando'
+        : 'Filtrando'
+      : sort
+        ? 'Ordenando'
+        : 'Restableciendo'
+    const startedAt = filtered || sort ? performance.now() : undefined
+    const ticket = startTask(id, activity, d.info.status.total, startedAt)
+    try {
+      const status = await request<Status>('query', { id, query: q, sort })
+      if (job.current[id] !== ticket) return
+      const timing =
+        startedAt === undefined
+          ? undefined
+          : { label, elapsedMs: performance.now() - startedAt, execution: status.execution }
+      patch(id, (cur) => ({
+        query: q,
+        sort,
+        timing,
+        info: { ...cur.info, status },
+        saved: cur.saved === cur.info.status.revision ? status.revision : cur.saved,
+      }))
+      if (activeRef.current === id) grid.current?.go(0)
+    } catch (e) {
+      if (job.current[id] === ticket) {
+        if (!String(e).includes('cancelada')) error(e)
+        if (activeRef.current === id) setSearch(d.query.search)
+      }
+    } finally {
+      finishTask(id, ticket)
+    }
+  }
+  function apply(q: Query, sort = doc?.sort ?? null) {
+    if (!doc) return
+    setPendingSearch(false)
+    setMenu(null)
+    setSearch(q.search)
+    void run(doc, q, sort)
+  }
+  useEffect(() => {
+    if (!doc || !pendingSearch || !doc.info.status.ready) return
+    const t = setTimeout(() => {
+      setPendingSearch(false)
+      void run(doc, { ...doc.query, search }, doc.sort)
+    }, 260)
+    return () => clearTimeout(t)
+  }, [search, active, pendingSearch, doc?.info.status.ready])
+  async function change(action: 'edit' | 'history', params: object) {
+    if (!doc || task) return
+    const { id } = doc
+    try {
+      const status = await request<Status>(action, { id, ...params })
+      updateStatus(id, status)
+    } catch (e) {
+      error(e)
+    }
+  }
+  async function save(filtered: boolean) {
+    if (!doc || busy) return
+    const { id, info } = doc
+    const ticket = startTask(id, 'Guardando', filtered ? info.status.count : info.status.total)
+    try {
+      const name =
+        info.name.replace(/\.[^.]*$/, '') +
+        (filtered ? '-vista' : '-copia') +
+        (info.format.separator === '\t' ? '.tsv' : '.csv')
+      const path = await invoke<string | null>('export', { id, name, filtered })
+      if (path) {
+        if (!filtered || info.status.total === info.status.count) patch(id, { saved: info.status.revision })
+        notify({ message: 'Copia guardada en ' + path })
+      }
+    } catch (e) {
+      if (!String(e).includes('cancelada')) error(e)
+    } finally {
+      finishTask(id, ticket)
+    }
+  }
+  function setViews(views: View[]) {
+    if (doc) {
+      persist(keyFor(doc.info), views)
+      update({ views })
+    }
+  }
+  function show(m: Modal) {
+    setFilterColumn(undefined)
+    setMenu(null)
+    setModal(m)
+  }
+  function toggle(m: Menu) {
+    setColumnSearch('')
+    setMenu(menu === m ? null : m)
+  }
+  useEffect(() => {
+    function key(e: KeyboardEvent) {
+      if (confirm || modal) return
+      if (e.key === 'Escape') {
+        setMenu(null)
+        return
+      }
+      if (!e.metaKey && !e.ctrlKey) return
+      const k = e.key.toLowerCase(),
+        text = (e.target as Element)?.matches('input, textarea')
+      if (k === 'o') {
+        e.preventDefault()
+        void pick()
+      } else if (k === 'f' && doc) {
+        e.preventDefault()
+        if (e.shiftKey && !busy) show('filters')
+        else {
+          searchRef.current?.focus()
+          searchRef.current?.select()
+        }
+      } else if (k === 'g' && doc && doc.info.status.count) {
+        e.preventDefault()
+        setJump('')
+        show('goto')
+      } else if (k === 's' && !busy) {
+        e.preventDefault()
+        show('save')
+      } else if (!text && (k === 'z' || k === 'y') && doc && !task) {
+        e.preventDefault()
+        void change('history', { redo: e.shiftKey || k === 'y' })
+      } else if (k === ',') {
+        e.preventDefault()
+        show('settings')
+      }
+    }
+    window.addEventListener('keydown', key)
+    return () => window.removeEventListener('keydown', key)
+  })
+  const color = active ? viewColors[viewIndex % viewColors.length] : ''
+  const progress = task ? Math.min(1, (status?.work ?? 0) / Math.max(1, task.total)) : (status?.progress ?? 0)
+  const separator = info?.format.separator ?? ','
+  const isMac = mac && native
+  const menuView = doc?.views[viewIndex]
+  return (
+    <div className={'app' + (collapsed ? ' collapsed' : '') + (isMac ? ' mac' : '')}>
+      <aside>
+        <div className="dragbar" data-tauri-drag-region="">
+          <button className="icon panelbtn" title="Ocultar panel lateral" onClick={() => setCollapsed(true)}>
+            <PanelLeft />
+          </button>
+        </div>
+        <div className="brand" data-tauri-drag-region="">
+          <img src="/folio.svg" alt="" />
+          Folio<span>CSV</span>
+        </div>
+        <button className="open btn primary" onClick={pick}>
+          <FolderOpen />
+          Abrir archivo<kbd>{mod} O</kbd>
+        </button>
+        <div className="sidescroll">
+          <section>
+            <div className="sidehead">
+              Archivos abiertos<span>{docs.length}</span>
+            </div>
+            {docs.map((d) => (
+              <div key={d.id} className={'sideitem file' + (d.id === active ? ' current' : '')}>
+                <button
+                  className="sideentry"
+                  title={d.info.path ?? 'Archivo de ejemplo'}
+                  onClick={() => switchTo(d)}
+                >
+                  <FileSpreadsheet />
+                  <span className="ellipsis">{d.info.name}</span>
+                  {!!d.info.status.changes && d.saved !== d.info.status.revision && <i className="dot" />}
+                </button>
+                <button
+                  className="tiny"
+                  title={'Cerrar ' + d.info.name}
+                  onClick={() => confirmClose(d, () => dismiss(d.id))}
+                >
+                  <X />
+                </button>
+              </div>
+            ))}
+            {!docs.length && <p className="sidehint">Sin archivos abiertos</p>}
+          </section>
+          {doc && (
+            <section>
+              <div className="sidehead">
+                Vistas guardadas
+                <button className="tiny" title="Guardar vista" onClick={() => show('name')}>
+                  <Plus />
+                </button>
+              </div>
+              <div className={'sideitem' + (!hasView ? ' chosen' : '')}>
+                <button className="sideentry" disabled={busy} onClick={() => apply(clean(), null)}>
+                  <Table2 />
+                  Todas las filas
+                </button>
+              </div>
+              {doc.views.map((v, i) => (
+                <div
+                  className={
+                    'sideitem' +
+                    (JSON.stringify([v.query, v.sort]) === JSON.stringify([doc.query, doc.sort])
+                      ? ' chosen'
+                      : '')
+                  }
+                  key={i}
+                >
+                  <button
+                    className="sideentry"
+                    disabled={busy}
+                    title={v.name}
+                    onClick={() => apply(v.query, v.sort)}
+                  >
+                    <Bookmark style={{ color: viewColors[i % viewColors.length] }} fill="currentColor" />
+                    <span className="ellipsis">{v.name}</span>
+                  </button>
+                  <button
+                    title={'Opciones de ' + v.name}
+                    className="tiny poptrigger"
+                    onClick={() => {
+                      setViewIndex(i)
+                      toggle('view')
+                    }}
+                  >
+                    <Ellipsis />
+                  </button>
+                  {menu === 'view' && viewIndex === i && (
+                    <div className="popup viewmenu" onClick={() => setMenu(null)}>
+                      <button onClick={() => show('rename')}>
+                        <Bookmark style={{ color }} />
+                        Renombrar
+                      </button>
+                      <button
+                        onClick={() =>
+                          ask({
+                            title: '¿Eliminar vista?',
+                            body: v.name,
+                            action: 'Eliminar',
+                            accept: () => setViews(doc.views.filter((_, idx) => idx !== i)),
+                          })
+                        }
+                      >
+                        <Trash2 />
+                        Eliminar vista
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ))}
+              {doc.views.length === 0 && (
+                <button className="saveview" onClick={() => show('name')}>
+                  <BookmarkPlus />
+                  Guardar vista actual
+                </button>
+              )}
+            </section>
+          )}
+        </div>
+        <div className="sidebottom">
+          <button onClick={() => show('shortcuts')}>
+            <Keyboard />
+            Atajos de teclado
+          </button>
+          <button onClick={() => show('settings')}>
+            <Settings2 />
+            Preferencias
+          </button>
+        </div>
+      </aside>
+      <main>
+        {collapsed && (
+          <div className="collapsedbar" data-tauri-drag-region="">
+            <button title="Mostrar panel lateral" className="icon" onClick={() => setCollapsed(false)}>
+              <PanelLeft />
+            </button>
+            <button className="link" onClick={pick}>
+              <FolderOpen />
+              Abrir archivo
+            </button>
+          </div>
+        )}
+        {doc && info && status ? (
+          <>
+            <div className="dochead" data-tauri-drag-region="">
+              <div className="titleblock" data-tauri-drag-region="">
+                <div className="filename" data-tauri-drag-region="">
+                  <h1 title={info.path ?? info.name} className="ellipsis">
+                    {info.name}
+                  </h1>
+                  {!info.path && <span className="sample">Ejemplo</span>}
+                  {!!status.changes && (
+                    <span className="changedlabel">
+                      {doc.saved === status.revision
+                        ? 'Copia guardada'
+                        : n(status.changes) + (status.changes === 1 ? ' cambio' : ' cambios')}
+                    </span>
+                  )}
+                </div>
+                <div className="subline" data-tauri-drag-region="">
+                  {n(status.total)} filas
+                  <i />
+                  {n(info.columns.length)} columnas
+                  <i />
+                  {sizeText(info.size)}
+                </div>
+              </div>
+              <div className="headtools">
+                <button
+                  className="icon"
+                  disabled={!status.undo || !!task}
+                  title={'Deshacer (' + mod + ' Z)'}
+                  onClick={() => change('history', { redo: false })}
+                >
+                  <Undo2 />
+                </button>
+                <button
+                  className="icon"
+                  disabled={!status.redo || !!task}
+                  title="Rehacer"
+                  onClick={() => change('history', { redo: true })}
+                >
+                  <Redo2 />
+                </button>
+                <em />
+                <button className="btn export" disabled={busy} onClick={() => show('save')}>
+                  <ArrowUpFromLine />
+                  Guardar como
+                </button>
+                <button
+                  className="icon poptrigger"
+                  title="Opciones de archivo"
+                  onClick={() => toggle('file')}
+                >
+                  <Ellipsis />
+                </button>
+                {menu === 'file' && (
+                  <div className="popup filemenu" onClick={() => setMenu(null)}>
+                    <button onClick={() => show('format')} disabled={!!task}>
+                      <SlidersHorizontal />
+                      Opciones de lectura
+                    </button>
+                    <button disabled={busy} onClick={() => save(true)}>
+                      <FileDown />
+                      Exportar vista en CSV
+                    </button>
+                    <hr />
+                    <button onClick={() => confirmClose(doc, () => dismiss(doc.id))}>
+                      <X />
+                      Cerrar archivo
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+            <div className="toolbar">
+              <div className="searchbox">
+                <Search />
+                <input
+                  placeholder="Buscar en la tabla…"
+                  aria-label="Buscar en la tabla"
+                  ref={searchRef}
+                  value={search}
+                  onChange={(e) => {
+                    setSearch(e.target.value)
+                    setPendingSearch(true)
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      setSearch('')
+                      setPendingSearch(true)
+                      e.currentTarget.blur()
+                    }
+                  }}
+                />
+                {search ? (
+                  <>
+                    <button
+                      title="Distinguir mayúsculas"
+                      className={'tiny' + (doc.query.caseSensitive ? ' on' : '')}
+                      onClick={() => apply({ ...doc.query, caseSensitive: !doc.query.caseSensitive, search })}
+                    >
+                      <CaseSensitive />
+                    </button>
+                    <button
+                      className="tiny"
+                      title="Borrar búsqueda"
+                      onClick={() => apply({ ...doc.query, search: '' })}
+                    >
+                      <X />
+                    </button>
+                  </>
+                ) : (
+                  <kbd>{mod} F</kbd>
+                )}
+              </div>
+              <button
+                className={'btn' + (rules.length ? ' on' : '')}
+                onClick={() => show('filters')}
+                disabled={busy}
+              >
+                <ListFilter />
+                Filtros{rules.length > 0 && <strong>{rules.length}</strong>}
+              </button>
+              <button
+                className={'btn tooltext' + (doc.sort ? ' on' : '')}
+                disabled={busy}
+                title="Ordenar"
+                onClick={() => show('sort')}
+              >
+                <ArrowDownUp />
+                <span>Ordenar</span>
+              </button>
+              <div className="grow" />
+              <button
+                className={'btn poptrigger tooltext' + (menu === 'columns' || doc.hidden.length ? ' on' : '')}
+                title="Columnas"
+                onClick={() => toggle('columns')}
+              >
+                <Columns3 />
+                <span>Columnas</span>
+                {!!doc.hidden.length && <strong>{info.columns.length - doc.hidden.length}</strong>}
+              </button>
+              <button
+                className="btn poptrigger density"
+                title="Altura de filas"
+                onClick={() => toggle('density')}
+              >
+                <Rows3 />
+                <ChevronDown />
+              </button>
+              {menu === 'columns' && (
+                <div className="popup columns">
+                  <div className="pophead">
+                    Columnas visibles
+                    <button className="link" onClick={() => update({ hidden: [] })}>
+                      Todas
+                    </button>
+                  </div>
+                  <input
+                    placeholder="Buscar columna…"
+                    value={columnSearch}
+                    onChange={(e) => setColumnSearch(e.target.value)}
+                  />
+                  <div className="colscroll">
+                    {info.columns.map(
+                      (c, i) =>
+                        c.name.toLowerCase().includes(columnSearch.toLowerCase()) && (
+                          <label key={i} className="check">
+                            <input
+                              type="checkbox"
+                              checked={!doc.hidden.includes(i)}
+                              disabled={
+                                doc.hidden.length === info.columns.length - 1 && !doc.hidden.includes(i)
+                              }
+                              onChange={(e) =>
+                                update({
+                                  hidden: e.target.checked
+                                    ? doc.hidden.filter((v) => v !== i)
+                                    : [...doc.hidden, i],
+                                })
+                              }
+                            />
+                            <ColIcon kind={c.kind} />
+                            <span className="ellipsis">{c.name}</span>
+                          </label>
+                        ),
+                    )}
+                  </div>
+                </div>
+              )}
+              {menu === 'density' && (
+                <div className="popup densitymenu">
+                  <div className="pophead">Altura de las filas</div>
+                  {(['compact', 'normal', 'wide'] as const).map((density, i) => (
+                    <button
+                      key={i}
+                      onClick={() => {
+                        setPrefs({ ...prefs, density })
+                        setMenu(null)
+                      }}
+                    >
+                      {['Compacta', 'Normal', 'Amplia'][i]}
+                      {density === prefs.density && <Check />}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+            {(rules.length > 0 || doc.sort) && (
+              <div className="activebar">
+                {rules.length > 0 && (
+                  <button className="chip" onClick={() => show('filters')}>
+                    <ListFilter />
+                    <span className="ellipsis">
+                      {rules.length === 1
+                        ? [
+                            info.columns[rules[0].column]?.name,
+                            ops[rules[0].op],
+                            rules[0].value,
+                            rules[0].op === 'between' ? ' y ' + rules[0].value2 : '',
+                          ].join(' ')
+                        : rules.length +
+                          ' condiciones en ' +
+                          doc.query.groups.length +
+                          (doc.query.groups.length === 1 ? ' grupo' : ' grupos')}
+                    </span>
+                  </button>
+                )}
+                {doc.sort && (
+                  <button className="chip" onClick={() => show('sort')}>
+                    <ArrowDownUp />
+                    <span className="ellipsis">
+                      {info.columns[doc.sort.column]?.name} · {doc.sort.desc ? 'Descendente' : 'Ascendente'}
+                    </span>
+                  </button>
+                )}
+                <button
+                  className="link"
+                  onClick={() => apply({ ...clean(), search: doc.query.search }, null)}
+                >
+                  Limpiar
+                </button>
+                <span className="grow" />
+                <button className="link" onClick={() => show('name')}>
+                  <BookmarkPlus />
+                  Guardar vista
+                </button>
+              </div>
+            )}
+            {(task || !status.ready || status.error) && (
+              <div className={'workline' + (status.error ? ' error' : '')}>
+                {status.error ? (
+                  <>
+                    <AlertTriangle />
+                    {status.error}
+                    <button className="link" onClick={() => show('format')}>
+                      Opciones de lectura
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <LoaderCircle className="spin" />
+                    {task?.label ?? 'Leyendo archivo'}… {Math.round(progress * 100)} %
+                    <progress value={progress} max={1} />
+                    <button
+                      className="link"
+                      onClick={() =>
+                        task ? request('cancel', { id: doc.id }) : confirmClose(doc, () => dismiss(doc.id))
+                      }
+                    >
+                      Cancelar
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+            <Grid
+              key={doc.id}
+              doc={doc}
+              api={grid}
+              density={prefs.density}
+              busy={!!task || !!status.error}
+              position={setPosition}
+              patch={update}
+              report={error}
+              edit={(row, column, value) => change('edit', { row, column, value })}
+              sort={(s) => apply(doc.query, s)}
+              filter={(column) => {
+                setFilterColumn(column)
+                setModal('filters')
+              }}
+              clear={() => apply(clean(), null)}
+            />
+            <div className="statusbar">
+              <span className="resultcount">
+                <i className={'dot' + (status.error ? ' alert' : '')} />
+                {n(status.count)} {hasFilters(doc.query) ? 'de ' + n(status.total) + ' ' : ''}filas
+              </span>
+              <QueryTime startedAt={task?.queryStartedAt} timing={doc.timing} />
+              <em />
+              <button
+                disabled={!status.count}
+                title={'Ir a fila (' + mod + ' G)'}
+                onClick={() => {
+                  setJump('')
+                  show('goto')
+                }}
+              >
+                <CornerDownRight />
+                Fila {n(position)}
+                <ChevronDown />
+              </button>
+              <span className="grow" />
+              <button title="Cambiar opciones de lectura" disabled={!!task} onClick={() => show('format')}>
+                {info.format.encoding}
+                <span className="separator-info">
+                  <em />
+                  {formats[separator]}
+                  {separator !== '\t' ? ' (' + separator + ')' : ''}
+                </span>
+                <ChevronDown />
+              </button>
+            </div>
+          </>
+        ) : (
+          <div className="empty" data-tauri-drag-region="">
+            <div className="emptylogo">
+              <FileUp />
+            </div>
+            <h1>{opening ? 'Abriendo archivo…' : 'Abre un archivo CSV'}</h1>
+            <p>Arrastra aquí un CSV o TSV para explorar y editar sus datos.</p>
+            <button className="btn primary" onClick={pick}>
+              <FolderOpen />
+              Seleccionar archivo
+            </button>
+            {!opening && (
+              <button className="link" onClick={() => open(null)}>
+                Probar con un ejemplo
+                <ArrowRight />
+              </button>
+            )}
+            <span className="local">
+              <HardDrive />
+              Los datos se procesan en tu equipo.
+            </span>
+          </div>
+        )}
+      </main>
+      {drag && (
+        <div className="drop">
+          <FolderOpen />
+          Suelta los archivos para abrirlos
+        </div>
+      )}
+      {notice && (
+        <div role="alert" className={'toast' + (notice.error ? ' error' : '')}>
+          {notice.error ? <AlertTriangle /> : <CheckCircle2 />}
+          <span>{notice.message}</span>
+          <button aria-label="Cerrar aviso" className="tiny" onClick={() => notify(null)}>
+            <X />
+          </button>
+        </div>
+      )}
+      {doc && info && status && (
+        <>
+          {modal === 'filters' && (
+            <Filters
+              id={doc.id}
+              columns={info.columns}
+              query={doc.query}
+              column={filterColumn}
+              close={close}
+              apply={(q) => apply(q)}
+            />
+          )}
+          {modal === 'sort' && (
+            <SortDialog
+              cols={info.columns}
+              sort={doc.sort}
+              apply={(s) => apply(doc.query, s)}
+              close={close}
+            />
+          )}
+          {modal === 'name' && (
+            <NameDialog
+              close={close}
+              apply={(name) => setViews([...doc.views, { name, query: doc.query, sort: doc.sort }])}
+            />
+          )}
+          {modal === 'rename' && menuView && (
+            <NameDialog
+              close={close}
+              title="Renombrar vista"
+              initial={menuView.name}
+              apply={(name) => setViews(doc.views.map((v, i) => (i === viewIndex ? { ...v, name } : v)))}
+            />
+          )}
+          {modal === 'save' && (
+            <SaveDialog
+              count={n(status.count)}
+              total={n(status.total)}
+              hasView={hasView}
+              close={close}
+              apply={save}
+            />
+          )}
+          {modal === 'format' && (
+            <ImportDialog
+              format={info.format}
+              close={close}
+              apply={(format) => confirmClose(doc, () => open(info.path, format, doc.id))}
+            />
+          )}
+          {modal === 'goto' && (
+            <Dialog title="Ir a una fila" icon={<LocateFixed />} close={close}>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  close()
+                  grid.current?.go(Number(jump) - 1)
+                }}
+              >
+                <div className="modalcontent formstack">
+                  <label>
+                    Posición en la vista actual (1 – {n(status.count)})
+                    <input
+                      data-initial
+                      required
+                      type="number"
+                      min={1}
+                      max={status.count}
+                      value={jump}
+                      onChange={(e) => setJump(e.target.value)}
+                    />
+                  </label>
+                </div>
+                <footer>
+                  <button type="button" className="btn" onClick={close}>
+                    Cancelar
+                  </button>
+                  <button className="btn primary">Ir a la fila</button>
+                </footer>
+              </form>
+            </Dialog>
+          )}
+        </>
+      )}
+      {modal === 'settings' && <Preferences close={close} prefs={prefs} set={setPrefs} />}
+      {modal === 'shortcuts' && <Shortcuts close={close} />}
+      {confirm && (
+        <Dialog title={confirm.title} icon={<AlertTriangle />} close={() => ask(null)}>
+          <div className="modalcontent">{confirm.body}</div>
+          <footer>
+            <button className="btn" data-initial onClick={() => ask(null)}>
+              Cancelar
+            </button>
+            <button
+              className="btn danger"
+              onClick={() => {
+                ask(null)
+                confirm.accept()
+              }}
+            >
+              {confirm.action}
+            </button>
+          </footer>
+        </Dialog>
+      )}
+    </div>
+  )
+}
+createRoot(document.getElementById('root')!).render(<App />)

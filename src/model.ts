@@ -1,0 +1,117 @@
+import { invoke } from '@tauri-apps/api/core'
+export type Format = { separator: string | null; encoding: string | null; noHeader: boolean }
+export type Column = { name: string; kind: 'text' | 'date' | 'number' | 'status'; width: number }
+export type Execution = {
+  mode: 'parallel' | 'sequential' | 'incremental' | 'cache'
+  workers: number
+  candidates: number
+}
+export type Status = {
+  total: number
+  count: number
+  ready: boolean
+  progress: number
+  error: string | null
+  width: number
+  revision: number
+  undo: boolean
+  redo: boolean
+  changes: number
+  work: number
+  execution: Execution | null
+}
+export type Info = {
+  name: string
+  path: string | null
+  size: number
+  format: Format
+  columns: Column[]
+  status: Status
+}
+export type Rule = { column: number; op: string; value: string; value2: string }
+export type Mode = 'all' | 'any'
+export type Group = { mode: Mode; rules: Rule[] }
+export type Query = { search: string; caseSensitive: boolean; groups: Group[]; mode: Mode }
+export type Sort = { column: number; desc: boolean }
+export type View = { name: string; query: Query; sort: Sort | null }
+export type QueryTiming = {
+  label: 'Filtro' | 'Filtro y orden' | 'Orden'
+  elapsedMs: number
+  execution: Execution | null
+}
+export type Doc = {
+  id: number
+  info: Info
+  query: Query
+  sort: Sort | null
+  views: View[]
+  hidden: number[]
+  widths: Record<number, number>
+  saved: number
+  timing?: QueryTiming
+}
+export type Row = { id: number; cells: string[]; changed: number[]; truncated: number[] }
+export type Prefs = {
+  density: 'compact' | 'normal' | 'wide'
+  theme: 'light' | 'dark' | 'system'
+  sample: boolean
+}
+export const clean = (): Query => ({ search: '', caseSensitive: false, mode: 'all', groups: [] })
+export const newRule = (column = 0, op = 'contains', value = ''): Rule => ({ column, op, value, value2: '' })
+export const single = (rule: Rule): Query => ({ ...clean(), groups: [{ mode: 'all', rules: [rule] }] })
+export const hasFilters = (q: Query) => !!(q.search || q.groups.length)
+export const demoViews: View[] = [
+  { name: 'Pendientes', query: single(newRule(7, 'eq', 'Pendiente')), sort: null },
+  { name: 'En tránsito', query: single(newRule(7, 'eq', 'En tránsito')), sort: null },
+  { name: 'Más de 500 €', query: single(newRule(6, 'gt', '500')), sort: { column: 6, desc: true } },
+]
+export const formats: Record<string, string> = {
+  ',': 'Coma',
+  ';': 'Punto y coma',
+  '\t': 'Tabulador',
+  '|': 'Barra vertical',
+}
+export const ops: Record<string, string> = {
+  contains: 'contiene',
+  notContains: 'no contiene',
+  eq: 'es igual a',
+  neq: 'es distinto de',
+  starts: 'empieza por',
+  ends: 'termina en',
+  empty: 'está vacío',
+  notEmpty: 'no está vacío',
+  gt: 'es mayor que',
+  gte: 'es mayor o igual',
+  lt: 'es menor que',
+  lte: 'es menor o igual',
+  between: 'está entre',
+  in: 'es uno de',
+  notIn: 'no es uno de',
+  regex: 'coincide con regex',
+}
+export const request = <T>(action: string, params: object = {}) =>
+  invoke<T>('dispatch', { request: { action, ...params } })
+export const formatNum = new Intl.NumberFormat('es-ES', { useGrouping: true })
+export const n = (v: number) => formatNum.format(v)
+export const sizeText = (bytes: number) => {
+  let i = 0
+  while (bytes >= 1000 && i < 4) {
+    i++
+    bytes /= 1000
+  }
+  return bytes.toLocaleString('es-ES', { maximumFractionDigits: 1 }) + ' ' + ['B', 'KB', 'MB', 'GB', 'TB'][i]
+}
+export const mac = /Mac/.test(navigator.platform)
+export const mod = mac ? '⌘' : 'Ctrl'
+export const persisted = <T>(key: string, fallback: T): T => {
+  try {
+    return JSON.parse(localStorage.getItem('folio:' + key) ?? 'null') ?? fallback
+  } catch {
+    return fallback
+  }
+}
+export const persist = (key: string, value: unknown) =>
+  localStorage.setItem('folio:' + key, JSON.stringify(value))
+export const keyFor = (info: Info) =>
+  'views:' + (info.path ?? 'demo') + ':' + JSON.stringify(info.columns.map((c) => c.name))
+export const defaultFormat: Format = { separator: null, encoding: null, noHeader: false }

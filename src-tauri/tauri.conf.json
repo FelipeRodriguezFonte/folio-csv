@@ -1,0 +1,43 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Folio CSV",
+  "version": "0.1.0",
+  "identifier": "app.folio.csv",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build",
+    "devUrl": "http://localhost:1420",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Folio CSV",
+        "width": 1390,
+        "height": 870,
+        "minWidth": 800,
+        "minHeight": 530,
+        "center": true,
+        "backgroundColor": "#ffffff",
+        "visible": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["app"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "category": "Productivity",
+    "macOS": { "minimumSystemVersion": "11.0" },
+    "fileAssociations": [{ "ext": ["csv", "tsv", "psv"], "name": "Datos delimitados", "role": "Editor" }]
+  }
+}

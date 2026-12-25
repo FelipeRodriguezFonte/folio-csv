@@ -1,0 +1,151 @@
+use crate::{
+    engine::{Document, Format, Result, Sort},
+    filter::Query,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU32, Ordering::Relaxed},
+        Arc, Mutex,
+    },
+};
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum Action {
+    Open {
+        path: Option<PathBuf>,
+        format: Format,
+    },
+    Info {
+        id: u32,
+    },
+    Status {
+        id: u32,
+    },
+    Close {
+        id: u32,
+    },
+    Cancel {
+        id: u32,
+    },
+    Page {
+        id: u32,
+        start: u64,
+        limit: usize,
+        from: usize,
+        to: usize,
+    },
+    Cell {
+        id: u32,
+        row: u64,
+        column: usize,
+    },
+    Edit {
+        id: u32,
+        row: u64,
+        column: usize,
+        value: String,
+    },
+    History {
+        id: u32,
+        redo: bool,
+    },
+    Validate {
+        id: u32,
+        query: Query,
+    },
+    Suggestions {
+        id: u32,
+        column: usize,
+    },
+    Query {
+        id: u32,
+        query: Query,
+        sort: Option<Sort>,
+    },
+}
+#[derive(Default)]
+pub struct Workspace {
+    docs: Mutex<HashMap<u32, Arc<Document>>>,
+    next: AtomicU32,
+    pub pending: Mutex<Vec<PathBuf>>,
+}
+impl Workspace {
+    fn get(&self, id: u32) -> Result<Arc<Document>> {
+        self.docs
+            .lock()
+            .unwrap()
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| "El archivo ya está cerrado.".into())
+    }
+    pub fn dirty(&self) -> bool {
+        self.docs
+            .lock()
+            .unwrap()
+            .values()
+            .any(|d| d.status().changes > 0)
+    }
+    pub fn save(&self, id: u32, path: &Path, filtered: bool) -> Result<u64> {
+        if let Ok(p) = path.canonicalize() {
+            if self
+                .docs
+                .lock()
+                .unwrap()
+                .values()
+                .any(|d| d.path().and_then(|s| s.canonicalize().ok()).as_ref() == Some(&p))
+            {
+                return Err("Selecciona un destino distinto de los archivos abiertos.".into());
+            }
+        }
+        self.get(id)?.save(path, filtered)
+    }
+    pub fn dispatch(&self, request: Action) -> Result<Value> {
+        Ok(match request {
+            Action::Open { path, format } => {
+                let d = Document::open(path, format)?;
+                let id = self.next.fetch_add(1, Relaxed) + 1;
+                let info = d.info();
+                self.docs.lock().unwrap().insert(id, d);
+                json!({"id":id,"info":info})
+            }
+            Action::Info { id } => json!(self.get(id)?.info()),
+            Action::Status { id } => json!(self.get(id)?.status()),
+            Action::Cancel { id } => {
+                self.get(id)?.cancel();
+                Value::Null
+            }
+            Action::Close { id } => {
+                if let Some(d) = self.docs.lock().unwrap().remove(&id) {
+                    d.close();
+                }
+                Value::Null
+            }
+            Action::Page {
+                id,
+                start,
+                limit,
+                from,
+                to,
+            } => json!(self.get(id)?.page(start, limit, from, to)?),
+            Action::Cell { id, row, column } => json!(self.get(id)?.cell(row, column)?),
+            Action::Edit {
+                id,
+                row,
+                column,
+                value,
+            } => json!(self.get(id)?.edit(row, column, value)?),
+            Action::History { id, redo } => json!(self.get(id)?.history(redo)?),
+            Action::Validate { id, query } => {
+                crate::filter::compile(&query, self.get(id)?.status().width)?;
+                Value::Null
+            }
+            Action::Suggestions { id, column } => json!(self.get(id)?.suggestions(column)?),
+            Action::Query { id, query, sort } => json!(self.get(id)?.query(query, sort)?),
+        })
+    }
+}

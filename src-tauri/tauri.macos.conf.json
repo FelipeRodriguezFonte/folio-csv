@@ -1,0 +1,19 @@
+{
+  "app": {
+    "windows": [
+      {
+        "title": "Folio CSV",
+        "width": 1390,
+        "height": 870,
+        "minWidth": 800,
+        "minHeight": 530,
+        "center": true,
+        "backgroundColor": "#ffffff",
+        "visible": false,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": { "x": 17, "y": 21 }
+      }
+    ]
+  }
+}

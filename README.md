@@ -1,0 +1,136 @@
+# Folio CSV
+
+Aplicación de escritorio para explorar, filtrar y editar archivos delimitados de forma local. El motor está escrito en Rust. La interfaz utiliza Tauri, React y TypeScript.
+
+![Tabla de Folio con el archivo de ejemplo](docs/tabla.png)
+
+## Cómo abrir la aplicación
+
+Este repositorio contiene el código fuente, las pruebas y los scripts de compilación. Para ejecutar la aplicación desde el código, sigue los pasos de [Desarrollo](#desarrollo). Si ya has generado los paquetes, están en la carpeta local `release/`.
+
+- **macOS**. Descomprime `Folio-CSV-macOS-universal.zip`, arrastra `Folio CSV.app` a `~/Applications` y ábrela desde Finder. El paquete incluye Intel y Apple Silicon. Tiene firma local ad hoc y carece de notarización de Apple.
+- **Windows x64**. Extrae `Folio-CSV-Windows-x64.zip` y abre `Folio CSV.exe`. Mantén `WebView2Loader.dll` junto al ejecutable. Hace falta el runtime de Microsoft Edge WebView2 en el equipo. El ejecutable carece de firma de editor. Se ha compilado desde macOS y revisado el contenido del paquete. Queda pendiente su ejecución real en Windows.
+
+Folio se ejecuta desde una carpeta del usuario sin instalar servicios ni solicitar elevación. Las políticas del equipo pueden restringir la ejecución de aplicaciones externas. Los archivos que abras deben tener permisos de lectura y la carpeta de destino necesita permisos de escritura.
+
+## Primeros pasos
+
+1. Abre el ejemplo de 24.850 pedidos o arrastra uno o varios archivos a la ventana. También puedes pulsar **Abrir archivo**.
+2. En la barra inferior puedes cambiar el separador, la codificación y el uso de la primera fila como cabecera. La detección automática contempla coma, punto y coma, tabulador y barra vertical, además de UTF-8 y Windows-1252.
+3. Usa el buscador para localizar una cadena en cualquier columna. **Filtros** permite combinar grupos mediante **Y** u **O**. La búsqueda se aplica junto con las reglas. Cada cabecera ofrece ordenación, filtro y ocultación. Arrastra el borde derecho para ajustar el ancho.
+4. Abre **Guardar vista** para recordar la búsqueda, los grupos y el orden en este equipo. Las vistas se asocian a la ruta y las cabeceras. El programa guarda los criterios de esas vistas y las preferencias en el almacenamiento local de la aplicación.
+5. Haz doble clic o pulsa Intro para editar. Confirma con Intro, añade un salto de línea con Mayús + Intro o cancela con Esc. Una esquina ámbar identifica las celdas que han cambiado. Las ediciones se mantienen en memoria hasta guardar una copia.
+6. **Guardar como** permite guardar el archivo completo en su orden original o exportar los resultados en el orden de la vista. Se incluyen las columnas ocultas. La aplicación conserva el separador y escribe en UTF-8. El entrecomillado y los finales de línea pueden cambiar. Elige un destino distinto del original.
+7. Si la barra lateral está oculta, usa el icono del panel en la parte superior para acceder a las vistas, al tema oscuro y a los atajos.
+
+## Cómo combinar filtros
+
+![Editor de filtros con dos grupos](docs/filtros.png)
+
+Para encontrar los pedidos de Madrid o Vigo con importe entre 500 y 1200 que sigan pendientes o en tránsito, elige **Todos los grupos (Y)**.
+
+- En el primer grupo selecciona **Todas las condiciones (Y)**. Usa `Ciudad → es uno de → Madrid|Vigo` e `Importe → está entre → 500 y 1200`.
+- En el segundo grupo selecciona **Alguna condición (O)**. Usa `Estado → es igual a → Pendiente` y `Estado → es igual a → En tránsito`.
+
+Los rangos incluyen ambos límites. Los operadores de comparación interpretan números decimales con punto o coma, sin separadores de miles, y fechas ISO como `2026-04-15`. Las fechas con hora admiten segundos y zona. La igualdad compara el texto literal. También hay operadores de prefijo, sufijo, vacío, exclusión y expresiones regulares de Rust. En las listas, **Elegir** sugiere hasta 100 valores a partir de las primeras 2048 filas. Puedes escribir otros valores separados por `|`.
+
+El número de la izquierda identifica la fila de datos original. El salto de fila de la barra inferior usa la posición dentro del resultado visible.
+
+### Tiempo de consulta
+
+El cronómetro de la barra inferior avanza durante la consulta. Al terminar, muestra milisegundos o segundos junto al recuento de filas. **Filtro** incluye tanto las búsquedas como las condiciones avanzadas. **Filtro y orden** mide ambas operaciones juntas. **Orden** indica que solo se ordenó la tabla.
+
+El intervalo empieza cuando la interfaz lanza la consulta y termina cuando recibe el resultado de Rust. Quedan fuera la espera al teclear, la validación del formulario y el dibujo posterior de las filas. Cada archivo abierto conserva su última medición válida. Cancelar una consulta mantiene la anterior. Al volver a **Todas las filas** desaparece el cronómetro.
+
+Junto al tiempo aparece el método usado. Al situar el cursor sobre el cronómetro verás el número de filas evaluadas y los hilos empleados, o una indicación de que el resultado estaba en caché.
+
+- **Paralelo** reparte la consulta entre un máximo de 12 hilos según el equipo y las filas disponibles. Los bloques empiezan en registros completos, incluso con saltos de línea entre comillas. **Secuencial** indica que bastó un solo hilo.
+- **Incremental** parte de un resultado anterior que contiene todas las posibles coincidencias. Por ejemplo, al añadir una condición con **Y**, Folio evalúa las filas que ya cumplían las anteriores. Al ampliar una condición con **O** puede ser necesario recorrer el archivo entero.
+- **Caché** recupera un resultado con los mismos criterios y la misma ordenación. Editar, deshacer o rehacer vacía la caché del archivo. Para medir de nuevo la consulta completa, cierra el archivo y vuelve a abrirlo.
+
+![Consulta en paralelo sobre los pedidos de 5 GB](docs/tiempo-filtro.png)
+
+### Atajos
+
+| Acción | Mac | Windows |
+| --- | --- | --- |
+| Abrir | ⌘ O | Ctrl O |
+| Buscar | ⌘ F | Ctrl F |
+| Filtros | ⌘ Mayús F | Ctrl Mayús F |
+| Ir a una fila | ⌘ G | Ctrl G |
+| Deshacer | ⌘ Z | Ctrl Z |
+| Rehacer | ⌘ Mayús Z | Ctrl Mayús Z |
+| Guardar copia | ⌘ S | Ctrl S |
+
+## Rendimiento y límites
+
+El motor procesa las primeras 256 filas y continúa leyendo en segundo plano. Guarda un desplazamiento de 64 bits cada 64 registros. La cuadrícula virtualiza filas y columnas y recorta la previsualización de cada campo a 4096 bytes. Al editar se recupera el valor completo. El filtro y la ordenación trabajan sobre el archivo entero cuando termina la lectura inicial.
+
+El índice básico ocupa aproximadamente 0,125 bytes por fila, además del espacio reservado por los vectores. La lectura en paralelo también guarda un byte por registro para las primeras 67.108.864 filas, con un máximo de 64 MiB por archivo. Ese byte permite saltarse el resto de la fila una vez leídas las columnas que requiere el filtro. En el CSV de 5 GB se usan unos 33 MiB de datos adicionales para estas longitudes, más la capacidad reservada por el vector.
+
+La lectura abreviada se usa para condiciones sobre las primeras 16 columnas de un CSV UTF-8 cuando quedan columnas a la derecha, sin ediciones, búsqueda global ni ordenación. Ante registros de más de 255 bytes o campos entrecomillados en las columnas que hay que leer, Folio procesa el bloque entero con el lector CSV habitual. Los saltos de línea de las demás columnas se resuelven con los límites de registro del índice.
+
+Una vista filtrada u ordenada conserva un identificador de 8 bytes por resultado. Las claves de ordenación se dividen en bloques con un objetivo de 64 MiB antes de mezclarse mediante archivos temporales. Las ediciones recalculan la pertenencia y la posición de la fila afectada. La memoria real también depende del tamaño de cada registro, las ediciones, las vistas activas y el motor de la interfaz. Ordenar archivos grandes y guardar copias requiere espacio de disco libre.
+
+Por archivo abierto se conservan hasta ocho consultas recientes con un límite conjunto de 96 MiB para sus vectores de identificadores y posiciones. Hasta 48 MiB por resultado se pueden destinar a posiciones de lectura directa. Si un resultado supera el límite de caché, la vista actual puede seguir usándolo mientras esté activa. El motor compara el tamaño y la fecha de modificación del archivo antes y después de consultar y avisa si detecta un cambio externo.
+
+### Prueba con Pedidos-5GB.csv
+
+La prueba automatizada usa la interfaz en Chromium y el motor de Rust en modo release sobre un Mac con M1 Max de 10 núcleos. El archivo tiene 4.999.999.875 bytes, 17 columnas y 34.379.765 registros. El filtro combina `Ciudad = Madrid`, `Estado = En tránsito` e `Importe ≥ 500` mediante **Y**. La versión anterior tardó 8,47 s en la misma prueba.
+
+| Operación | Filas evaluadas | Coincidencias | Prueba 1 | Prueba 2 | Prueba 3 | Mediana |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Filtro completo en paralelo | 34.379.765 | 152.897 | 667 ms | 735 ms | 692 ms | 692 ms |
+| Repetición desde caché | 0 | 152.897 | 16 ms | 2 ms | 16 ms | 16 ms |
+| Añadir `Canal = Web` con **Y** | 152.897 | 35.738 | 89 ms | 102 ms | 93 ms | 93 ms |
+
+En la aplicación nativa de macOS, la primera ejecución del filtro sobre el archivo recién indexado marcó **827 ms** en la barra inferior. Evaluó las 34.379.765 filas con 10 hilos. Esta prueba usa la vista local «Madrid · En tránsito · ≥ 500», que guarda los criterios de búsqueda y ordenación. Los resultados se descartan al cerrar el archivo.
+
+Al comparar ambas versiones se comprobó que coinciden todos los números de pedido y sus posiciones originales, tanto en el filtro de tres condiciones como al añadir Canal Web.
+
+Cada prueba arranca un proceso independiente, abre el archivo y espera a que termine el índice antes de medir. La primera consulta de cada prueba parte de una caché de resultados vacía. El sistema operativo puede conservar datos del archivo en memoria. La indexación se mide aparte. En un ensayo independiente con el motor, tardó 10,50 s. Los tiempos dependen del equipo, de la carga del sistema, de la selectividad y de los operadores.
+
+[Ver la consulta incremental en la barra inferior](docs/tiempo-incremental.png)
+
+## Desarrollo
+
+Se necesita Rust estable, Node.js y las herramientas nativas de Tauri para la plataforma. Si Rust se instaló en la cuenta con rustup y la terminal aún no encuentra Cargo, ejecuta `source "$HOME/.cargo/env"` en macOS.
+
+```sh
+npm ci
+npm run desktop
+```
+
+El comando de escritorio inicia Vite y la ventana Tauri. La aplicación usa los comandos del motor nativo. Vite por sí solo sirve únicamente los recursos web.
+
+```sh
+npm run build
+cargo test --locked --release --manifest-path src-tauri/Cargo.toml
+cargo clippy --locked --release --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings
+npx playwright install chromium
+npm test
+cargo run --release --manifest-path src-tauri/Cargo.toml --example benchmark -- 50000000
+cargo run --release --manifest-path src-tauri/Cargo.toml --example benchmark -- 2000000 sort
+```
+
+Las pruebas de interfaz usan Chromium y un proceso Rust real comunicado por la entrada y salida estándar. El ejemplo de rendimiento genera el archivo en la carpeta temporal y lo elimina al finalizar.
+
+### Reproducir la prueba de 5 GB
+
+El archivo de datos se genera localmente con una semilla fija. Los pedidos y los nombres son ficticios. Desde la raíz del proyecto en macOS, con al menos 5 GB libres, puedes crearlo una sola vez con estos comandos.
+
+```sh
+mkdir -p .build
+rustc --edition 2021 -O scripts/generar_pedidos.rs -o .build/generar_pedidos
+.build/generar_pedidos
+```
+
+Si ya tienes `datos-prueba/Pedidos-5GB.csv`, pasa directamente a la prueba. El filtro de Madrid, estado «En tránsito» e importe mayor o igual a 500 debe devolver 152.897 filas. El siguiente comando repite la medición tres veces, con una única ejecución simultánea.
+
+```sh
+FOLIO_5GB="$PWD/datos-prueba/Pedidos-5GB.csv" npm test -- --repeat-each=3 --workers=1 -g 'tiempo del filtro de referencia'
+```
+
+### Crear los paquetes
+
+Para generar los paquetes desde macOS, instala con rustup los objetivos `aarch64-apple-darwin`, `x86_64-apple-darwin` y `x86_64-pc-windows-gnullvm`. Ejecuta `scripts/release-mac.sh` para el paquete universal. Para Windows usa `scripts/release-windows.sh` con `LLVM_MINGW` apuntando a la raíz del toolchain LLVM-MinGW. El script también busca la instalación local en `.build/mingw`.

@@ -1,0 +1,21 @@
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+.build/
+release/
+test-results/
+playwright-report/
+.DS_Store
+
+# Local data and credentials
+*.csv
+*.tsv
+*.psv
+*.part
+.env
+.env.*
+!.env.example
+*.pem
+*.p12
+*.key
