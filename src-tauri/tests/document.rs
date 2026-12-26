@@ -750,11 +750,14 @@ fn workspace_deduplicates_canonical_symlink_opens_while_allowing_reopen_replace(
     let dir = tempfile::tempdir().unwrap();
     let real = dir.path().join("Datos.csv");
     std::fs::write(&real, b"a;b\n1;2\n").unwrap();
-    let link = dir.path().join("alias.csv");
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let link = {
+        let alias = dir.path().join("alias.csv");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        alias
+    };
     #[cfg(not(unix))]
-    let link = real.clone();
+    let link = dir.path().join("datos.csv");
 
     let ws = Workspace::default();
     let first = ws

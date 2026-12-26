@@ -78,15 +78,17 @@ jobs:
       - name: Generate SHA256SUMS and publish release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
           cd artifacts
           sha256sum ./Folio-CSV-Windows-x64.zip ./Folio-CSV-macOS-universal.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" --clobber Folio-CSV-macOS-universal.zip Folio-CSV-Windows-x64.zip SHA256SUMS.txt
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$GH_REPO" --clobber Folio-CSV-macOS-universal.zip Folio-CSV-Windows-x64.zip SHA256SUMS.txt
           else
             gh release create "$TAG" \
+              --repo "$GH_REPO" \
               --title "Folio CSV ${TAG#v}" \
               --generate-notes \
               Folio-CSV-macOS-universal.zip Folio-CSV-Windows-x64.zip SHA256SUMS.txt
