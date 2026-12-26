@@ -58,7 +58,7 @@ Para encontrar los pedidos de Madrid o Vigo con importe entre 500 y 1200 que sig
 - En el primer grupo selecciona **Todas las condiciones (Y)**. Usa `Ciudad → es uno de → Madrid|Vigo` e `Importe → está entre → 500 y 1200`.
 - En el segundo grupo selecciona **Alguna condición (O)**. Usa `Estado → es igual a → Pendiente` y `Estado → es igual a → En tránsito`.
 
-Los rangos incluyen ambos límites. Los operadores de comparación interpretan números decimales con punto o coma, sin separadores de miles, y fechas ISO como `2026-04-15`. Las fechas con hora admiten segundos y zona. La igualdad compara el texto literal. También hay operadores de prefijo, sufijo, vacío, exclusión y expresiones regulares de Rust. En las listas, **Elegir** sugiere hasta 100 valores a partir de las primeras 2048 filas. Puedes escribir otros valores separados por `|`.
+Los rangos incluyen ambos límites. Los operadores de comparación interpretan números decimales con punto o coma, sin separadores de miles, y fechas en formato ISO (`2026-04-15`) o `DD/MM/AAAA` (`15/04/2026`). Las fechas con hora admiten segundos y zona. La igualdad compara el texto literal. También hay operadores de prefijo, sufijo, vacío, exclusión y expresiones regulares de Rust. En las listas, **Elegir** sugiere hasta 100 valores a partir de las primeras 2048 filas. Puedes escribir otros valores separados por `|`.
 
 ### Tiempo de consulta
 
@@ -89,11 +89,11 @@ Junto al tiempo aparece el método usado. Al situar el cursor sobre el cronómet
 
 ## Rendimiento y límites
 
-El motor procesa las primeras 256 filas y continúa leyendo en segundo plano. Para archivos grandes distribuye bloques de hasta 2 MiB entre un máximo de 10 hilos. Respeta las comillas y los saltos de línea de cada registro. Si no encuentra una separación fiable, continúa con el lector secuencial. Guarda un desplazamiento de 64 bits cada 64 registros. La cuadrícula virtualiza filas y columnas y recorta la previsualización de cada campo a 4096 bytes. Al editar se recupera el valor completo. El filtro y la ordenación trabajan sobre el archivo entero cuando termina la lectura inicial.
+El motor procesa las primeras 256 filas y continúa leyendo en segundo plano. Para archivos grandes distribuye bloques de hasta 2 MiB entre un máximo de 10 hilos. Respeta las comillas y los saltos de línea de cada registro. Si encuentra un registro mayor de 2 MiB o una comilla anómala, procesa ese tramo con el lector secuencial y reanuda la indexación en paralelo en los bloques siguientes. Guarda un desplazamiento de 64 bits cada 64 registros. La cuadrícula virtualiza filas y columnas y recorta la previsualización de cada campo a 4096 bytes. Al editar se recupera el valor completo. El filtro y la ordenación trabajan sobre el archivo entero cuando termina la lectura inicial.
 
 El índice básico ocupa aproximadamente 0,125 bytes por fila, además del espacio reservado por los vectores. La lectura en paralelo también guarda un byte por registro para las primeras 67.108.864 filas, con un máximo de 64 MiB por archivo. Ese byte permite saltarse el resto de la fila una vez leídas las columnas que requiere el filtro. En el CSV de 5 GB se usan unos 33 MiB de datos adicionales para estas longitudes, más la capacidad reservada por el vector.
 
-En archivos UTF-8 con un separador de un byte, el filtro puede comparar las primeras 16 columnas de origen directamente en el búfer de lectura, sin copiar cada registro. Este camino se usa sin búsqueda global ni ordenación. Las reglas dejan de leer columnas en cuanto se conoce el resultado lógico. Los separadores de varios bytes y los espacios agrupados usan el lector de registros completos, también en paralelo. Cuando hay campos entrecomillados en las columnas necesarias, registros de más de 255 bytes o ediciones de celdas, el motor usa el lector CSV completo en los bloques afectados.
+En archivos UTF-8 con separadores literales (de un byte o varios caracteres, sin agrupación de espacios), el filtro puede comparar las primeras 16 columnas de origen directamente en el búfer de lectura, sin copiar cada registro. Este camino se usa sin búsqueda global ni ordenación. Las reglas dejan de leer columnas en cuanto se conoce el resultado lógico. La indexación en paralelo de separadores multicaracter y espacios agrupados utiliza un analizador directo en memoria sin copiar campos. Cuando hay espacios agrupados, campos entrecomillados en las columnas necesarias, registros de más de 255 bytes o ediciones de celdas, el motor usa el lector completo en los bloques afectados.
 
 Las inserciones y eliminaciones se representan mediante tramos de filas de origen y referencias estables a las columnas. Un valor inicial común se guarda una sola vez. Así se puede añadir una columna a millones de filas sin reescribir todo el archivo. Las operaciones de deshacer guardan los cambios individuales.
 
@@ -126,7 +126,18 @@ La prueba de interfaz en Chromium con el motor de Folio 0.3.0 mide el tiempo que
 
 En la aplicación instalada en macOS, la primera ejecución de la vista «Madrid · En tránsito · ≥ 500» marcó **503 ms**. La vista previa detectó las 17 columnas y mostró seis registros.
 
-La primera consulta se mide al terminar el índice, con la caché de resultados vacía. El sistema operativo puede conservar datos del archivo en memoria. Los tiempos dependen del equipo, de la carga del sistema, de la selectividad y de los operadores. En una sesión anterior, la interfaz de Folio 0.2.0 había marcado 437 ms de mediana para el filtro completo. La comparación alternada de los motores usa las mismas condiciones de prueba para ambas versiones. Estas mediciones corresponden al archivo separado por punto y coma. Las secuencias personalizadas y los espacios agrupados requieren un análisis diferente.
+La primera consulta se mide al terminar el índice, con la caché de resultados vacía. El sistema operativo puede conservar datos del archivo en memoria. Los tiempos dependen del equipo, de la carga del sistema, de la selectividad y de los operadores. En una sesión anterior, la interfaz de Folio 0.2.0 había marcado 437 ms de mediana para el filtro completo. La comparación alternada de los motores usa las mismas condiciones de prueba para ambas versiones.
+
+#### Comparativa con separador doble (`||`) en 5 GB (Folio 0.3.1)
+
+Con los mismos 34.379.765 pedidos convertidos al separador `||` (5.550.076.131 bytes, +11 % de tamaño al añadir un segundo carácter en cada separación), la proyección multicaracter y el indexador directo en memoria igualan el rendimiento proporcional al tamaño del archivo (medianas de 6 pasadas alternas en el mismo M1 Max, con resultados idénticos):
+
+| Operación del motor | `;` (5,00 GB) | `\|\|` (5,55 GB, 0.3.0) | `\|\|` (5,55 GB, 0.3.1) | Ratio final `\|\|` / `;` |
+| --- | ---: | ---: | ---: | ---: |
+| Apertura e indexación | 1,73 s | 3,05 s | **1,59 s** | 0,92× |
+| Filtro completo sin caché | 438 ms | 2,83 s | **480 ms** | 1,10× |
+| Añadir `Canal = Web` con **Y** | 79 ms | 93 ms | **90 ms** | 1,14× |
+| Repetición desde caché | 0,06 ms | 0,07 ms | **0,07 ms** | 1,17× |
 
 [Ver la consulta incremental en la barra inferior](docs/tiempo-incremental.png)
 

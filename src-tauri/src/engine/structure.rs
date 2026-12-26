@@ -58,7 +58,10 @@ impl Layout {
         if !self.live() {
             return id;
         }
-        let span = &self.spans[self.spans.partition_point(|s| s.start <= id) - 1];
+        let Some(index) = self.spans.partition_point(|s| s.start <= id).checked_sub(1) else {
+            return id;
+        };
+        let span = &self.spans[index];
         span.source + (id - span.start)
     }
     pub(super) fn contiguous(&self, start: u64, end: u64) -> Option<u64> {
@@ -66,7 +69,7 @@ impl Layout {
             return Some(start);
         }
         let n = self.spans.partition_point(|s| s.start <= start);
-        let s = &self.spans[n - 1];
+        let s = self.spans.get(n.checked_sub(1)?)?;
         let first = s.source + (start - s.start);
         (first < self.original && self.spans.get(n).is_none_or(|next| next.start >= end))
             .then_some(first)

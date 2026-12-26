@@ -340,11 +340,7 @@ fn text(row: &ByteRecord, col: usize) -> &str {
 }
 use crate::filter::decimal as number;
 fn kind(s: &str) -> &'static str {
-    let b = s.as_bytes();
-    if b.len() == 10
-        && ((b[4] == b'-' && b[7] == b'-') || (b[2] == b'/' && b[5] == b'/'))
-        && b.iter().filter(|x| x.is_ascii_digit()).count() == 8
-    {
+    if s.len() == 10 && filter::parse_date(s).is_some() {
         "date"
     } else if number(s).is_some() {
         "number"
@@ -973,11 +969,7 @@ impl Key {
         let n = if numeric { number(s) } else { None };
         let text = if n.is_some() {
             String::new()
-        } else if s.len() == 10
-            && s.as_bytes()[2] == b'/'
-            && s.as_bytes()[5] == b'/'
-            && s.is_ascii()
-        {
+        } else if filter::parse_dmy_date(s).is_some() {
             format!("{}-{}-{}", &s[6..], &s[3..5], &s[..2])
         } else {
             s.to_lowercase()

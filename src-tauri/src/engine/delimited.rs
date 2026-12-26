@@ -9,9 +9,19 @@ pub(super) const SAMPLE_BYTES: usize = 128 * 1024;
 pub(super) struct Delimiter {
     pub(super) text: String,
     pub(super) raw: Vec<u8>,
+    pub(super) finder: Arc<memmem::Finder<'static>>,
     pub(super) spaces: bool,
 }
 impl Delimiter {
+    fn from_raw(text: String, raw: Vec<u8>, spaces: bool) -> Self {
+        let finder = Arc::new(memmem::Finder::new(&raw).into_owned());
+        Self {
+            text,
+            raw,
+            finder,
+            spaces,
+        }
+    }
     pub(super) fn simple(&self) -> bool {
         !self.spaces && self.raw.len() == 1
     }
@@ -45,7 +55,7 @@ impl Delimiter {
         } else {
             text.as_bytes().to_vec()
         };
-        Ok((Self { text, raw, spaces }, latin))
+        Ok((Self::from_raw(text, raw, spaces), latin))
     }
 
     pub(super) fn format(&self, latin: bool, no_header: bool) -> Format {
@@ -74,18 +84,17 @@ fn detect(bytes: &[u8]) -> (String, bool) {
         let mut freq = HashMap::new();
         let mut first = 0;
         let mut doubled = matches!(sep, b'|' | b':');
-        let mut spaces = false;
+        let mut all_empty_gaps = sep == b' ';
+        let mut rows_seen = 0usize;
         let mut row = ByteRecord::new();
         for i in 0..32 {
             if !matches!(reader.read_byte_record(&mut row), Ok(true)) {
                 break;
             }
-            let mut width = row.len();
+            rows_seen += 1;
+            let width = row.len();
             if sep == b' ' {
-                // In runs mode, padding at either end of a record is ignored.
-                let nonempty = row.iter().filter(|v| !v.is_empty()).count();
-                spaces |= nonempty < width;
-                width = nonempty;
+                all_empty_gaps &= row.iter().any(|v| v.is_empty());
             }
             if i == 0 {
                 first = width;
@@ -100,26 +109,62 @@ fn detect(bytes: &[u8]) -> (String, bool) {
                 *freq.entry(width).or_insert(0usize) += 1;
             }
         }
-        let score = freq
-            .into_iter()
-            .map(|(width, count)| {
-                let priority = match sep {
-                    b',' | b';' | b'\t' | b'|' => 200,
-                    b' ' => 0,
-                    _ => 100,
-                };
-                count * 1000 + usize::from(width == first) * 500 + priority + width.min(99)
-            })
-            .max()
-            .unwrap_or(0);
-        if score > best.0 {
-            best = (
-                score,
-                (sep as char)
-                    .to_string()
-                    .repeat(if doubled { 2 } else { 1 }),
-                spaces,
-            );
+        if !(sep == b' ' && rows_seen > 0 && all_empty_gaps) {
+            let score = freq
+                .into_iter()
+                .map(|(width, count)| {
+                    let priority = match sep {
+                        b',' | b';' | b'\t' | b'|' => 200,
+                        b' ' => 1,
+                        _ => 100,
+                    };
+                    let effective = if doubled { width.div_ceil(2) } else { width };
+                    count * 1000
+                        + usize::from(width == first) * 500
+                        + priority
+                        + effective.min(99)
+                })
+                .max()
+                .unwrap_or(0);
+            if score > best.0 {
+                best = (
+                    score,
+                    (sep as char)
+                        .to_string()
+                        .repeat(if doubled { 2 } else { 1 }),
+                    false,
+                );
+            }
+        }
+        if sep == b' ' {
+            // Evaluate collapsed space runs using the real sequence reader so
+            // quoted empty fields ("") are counted and padding is ignored.
+            let space_runs = Delimiter::from_raw(" ".into(), vec![b' '], true);
+            let mut reader = DataReader::new(bytes, &space_runs, 16 * 1024);
+            let mut freq = HashMap::new();
+            let mut first = 0;
+            for i in 0..32 {
+                if !matches!(reader.read_byte_record(&mut row), Ok(true)) {
+                    break;
+                }
+                let width = row.len();
+                if i == 0 {
+                    first = width;
+                }
+                if width > 1 {
+                    *freq.entry(width).or_insert(0usize) += 1;
+                }
+            }
+            let score = freq
+                .into_iter()
+                .map(|(width, count)| {
+                    count * 1000 + usize::from(width == first) * 500 + width.min(99)
+                })
+                .max()
+                .unwrap_or(0);
+            if score > best.0 {
+                best = (score, " ".into(), true);
+            }
         }
     }
     (best.1, best.2)
@@ -265,7 +310,11 @@ impl<R: Read> Sequence<R> {
                         quoted = false;
                     }
                 }
-                let split = memmem::find(rest, &self.sep.raw);
+                let split = if self.sep.raw.len() == 1 {
+                    memchr(self.sep.raw[0], rest)
+                } else {
+                    self.sep.finder.find(rest)
+                };
                 let value = &rest[..split.unwrap_or(rest.len())];
                 if self.field.is_empty() {
                     row.push_field(value);
@@ -293,6 +342,100 @@ fn trim_spaces(mut bytes: &[u8]) -> &[u8] {
         bytes = &bytes[1..];
     }
     bytes
+}
+
+// Zero-copy record indexer for in-memory blocks (parallel indexing). Produces
+// the exact same record end offsets (minus the synthetic leading LF) and max
+// column width as `Sequence::read_record`, without allocating or copying fields.
+pub(super) fn index_sequence_block(bytes: &[u8], sep: &Delimiter) -> (Vec<u32>, usize) {
+    let mut ends = Vec::with_capacity(bytes.len() / 100);
+    let mut width = 0usize;
+    let mut pos = 0usize;
+    let single = (sep.raw.len() == 1).then(|| sep.raw[0]);
+    let sep_len = sep.raw.len();
+    while pos < bytes.len() {
+        let mut fields = 0usize;
+        let mut quoted = false;
+        'lines: loop {
+            if pos >= bytes.len() {
+                if quoted {
+                    fields += 1;
+                    width = width.max(fields);
+                    ends.push((pos - 1) as u32);
+                }
+                break;
+            }
+            let line_start = pos;
+            let line_end = match memchr2(b'\r', b'\n', &bytes[pos..]) {
+                Some(n) => {
+                    pos += n + 1;
+                    line_start + n
+                }
+                None => {
+                    pos = bytes.len();
+                    pos
+                }
+            };
+            let mut rest = &bytes[line_start..line_end];
+            if line_start == 0 {
+                rest = rest.strip_prefix(b"\xef\xbb\xbf").unwrap_or(rest);
+            }
+            if !quoted {
+                if sep.spaces {
+                    rest = trim_spaces(rest);
+                }
+                if rest.is_empty() {
+                    continue 'lines;
+                }
+                if !sep.spaces && memchr(b'"', rest).is_none() {
+                    fields = 1 + match single {
+                        Some(b) => memchr::memchr_iter(b, rest).count(),
+                        None => sep.finder.find_iter(rest).count(),
+                    };
+                    width = width.max(fields);
+                    ends.push((pos - 1) as u32);
+                    break 'lines;
+                }
+            }
+            loop {
+                if !quoted && rest.first() == Some(&b'"') {
+                    quoted = true;
+                    rest = &rest[1..];
+                }
+                while quoted {
+                    let Some(n) = memchr(b'"', rest) else {
+                        continue 'lines;
+                    };
+                    rest = &rest[n + 1..];
+                    if rest.first() == Some(&b'"') {
+                        rest = &rest[1..];
+                    } else {
+                        quoted = false;
+                    }
+                }
+                fields += 1;
+                let split = match single {
+                    Some(b) => memchr(b, rest),
+                    None => sep.finder.find(rest),
+                };
+                let Some(i) = split else {
+                    width = width.max(fields);
+                    ends.push((pos - 1) as u32);
+                    break 'lines;
+                };
+                rest = &rest[i + sep_len..];
+                if sep.spaces {
+                    rest = trim_spaces(rest);
+                    if rest.is_empty() {
+                        width = width.max(fields);
+                        ends.push((pos - 1) as u32);
+                        break 'lines;
+                    }
+                }
+            }
+        }
+    }
+    (ends, width)
 }
 
 // Export is always UTF-8. Quote partial delimiter overlaps (e.g. "a|" before

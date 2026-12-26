@@ -238,3 +238,147 @@ fn sequence_across_read_buffer_and_multiline_empty_fields() {
     assert_eq!(d.row_values(0).unwrap(), [prefix.as_str(), "1\n2", ""]);
     assert_eq!(d.row_values(1).unwrap(), ["short", "", "x\"y"]);
 }
+
+#[test]
+fn auto_detect_distinguishes_literal_space_with_empty_field_from_collapsed_runs() {
+    let literal = file(b"a b c\n1  3\n2 4 5\n");
+    let d = load(&literal, Format::default());
+    assert_eq!(d.info().format.separator.as_deref(), Some(" "));
+    assert!(!d.info().format.collapse_spaces);
+    assert_eq!(d.row_values(0).unwrap(), ["1", "", "3"]);
+
+    let padded = file(b"  id   title    tag  \r\n  1  \"a b\"   \"\"  \r\n2    c d\n");
+    let d = load(&padded, Format::default());
+    assert_eq!(d.info().format.separator.as_deref(), Some(" "));
+    assert!(d.info().format.collapse_spaces);
+    assert_eq!(d.row_values(0).unwrap(), ["1", "a b", ""]);
+
+    let double_gap = file(b"id  name\n1  Ana\n2  Luis\n");
+    let d = load(&double_gap, Format::default());
+    assert!(d.info().format.collapse_spaces);
+    assert_eq!(d.status().width, 2);
+    assert_eq!(d.row_values(0).unwrap(), ["1", "Ana"]);
+}
+
+#[test]
+fn multibyte_projection_matches_full_parser_across_overlapping_quoted_and_long_chunks() {
+    for sep in ["||", "<|>", "aba"] {
+        let mut data = format!("id{sep}city{sep}tag{sep}note\r\n");
+        let mut expected = Vec::new();
+        for i in 0..20_000u64 {
+            if i % 300 == 0 {
+                data.push_str("\r\n");
+            }
+            if i == 100 {
+                // Short/ragged row: missing city/tag/note.
+                data.push_str(&format!("{i}\r\n"));
+                continue;
+            }
+            if i == 101 {
+                // Overlapping separator sequence for "aba" -> field 1 is "baVigo" (not "Vigo").
+                data.push_str(&format!("{i}{sep}baVigo{sep}ok{sep}\r\n"));
+                continue;
+            }
+            if i == 102 {
+                // Consecutive empty fields and trailing separator.
+                data.push_str(&format!("{i}{sep}{sep}{sep}\r\n"));
+                continue;
+            }
+            let city = match i {
+                8250 => "\"Vigo\"",
+                8251 => &format!("\"Vigo{sep}Sur\""),
+                8252 => "\"Vi\ngo\"",
+                _ if i % 500 == 0 => "Vigo",
+                _ => "Lugo",
+            };
+            let note = if i == 16_500 {
+                "z".repeat(400)
+            } else {
+                format!("\"linea1{sep}\r\nlinea2\"")
+            };
+            if city == "Vigo" || i == 8250 {
+                expected.push(i);
+            }
+            data.push_str(&format!("{i}{sep}{city}{sep}ok{sep}{note}\r\n"));
+        }
+        let f = file(data.as_bytes());
+        let d = load(&f, explicit(sep));
+        let query: Query =
+            serde_json::from_str(r#"{"groups":[{"rules":[{"column":1,"op":"eq","value":"Vigo"}]}]}"#)
+                .unwrap();
+        // Unsorted query exercises multi-byte Projection::scan.
+        let projected = d.query(query.clone(), None).unwrap();
+        assert_eq!(projected.count, expected.len() as u64, "sep={sep}");
+        let proj_ids: Vec<_> = d
+            .page(0, 256, 0, 1)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(proj_ids, expected, "sep={sep}");
+        // Fresh document with Sort forces full Sequence reader; must match exactly.
+        let other = load(&f, explicit(sep));
+        let full = other
+            .query(
+                query,
+                Some(Sort {
+                    column: 0,
+                    desc: false,
+                }),
+            )
+            .unwrap();
+        assert_eq!(full.count, expected.len() as u64, "sep={sep}");
+        let mut full_ids: Vec<_> = other
+            .page(0, 256, 0, 1)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        full_ids.sort_unstable();
+        assert_eq!(full_ids, expected, "sep={sep}");
+        // Verify empty-field query on consecutive/short rows too.
+        let empty_q: Query =
+            serde_json::from_str(r#"{"groups":[{"rules":[{"column":1,"op":"empty"}]}]}"#).unwrap();
+        assert_eq!(d.query(empty_q, None).unwrap().count, 2, "sep={sep}");
+    }
+}
+
+#[test]
+fn parallel_sequence_indexer_handles_multiline_quotes_and_collapsed_spaces_across_blocks() {
+    // > 4.5 MiB forces multiple 2 MiB parallel blocks in index_sequence_block.
+    let mut input = "  id   city    note  \r\n".to_string();
+    let total = 140_000u64;
+    for i in 0..total {
+        if i % 1000 == 0 {
+            input.push_str("   \r\n");
+        }
+        let note = if i % 7 == 0 {
+            "\"\""
+        } else {
+            "\"uno  dos\r\n\"\"tres\"\"\""
+        };
+        input.push_str(&format!("  {i}   Madrid   {note}  \r\n"));
+    }
+    assert!(input.len() > 4 * 1024 * 1024);
+    let f = file(input.as_bytes());
+    let fmt = Format {
+        separator: Some(" ".into()),
+        collapse_spaces: true,
+        ..Default::default()
+    };
+    let d = load(&f, fmt);
+    assert_eq!(d.status().total, total);
+    assert_eq!(d.status().width, 3);
+    for id in [0, 63, 64, 255, 256, 42_000, total - 1] {
+        assert_eq!(d.cell(id, 0).unwrap(), id.to_string());
+        assert_eq!(d.cell(id, 1).unwrap(), "Madrid");
+        assert_eq!(
+            d.cell(id, 2).unwrap(),
+            if id % 7 == 0 {
+                ""
+            } else {
+                "uno  dos\r\n\"tres\""
+            }
+        );
+    }
+}

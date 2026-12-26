@@ -52,24 +52,22 @@ impl Document {
         if !self.latin && std::str::from_utf8(&block.bytes).is_err() {
             return Err("Hay texto que no es UTF-8. Reabre el archivo con Windows-1252.".into());
         }
-        let mut row = ByteRecord::new();
-        let mut ends = Vec::with_capacity(block.bytes.len() / 100);
-        let mut width = 0;
-        // Select the parser once per block, outside the per-record hot loop.
-        match DataReader::new(&block.bytes[..], &self.delimiter, 65536) {
-            DataReader::Csv(mut reader) => {
-                while reader.read_byte_record(&mut row).map_err(err)? {
-                    width = width.max(row.len());
-                    ends.push((reader.position().byte() - 1) as u32);
-                }
+        let (ends, width) = if self.delimiter.simple() {
+            let mut row = ByteRecord::new();
+            let mut ends = Vec::with_capacity(block.bytes.len() / 100);
+            let mut width = 0;
+            let DataReader::Csv(mut reader) = DataReader::new(&block.bytes[..], &self.delimiter, 65536)
+            else {
+                unreachable!();
+            };
+            while reader.read_byte_record(&mut row).map_err(err)? {
+                width = width.max(row.len());
+                ends.push((reader.position().byte() - 1) as u32);
             }
-            mut reader => {
-                while reader.read_byte_record(&mut row).map_err(err)? {
-                    width = width.max(row.len());
-                    ends.push((reader.position().byte() - 1) as u32);
-                }
-            }
-        }
+            (ends, width)
+        } else {
+            delimited::index_sequence_block(&block.bytes, &self.delimiter)
+        };
         Ok(Parsed {
             bytes: block.bytes,
             start: block.start,
@@ -97,6 +95,56 @@ impl Document {
         ix.bytes = previous;
         ix.total = total;
         Ok(block.bytes)
+    }
+
+    // Advance past a single un-splittable region (e.g., >2 MiB record or a stray
+    // literal quote) using the streaming reader so parallel indexing can resume.
+    fn step_sequential(&self, reader: &mut Reader, target: u64) -> Result<u64> {
+        let mut row = ByteRecord::new();
+        let (mut n, mut previous) = {
+            let ix = self.index.read().unwrap();
+            (ix.total, ix.bytes)
+        };
+        seek_record(reader, previous)?;
+        let mut width = 0usize;
+        let mut offsets = Vec::new();
+        let mut new_lengths = Vec::new();
+        let mut eof = false;
+        let max_len_slots = MAX_LENGTH_BYTES.saturating_sub(self.index.read().unwrap().lengths.len());
+        loop {
+            if self.closed.load(Relaxed) {
+                return Ok(self.size);
+            }
+            if !reader.read_byte_record(&mut row).map_err(err)? {
+                eof = true;
+                break;
+            }
+            if n.is_multiple_of(STEP) {
+                offsets.push(previous);
+            }
+            let end = reader.position().byte();
+            if new_lengths.len() < max_len_slots {
+                new_lengths.push(u8::try_from(end - previous).unwrap_or(0));
+            }
+            previous = end;
+            n += 1;
+            width = width.max(row.len());
+            if !self.latin && std::str::from_utf8(row.as_slice()).is_err() {
+                return Err(
+                    "Hay texto que no es UTF-8. Reabre el archivo con Windows-1252.".into(),
+                );
+            }
+            if end >= target {
+                break;
+            }
+        }
+        let mut ix = self.index.write().unwrap();
+        ix.total = n;
+        ix.width = ix.width.max(width);
+        ix.offsets.append(&mut offsets);
+        ix.lengths.append(&mut new_lengths);
+        ix.bytes = if eof { self.size } else { previous };
+        Ok(ix.bytes)
     }
 
     pub(super) fn parallel_index(&self, reader: &mut Reader) -> Result<bool> {
@@ -128,6 +176,7 @@ impl Document {
             }
             let mut sent = 0;
             let mut received = 0;
+            let mut fallbacks = 0usize;
             while pos < self.size && !self.closed.load(Relaxed) {
                 // Reuse a completed worker's block. Only the small tail cut off
                 // at the preceding record boundary needs to be initialized again.
@@ -147,7 +196,16 @@ impl Document {
                 } else if let Some(n) = boundary(&bytes[1..], &self.delimiter.raw) {
                     n
                 } else {
-                    break;
+                    while received < sent && !self.closed.load(Relaxed) {
+                        self.publish_block(&work[received % workers].1)?;
+                        received += 1;
+                    }
+                    if self.closed.load(Relaxed) || fallbacks >= 8 {
+                        break;
+                    }
+                    fallbacks += 1;
+                    pos = self.step_sequential(reader, pos + BLOCK as u64)?;
+                    continue;
                 };
                 bytes.truncate(length + 1);
                 work[sent % workers]

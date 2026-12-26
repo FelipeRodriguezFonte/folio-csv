@@ -246,13 +246,53 @@ impl Projection {
         if start == 0 && self.bytes.starts_with(b"\xef\xbb\xbf") {
             return Ok(false);
         }
-        let delimiter = doc.delimiter.raw[0];
+        let sep_len = doc.delimiter.raw.len();
+        if sep_len == 1 {
+            let delimiter = doc.delimiter.raw[0];
+            if !self.scan_records(scan, filter, lengths, start, part, keep_offsets, 1, |record| {
+                memchr::memchr_iter(delimiter, record)
+            }) {
+                return Ok(false);
+            }
+        } else {
+            let finder = &doc.delimiter.finder;
+            if !self.scan_records(
+                scan,
+                filter,
+                lengths,
+                start,
+                part,
+                keep_offsets,
+                sep_len,
+                |record| finder.find_iter(record),
+            ) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_records<'a, I>(
+        &'a self,
+        scan: &Scan<'_>,
+        filter: &filter::Filter,
+        lengths: &[u8],
+        start: u64,
+        part: &mut Part,
+        keep_offsets: bool,
+        sep_len: usize,
+        mut split_iter: impl FnMut(&'a [u8]) -> I,
+    ) -> bool
+    where
+        I: Iterator<Item = usize>,
+    {
         let mut pos = 0;
         for (i, &length) in lengths.iter().enumerate() {
             let offset = pos;
             pos += usize::from(length);
             let mut record = &self.bytes[offset..pos];
-            // The CSV parser may leave the LF of a CRLF on the next record.
+            // The parser may leave the LF of a CRLF on the next record.
             while matches!(record.first(), Some(b'\r' | b'\n')) {
                 record = &record[1..];
             }
@@ -263,12 +303,12 @@ impl Projection {
             // remaining comparisons before we even locate their delimiters.
             // The one-byte length index guarantees all offsets fit in u8.
             let mut ends = [0u8; 16];
-            let mut split = memchr::memchr_iter(delimiter, record);
+            let mut split = split_iter(record);
             let start_of = |index: usize, ends: &[u8; 16]| {
                 if index == 0 {
                     0
                 } else {
-                    usize::from(ends[index - 1]) + 1
+                    usize::from(ends[index - 1]) + sep_len
                 }
             };
             let mut parsed = 0;
@@ -294,7 +334,7 @@ impl Projection {
             if quoted {
                 part.ids.clear();
                 part.positions.clear();
-                return Ok(false);
+                return false;
             }
             if matches {
                 part.ids.push(part.start + i as u64);
@@ -303,7 +343,7 @@ impl Projection {
                 }
             }
         }
-        Ok(true)
+        true
     }
 }
 
@@ -611,7 +651,7 @@ impl Document {
                         && sort.is_none()
                         && query.search.is_empty()
                         && !self.latin
-                        && self.delimiter.simple()
+                        && !self.delimiter.spaces
                     {
                         query
                             .groups

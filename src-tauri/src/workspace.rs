@@ -19,6 +19,8 @@ pub enum Action {
     Open {
         path: Option<PathBuf>,
         format: Format,
+        #[serde(default)]
+        replace: Option<u32>,
     },
     Preview {
         path: Option<PathBuf>,
@@ -123,7 +125,28 @@ impl Workspace {
     }
     pub fn dispatch(&self, request: Action) -> Result<Value> {
         Ok(match request {
-            Action::Open { path, format } => {
+            Action::Open {
+                path,
+                format,
+                replace,
+            } => {
+                if replace.is_none() {
+                    if let Some(canon) = path.as_ref().and_then(|p| p.canonicalize().ok()) {
+                        let existing = self
+                            .docs
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .find(|(_, d)| {
+                                d.path().and_then(|s| s.canonicalize().ok()).as_ref()
+                                    == Some(&canon)
+                            })
+                            .map(|(&id, d)| (id, d.clone()));
+                        if let Some((id, d)) = existing {
+                            return Ok(json!({"id": id, "info": d.info()}));
+                        }
+                    }
+                }
                 let d = Document::open(path, format)?;
                 let id = self.next.fetch_add(1, Relaxed) + 1;
                 let info = d.info();

@@ -216,16 +216,22 @@ export function ImportDialog({
             </div>
           )}
         </section>
-        {preview && (preview.width === 1 || preview.uneven || preview.incomplete) && (
-          <div className="readwarning">
-            <AlertTriangle />
-            {preview.incomplete
-              ? 'La muestra de 128 KiB termina en un registro incompleto. Puedes abrir el archivo para leerlo entero.'
-              : preview.width === 1
-                ? 'Solo se ha encontrado una columna. Prueba otro separador si esperabas varias.'
-                : 'Hay filas con distinto número de campos. Comprueba el separador y las comillas.'}
-          </div>
-        )}
+        {preview &&
+          [
+            preview.width === 1 &&
+              'Solo se ha encontrado una columna. Prueba otro separador si esperabas varias.',
+            preview.uneven &&
+              'Hay filas con distinto número de campos. Comprueba el separador y las comillas.',
+            preview.incomplete &&
+              'La muestra de 128 KiB termina en un registro incompleto. Puedes abrir el archivo para leerlo entero.',
+          ]
+            .filter((msg): msg is string => Boolean(msg))
+            .map((msg) => (
+              <div className="readwarning" key={msg}>
+                <AlertTriangle />
+                {msg}
+              </div>
+            ))}
         {!opening && (
           <p className="hint">
             La vista previa usa el archivo original. Al volver a leer se restablecen los filtros y el orden.

@@ -347,7 +347,7 @@ export function Filters({
           )}
           <div className="hint">
             Usa | para separar valores de una lista. Los rangos incluyen ambos límites. Para fechas, usa
-            AAAA-MM-DD.
+            AAAA-MM-DD o DD/MM/AAAA.
           </div>
         </div>
         <footer>

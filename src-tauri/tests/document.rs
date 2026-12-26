@@ -700,3 +700,126 @@ fn row_splices_match_a_dense_table_with_repeated_undo_redo() {
         assert_eq!(actual(), model);
     }
 }
+
+#[test]
+fn dmy_dates_filter_and_sort_while_slash_codes_never_scramble() {
+    let (_f, d) = open(
+        b"fecha;codigo\n01/01/2025;ES/MA/0002\n29/02/2024;es/ma/0001\n15/06/2023;AB/ZZ/9999\n10/03/2024;99/99/9999\n",
+        Format::default(),
+    );
+    let info = d.info();
+    assert_eq!(info.columns[0].kind, "date");
+    assert_eq!(info.columns[1].kind, "text");
+    let s = d
+        .query(
+            q(r#"{"groups":[{"rules":[{"column":0,"op":"between","value":"01/01/2024","value2":"2024-12-31"}]}]}"#),
+            Some(Sort {
+                column: 0,
+                desc: false,
+            }),
+        )
+        .unwrap();
+    assert_eq!(s.count, 2);
+    let dates: Vec<_> = d
+        .page(0, 10, 0, 1)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.cells[0].clone())
+        .collect();
+    assert_eq!(dates, ["29/02/2024", "10/03/2024"]);
+    d.query(
+        Query::default(),
+        Some(Sort {
+            column: 1,
+            desc: false,
+        }),
+    )
+    .unwrap();
+    let codes: Vec<_> = d
+        .page(0, 10, 1, 2)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.cells[0].clone())
+        .collect();
+    assert_eq!(codes, ["99/99/9999", "AB/ZZ/9999", "es/ma/0001", "ES/MA/0002"]);
+}
+
+#[test]
+fn workspace_deduplicates_canonical_symlink_opens_while_allowing_reopen_replace() {
+    use folio_csv::workspace::{Action, Workspace};
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("Datos.csv");
+    std::fs::write(&real, b"a;b\n1;2\n").unwrap();
+    let link = dir.path().join("alias.csv");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    #[cfg(not(unix))]
+    let link = real.clone();
+
+    let ws = Workspace::default();
+    let first = ws
+        .dispatch(Action::Open {
+            path: Some(real.clone()),
+            format: Format::default(),
+            replace: None,
+        })
+        .unwrap();
+    let second = ws
+        .dispatch(Action::Open {
+            path: Some(link.clone()),
+            format: Format::default(),
+            replace: None,
+        })
+        .unwrap();
+    assert_eq!(first["id"], second["id"]);
+
+    // Explicit replace (re-reading with different format) creates a new document ID.
+    let reopened = ws
+        .dispatch(Action::Open {
+            path: Some(link),
+            format: Format {
+                no_header: true,
+                ..Default::default()
+            },
+            replace: Some(first["id"].as_u64().unwrap() as u32),
+        })
+        .unwrap();
+    assert_ne!(first["id"], reopened["id"]);
+}
+
+#[test]
+fn parallel_index_resumes_after_stray_quote_and_preserves_crlf_and_multibyte_offsets() {
+    // > 6.5 MiB with an unquoted stray quote (Monitor 27") early in block 1,
+    // forcing sequential recovery and then resuming parallel indexing on later blocks.
+    let mut csv = "id||producto||nota\r\n".to_string();
+    let total = 150_000u64;
+    for i in 0..total {
+        let product = if i == 30_000 {
+            "Monitor 27\""
+        } else {
+            "Teclado mecánico"
+        };
+        csv.push_str(&format!("{i}||{product}||\"Nota {i}\r\nfin\"\r\n"));
+    }
+    assert!(csv.len() > 6 * 1024 * 1024);
+    let (_f, d) = open(
+        csv.as_bytes(),
+        Format {
+            separator: Some("||".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(d.status().total, total);
+    for id in [0, 29_999, 30_000, 30_001, 75_000, 120_000, total - 1] {
+        assert_eq!(d.cell(id, 0).unwrap(), id.to_string());
+        assert_eq!(d.cell(id, 2).unwrap(), format!("Nota {id}\r\nfin"));
+    }
+    assert_eq!(d.cell(30_000, 1).unwrap(), "Monitor 27\"");
+    let s = d
+        .query(
+            q(r#"{"groups":[{"rules":[{"column":0,"op":"gte","value":"149990"}]}]}"#),
+            None,
+        )
+        .unwrap();
+    assert_eq!(s.count, 10);
+}

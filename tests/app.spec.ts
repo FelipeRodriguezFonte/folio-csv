@@ -467,3 +467,14 @@ test('vista previa de espacios, validación de cambios y relectura', async ({ pa
   await expect(page.locator('.separator-info')).toContainText('Espacio simple')
   await expect(page.locator('.titleblock')).toContainText('9 columnas')
 })
+
+test('la vista previa muestra todos los avisos aplicables a la vez', async ({ page }) => {
+  writeFileSync(delimited, 'a;b\n1;2\n3;"' + 'x'.repeat(140_000) + '"\n')
+  await page.getByRole('button', { name: 'Abrir con vista previa' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Separador', { exact: true }).selectOption('#')
+  await expect(dialog.locator('.readwarning')).toHaveCount(2)
+  await expect(dialog.locator('.readwarning').nth(0)).toContainText('una columna')
+  await expect(dialog.locator('.readwarning').nth(1)).toContainText('128 KiB')
+  await dialog.getByRole('button', { name: 'Cancelar' }).click()
+})

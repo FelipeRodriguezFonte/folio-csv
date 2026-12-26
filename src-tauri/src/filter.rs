@@ -331,7 +331,7 @@ pub fn compile(query: &Query, width: usize) -> Result<Filter, String> {
                 "gt" | "gte" | "lt" | "lte" | "between" => {
                     let value = parse_scalar(&rule.value).ok_or_else(|| {
                         format!(
-                            "Valor '{}' no es un número ni una fecha ISO válida en {context}",
+                            "Valor '{}' no es un número ni una fecha válida (AAAA-MM-DD o DD/MM/AAAA) en {context}",
                             rule.value
                         )
                     })?;
@@ -343,7 +343,12 @@ pub fn compile(query: &Query, width: usize) -> Result<Filter, String> {
                         _ => CompareOp::Between,
                     };
                     let value2 = if matches!(op, CompareOp::Between) {
-                        Some(parse_scalar(&rule.value2).ok_or_else(|| format!("Segundo valor '{}' no es un número ni una fecha ISO válida en {context}", rule.value2))?)
+                        Some(parse_scalar(&rule.value2).ok_or_else(|| {
+                            format!(
+                                "Segundo valor '{}' no es un número ni una fecha válida (AAAA-MM-DD o DD/MM/AAAA) en {context}",
+                                rule.value2
+                            )
+                        })?)
                     } else {
                         None
                     };
@@ -425,13 +430,53 @@ fn parse_mode(mode: &str, context: &str) -> Result<MatchMode, String> {
 }
 
 // Los números aceptan punto o coma decimal, sin separadores de miles. Las fechas
-// aceptan YYYY-MM-DD o fecha/hora ISO con segundos, opcionalmente fracción y Z/offset.
+// aceptan YYYY-MM-DD, DD/MM/YYYY o fecha/hora ISO con segundos, fracción y Z/offset.
 fn parse_scalar(s: &str) -> Option<Scalar> {
     let s = s.trim();
-    if let Some(date) = parse_iso_date(s) {
+    if let Some(date) = parse_date(s) {
         return Some(Scalar::Date(date));
     }
     decimal(s).map(Scalar::Number)
+}
+
+pub(crate) fn parse_date(s: &str) -> Option<i128> {
+    parse_iso_date(s).or_else(|| parse_dmy_date(s))
+}
+
+pub(crate) fn parse_dmy_date(s: &str) -> Option<i128> {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[2] != b'/' || b[5] != b'/' {
+        return None;
+    }
+    let day = digits(&b[0..2])? as i64;
+    let month = digits(&b[3..5])? as i64;
+    let year = digits(&b[6..10])? as i64;
+    civil_seconds(year, month, day).map(|secs| i128::from(secs) * 1_000_000_000)
+}
+
+fn civil_seconds(year: i64, month: i64, day: i64) -> Option<i64> {
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if day < 1 || day > days[(month - 1) as usize] {
+        return None;
+    }
+    Some(civil_days(year, month, day) * 86400)
 }
 
 pub(crate) fn decimal(s: &str) -> Option<f64> {
@@ -475,28 +520,7 @@ fn parse_iso_date(s: &str) -> Option<i128> {
     let year = digits(&b[0..4])? as i64;
     let month = digits(&b[5..7])? as i64;
     let day = digits(&b[8..10])? as i64;
-    if !(1..=12).contains(&month) {
-        return None;
-    }
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let days = [
-        31,
-        if leap { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
-    if day < 1 || day > days[(month - 1) as usize] {
-        return None;
-    }
-    let mut seconds = civil_days(year, month, day) * 86400;
+    let mut seconds = civil_seconds(year, month, day)?;
     if b.len() == 10 {
         return Some(i128::from(seconds) * 1_000_000_000);
     }
@@ -660,5 +684,37 @@ mod tests {
         q.groups[0].rules[0] = rule("eq", "");
         q.groups[0].rules[0].column = 2;
         assert!(compile(&q, 1).err().unwrap().contains("columna"));
+    }
+
+    #[test]
+    fn dmy_dates_compare_with_iso_and_reject_invalid_calendar_and_codes() {
+        let q = Query {
+            groups: vec![Group {
+                rules: vec![Rule {
+                    column: 0,
+                    op: "between".into(),
+                    value: "29/02/2024".into(),
+                    value2: "2024-03-02".into(),
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let f = compile(&q, 1).unwrap();
+        assert!(f.matches(&row(&["29/02/2024"])));
+        assert!(f.matches(&row(&["01/03/2024"])));
+        assert!(f.matches(&row(&["2024-03-01"])));
+        assert!(!f.matches(&row(&["28/02/2024"])));
+        assert!(!f.matches(&row(&["ES/MA/0001"])));
+        for bad in ["29/02/2023", "31/04/2024", "00/05/2024", "ES/MA/0001", "99/99/9999"] {
+            let bad_q = Query {
+                groups: vec![Group {
+                    rules: vec![rule("gte", bad)],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            assert!(compile(&bad_q, 1).is_err(), "should reject {bad}");
+        }
     }
 }

@@ -413,11 +413,26 @@ export function Grid({
           const row = getRow(selected.index)
           if (row && data && selected.col >= data.from && selected.col < data.to) {
             e.preventDefault()
-            if (row.truncated.includes(selected.col))
-              full(row, selected.col)
-                .then((v) => navigator.clipboard.writeText(v))
-                .catch(() => report('Abre la celda para copiar el texto completo.'))
-            else e.clipboardData.setData('text/plain', row.cells[selected.col - data.from])
+            if (row.truncated.includes(selected.col)) {
+              const load = full(row, selected.col)
+              if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+                navigator.clipboard
+                  .write([
+                    new ClipboardItem({
+                      'text/plain': load.then((v) => new Blob([v], { type: 'text/plain' })),
+                    }),
+                  ])
+                  .catch(() =>
+                    load
+                      .then((v) => navigator.clipboard.writeText(v))
+                      .catch(() => report('Abre la celda para copiar el texto completo.')),
+                  )
+              } else {
+                load
+                  .then((v) => navigator.clipboard.writeText(v))
+                  .catch(() => report('Abre la celda para copiar el texto completo.'))
+              }
+            } else e.clipboardData.setData('text/plain', row.cells[selected.col - data.from])
           }
         }
       }}
@@ -633,22 +648,28 @@ export function Grid({
             </>
           ) : (
             <>
-              <button onClick={() => sort({ column: menu.col, desc: false })}>
+              <button
+                disabled={busy || !info.status.ready}
+                onClick={() => sort({ column: menu.col, desc: false })}
+              >
                 <ArrowDownAZ />
                 Orden ascendente
               </button>
-              <button onClick={() => sort({ column: menu.col, desc: true })}>
+              <button
+                disabled={busy || !info.status.ready}
+                onClick={() => sort({ column: menu.col, desc: true })}
+              >
                 <ArrowUpZA />
                 Orden descendente
               </button>
               {doc.sort && (
-                <button onClick={() => sort(null)}>
+                <button disabled={busy || !info.status.ready} onClick={() => sort(null)}>
                   <X />
                   Quitar orden
                 </button>
               )}
               <hr />
-              <button onClick={() => filter(menu.col)}>
+              <button disabled={busy || !info.status.ready} onClick={() => filter(menu.col)}>
                 <Filter />
                 Filtrar por esta columna
               </button>

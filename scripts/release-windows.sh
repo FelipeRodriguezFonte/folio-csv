@@ -12,6 +12,7 @@ target=x86_64-pc-windows-gnullvm
 cargo build --locked --manifest-path src-tauri/Cargo.toml --release --features custom-protocol --target "$target" --bin folio-csv
 base=src-tauri/target/$target/release
 dest="release/Folio CSV Windows"
+rm -rf "$dest" "release/Folio-CSV-Windows-x64.zip"
 mkdir -p "$dest"
 cp "$base/folio-csv.exe" "$dest/Folio CSV.exe"
 loader=$(find "$base/build" -path '*/out/x64/WebView2Loader.dll' -print -quit)

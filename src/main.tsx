@@ -152,6 +152,13 @@ function App() {
       }
     }
     setDocs((a) => a.filter((d) => d.id !== id))
+    setTasks((a) => {
+      if (!(id in a)) return a
+      const next = { ...a }
+      delete next[id]
+      return next
+    })
+    delete job.current[id]
     request('close', { id }).catch(error)
   }
   function confirmClose(d: Doc, accept: () => void) {
@@ -177,12 +184,30 @@ function App() {
     loading.current.add(key)
     isOpening((v) => v + 1)
     try {
-      const { id, info } = await request<{ id: number; info: Info }>('open', { path, format })
+      const { id, info } = await request<{ id: number; info: Info }>('open', {
+        path,
+        format,
+        replace: replaces ?? null,
+      })
+      const existing = latest.current.find((x) => x.id === id)
+      if (existing && !replaces) {
+        switchTo(existing)
+        return
+      }
       const views = persisted<View[]>(keyFor(info), info.path ? [] : demoViews)
       const d: Doc = { id, info, query: clean(), sort: null, views, hidden: [], widths: {}, saved: -1 }
       setDocs((a) => [...a.filter((x) => x.id !== replaces), d])
       switchTo(d)
-      if (replaces) await request('close', { id: replaces })
+      if (replaces) {
+        setTasks((a) => {
+          if (!(replaces in a)) return a
+          const next = { ...a }
+          delete next[replaces]
+          return next
+        })
+        delete job.current[replaces]
+        await request('close', { id: replaces })
+      }
     } catch (e) {
       error(e)
     } finally {
@@ -525,44 +550,46 @@ function App() {
     setColumnSearch('')
     setMenu(menu === m ? null : m)
   }
-  useEffect(() => {
-    function key(e: KeyboardEvent) {
-      if (confirm || modal || structure || previewPath) return
-      if (e.key === 'Escape') {
-        setMenu(null)
-        return
-      }
-      if (!e.metaKey && !e.ctrlKey) return
-      const k = e.key.toLowerCase(),
-        text = (e.target as Element)?.matches('input, textarea')
-      if (k === 'o') {
-        e.preventDefault()
-        void pick(e.shiftKey)
-      } else if (k === 'f' && doc) {
-        e.preventDefault()
-        if (e.shiftKey && !busy) show('filters')
-        else {
-          searchRef.current?.focus()
-          searchRef.current?.select()
-        }
-      } else if (k === 'g' && doc && doc.info.status.count) {
-        e.preventDefault()
-        setJump('')
-        show('goto')
-      } else if (k === 's' && !busy) {
-        e.preventDefault()
-        show('save')
-      } else if (!text && (k === 'z' || k === 'y') && doc && !task) {
-        e.preventDefault()
-        void change('history', { redo: e.shiftKey || k === 'y' })
-      } else if (k === ',') {
-        e.preventDefault()
-        show('settings')
-      }
+  const keyHandler = useRef<(e: KeyboardEvent) => void>(() => {})
+  keyHandler.current = (e: KeyboardEvent) => {
+    if (confirm || modal || structure || previewPath) return
+    if (e.key === 'Escape') {
+      setMenu(null)
+      return
     }
-    window.addEventListener('keydown', key)
-    return () => window.removeEventListener('keydown', key)
-  })
+    if (!e.metaKey && !e.ctrlKey) return
+    const k = e.key.toLowerCase(),
+      text = (e.target as Element)?.matches('input, textarea')
+    if (k === 'o') {
+      e.preventDefault()
+      void pick(e.shiftKey)
+    } else if (k === 'f' && doc) {
+      e.preventDefault()
+      if (e.shiftKey && !busy) show('filters')
+      else {
+        searchRef.current?.focus()
+        searchRef.current?.select()
+      }
+    } else if (k === 'g' && doc && doc.info.status.count) {
+      e.preventDefault()
+      setJump('')
+      show('goto')
+    } else if (k === 's' && !busy) {
+      e.preventDefault()
+      show('save')
+    } else if (!text && (k === 'z' || k === 'y') && doc && !task) {
+      e.preventDefault()
+      void change('history', { redo: e.shiftKey || k === 'y' })
+    } else if (k === ',') {
+      e.preventDefault()
+      show('settings')
+    }
+  }
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => keyHandler.current(e)
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
   const color = active ? viewColors[viewIndex % viewColors.length] : ''
   const progress = task ? Math.min(1, (status?.work ?? 0) / Math.max(1, task.total)) : (status?.progress ?? 0)
   const isMac = mac && native
