@@ -1450,3 +1450,135 @@ select.mode {
     display: none;
   }
 }
+
+.addwrap {
+  position: relative;
+  flex: none;
+}
+.additem {
+  color: var(--brand);
+  background: var(--tint);
+  border-color: var(--soft);
+}
+.additem svg:last-child {
+  width: 13px;
+  margin-left: 1px;
+}
+.addmenu {
+  top: 42px;
+  right: 0;
+}
+.index .rowactions {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  justify-content: center;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  color: inherit;
+}
+.rowactions svg {
+  position: absolute;
+  right: 2px;
+  opacity: 0;
+  width: 11px;
+  height: 11px;
+}
+.rowactions:hover svg,
+.rowactions:focus-visible svg {
+  opacity: 1;
+}
+.index .rowactions:hover,
+.index .rowactions:focus-visible,
+.index .rowactions.newrow {
+  background: var(--soft);
+  color: var(--brand);
+}
+.index .rowactions.newrow::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background: var(--brand);
+}
+.gridmenu {
+  width: 230px;
+  max-height: calc(100vh - 16px);
+  overflow: auto;
+}
+.popup button.removeitem,
+.popup button.removeitem svg,
+.formerror {
+  color: var(--red);
+}
+.popup button.removeitem:hover:not(:disabled) {
+  background: var(--redBg);
+}
+.rowtools {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  background: var(--header);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 13px 15px;
+}
+.rowtools .hint {
+  flex: 1;
+}
+.rowtools label {
+  flex: none;
+}
+.rowtools input {
+  width: 155px;
+}
+.fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px 21px;
+}
+.fieldname,
+.pastehint {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.fieldname svg,
+.pastehint svg {
+  height: 15px;
+  width: 15px;
+  color: var(--muted);
+  flex: none;
+}
+.fields textarea {
+  min-width: 0;
+  resize: vertical;
+  min-height: 36px;
+  max-height: 135px;
+  padding: 8px 10px;
+  line-height: 18px;
+  border: 1px solid var(--edge);
+  background: var(--bg);
+  border-radius: 7px;
+  font-size: 13px;
+  font-weight: 420;
+}
+.fields textarea:focus {
+  outline: 0;
+  border-color: var(--focus);
+  box-shadow: 0 0 0 3px var(--soft);
+}
+@media (max-width: 930px) {
+  .additem svg:last-child {
+    display: none;
+  }
+  .rowtools {
+    flex-wrap: wrap;
+  }
+  .rowtools input {
+    width: 139px;
+  }
+}

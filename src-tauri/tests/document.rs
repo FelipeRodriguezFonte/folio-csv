@@ -430,3 +430,273 @@ fn projected_prefix_respects_bom_ragged_fields_and_non_utf8_files() {
         assert_eq!(s.count, 2);
     }
 }
+
+use folio_csv::engine::Structure::*;
+#[test]
+fn structural_edits_keep_identity_and_round_trip_with_filters() {
+    let source = b"id;city;cost\r\n1;Vigo;15\r\n2;Lugo;5\r\n3;Vigo;10\r\n";
+    let (f, d) = open(source, Format::default());
+    d.edit(2, 2, "8".into()).unwrap();
+    let filter = q(
+        r#"{"mode":"all","groups":[{"mode":"all","rules":[{"column":1,"op":"eq","value":"Vigo"}]}]}"#,
+    );
+    d.query(
+        filter,
+        Some(Sort {
+            column: 2,
+            desc: false,
+        }),
+    )
+    .unwrap();
+    let s = d
+        .structure(AddColumn {
+            at: 1,
+            name: "check".into(),
+            initial: "uno;dos".into(),
+        })
+        .unwrap();
+    assert_eq!(s.query.groups[0].rules[0].column, 2);
+    assert_eq!(s.sort.unwrap().column, 3);
+    assert_eq!(s.status.count, 2);
+    d.structure(AddRow {
+        at: 1,
+        values: vec!["4".into(), "a\nb".into(), "Vigo".into(), "9".into()],
+    })
+    .unwrap();
+    let order = || {
+        d.page(0, 20, 0, 4)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.cells[0].clone())
+            .collect::<String>()
+    };
+    assert_eq!(order(), "341");
+    d.structure(RemoveRow { at: 0 }).unwrap();
+    assert_eq!(order(), "34");
+    assert_eq!(d.cell(2, 3).unwrap(), "8");
+    d.edit_row(0, vec![(0, "0".into()), (2, "León".into())])
+        .unwrap();
+    assert_eq!(order(), "3");
+    d.history(false).unwrap();
+    assert_eq!(order(), "34");
+    assert_eq!(d.row_values(0).unwrap(), ["4", "a\nb", "Vigo", "9"]);
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("view.csv");
+    assert_eq!(d.save(&path, true).unwrap(), 2);
+    let reopened = Document::open(
+        Some(path),
+        Format {
+            separator: Some(";".into()),
+            ..Format::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(reopened.info().columns[1].name, "check");
+    assert_eq!(
+        reopened.row_values(0).unwrap(),
+        ["3", "uno;dos", "Vigo", "8"]
+    );
+    assert_eq!(reopened.row_values(1).unwrap(), ["4", "a\nb", "Vigo", "9"]);
+    d.structure(RemoveColumn { at: 2 }).unwrap();
+    assert!(d.info().query.groups.is_empty());
+    assert!(d.info().sort.is_none());
+    assert_eq!(d.status().count, 3);
+    let full = tmp.path().join("full.csv");
+    assert_eq!(d.save(&full, false).unwrap(), 3);
+    assert_eq!(
+        std::fs::read_to_string(full).unwrap(),
+        "id;check;cost\n4;\"a\nb\";9\n2;\"uno;dos\";5\n3;\"uno;dos\";8\n"
+    );
+    for _ in 0..5 {
+        d.history(false).unwrap();
+    }
+    assert_eq!(d.status().changes, 0);
+    assert_eq!(d.row_values(2).unwrap(), ["3", "Vigo", "10"]);
+    for _ in 0..5 {
+        d.history(true).unwrap();
+    }
+    assert_eq!(d.row_values(2).unwrap(), ["3", "uno;dos", "8"]);
+    assert_eq!(std::fs::read(f.path()).unwrap(), source);
+}
+#[test]
+fn splice_boundaries_empty_table_and_headerless_export() {
+    let (_f, d) = open(b"x,y\n", Format::default());
+    assert!(d.structure(RemoveRow { at: 0 }).is_err());
+    d.structure(AddRow {
+        at: 0,
+        values: vec!["a".into()],
+    })
+    .unwrap();
+    d.edit(0, 0, "".into()).unwrap();
+    assert_eq!(d.cell(0, 0).unwrap(), "");
+    d.history(false).unwrap();
+    assert_eq!(d.cell(0, 0).unwrap(), "a");
+    d.structure(RemoveRow { at: 0 }).unwrap();
+    assert_eq!(d.status().count, 0);
+    assert!(d.cell(0, 0).is_err());
+    d.history(false).unwrap();
+    assert_eq!(d.row_values(0).unwrap(), ["a", ""]);
+    assert!(d
+        .structure(AddColumn {
+            at: 0,
+            name: " X ".into(),
+            initial: String::new()
+        })
+        .is_err());
+    d.structure(RemoveColumn { at: 0 }).unwrap();
+    assert!(d.structure(RemoveColumn { at: 0 }).is_err());
+    let (_g, d) = open(
+        b"4,5\n6,7\n",
+        Format {
+            no_header: true,
+            ..Default::default()
+        },
+    );
+    d.structure(AddColumn {
+        at: 0,
+        name: "aux".into(),
+        initial: "a".into(),
+    })
+    .unwrap();
+    d.structure(RemoveColumn { at: 2 }).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("out.csv");
+    d.save(&dest, false).unwrap();
+    assert_eq!(std::fs::read_to_string(dest).unwrap(), "a,4\na,6\n");
+}
+#[test]
+fn projected_scans_after_splices_cover_insertions_edits_and_deleted_fields() {
+    let mut csv = "id;city;note\r\n".to_string();
+    for i in 0..35000 {
+        csv.push_str(&format!(
+            "{i};{};\"line1\r\nline2\"\r\n",
+            if i % 17 == 0 { "Vigo" } else { "Lugo" }
+        ));
+    }
+    let (_f, d) = open(csv.as_bytes(), Format::default());
+    d.structure(RemoveRow { at: 0 }).unwrap();
+    d.structure(AddRow {
+        at: 8191,
+        values: vec!["new".into(), "Vigo".into(), "abc".into()],
+    })
+    .unwrap();
+    d.structure(AddRow {
+        at: 10000,
+        values: vec!["new2".into(), "Vigo".into()],
+    })
+    .unwrap();
+    d.structure(AddColumn {
+        at: 0,
+        name: "aux".into(),
+        initial: "default".into(),
+    })
+    .unwrap();
+    d.edit(22001, 2, "Vigo".into()).unwrap();
+    d.edit(8191, 0, "special".into()).unwrap();
+    let mut query = q(r#"{"groups":[{"rules":[{"column":2,"op":"eq","value":"Vigo"}]}]}"#);
+    let all = d.query(query.clone(), None).unwrap();
+    let mut expected: Vec<_> = (1..35000).map(|i| i.to_string()).collect();
+    expected.insert(8191, "new".into());
+    expected.insert(10000, "new2".into());
+    let wanted = expected
+        .iter()
+        .enumerate()
+        .filter(|(i, s)| *i == 22001 || s.parse::<usize>().map_or(true, |n| n % 17 == 0))
+        .map(|(_, s)| s.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(all.count, wanted.len() as u64);
+    let got = (0..all.count)
+        .step_by(200)
+        .flat_map(|i| d.page(i, 200, 1, 2).unwrap())
+        .map(|r| r.cells[0].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(got, wanted);
+    query.search = "new".into();
+    let s = d.query(query, None).unwrap();
+    assert_eq!(s.execution.unwrap().mode, "incremental");
+    assert_eq!(s.count, 2);
+    let s = d
+        .query(
+            q(r#"{"groups":[{"rules":[{"column":0,"op":"eq","value":"special"}]}]}"#),
+            None,
+        )
+        .unwrap();
+    assert_eq!(s.count, 1);
+    assert_eq!(d.page(0, 1, 0, 3).unwrap()[0].id, 8191);
+    d.structure(RemoveColumn { at: 2 }).unwrap();
+    assert_eq!(d.query(q(r#"{"search":"Vigo"}"#), None).unwrap().count, 0);
+}
+
+#[test]
+fn parallel_index_and_streaming_fallback_keep_crlf_boundaries() {
+    let mut csv = "id;name;note\r\n".to_string();
+    for i in 0..110_000 {
+        let note = if i == 80000 {
+            format!("\"{}\nend\"", "x".repeat(2_200_000))
+        } else {
+            format!("\"Campo {i}; con \"\"comillas\"\"\r\ny dos líneas de texto\"")
+        };
+        if i % 131 == 0 {
+            csv.push_str("\r\n");
+        }
+        csv.push_str(&format!("{i};Gómez;{note}\r\n"));
+    }
+    let (_f, d) = open(csv.as_bytes(), Format::default());
+    assert_eq!(d.status().total, 110_000);
+    let s = d
+        .query(
+            q(r#"{"groups":[{"rules":[{"column":0,"op":"gte","value":"99990"}]}]}"#),
+            None,
+        )
+        .unwrap();
+    assert_eq!(s.count, 10010);
+    for id in (0..110_000)
+        .step_by(113)
+        .chain([79999, 80000, 80001, 109999])
+    {
+        assert_eq!(d.cell(id, 0).unwrap(), id.to_string());
+        assert_eq!(d.cell(id, 1).unwrap(), "Gómez");
+    }
+    assert!(d.cell(80000, 2).unwrap().ends_with("\nend"));
+    assert_eq!(
+        d.page(10009, 1, 0, 2).unwrap()[0].cells,
+        ["109999", "Gómez"]
+    );
+}
+
+#[test]
+fn row_splices_match_a_dense_table_with_repeated_undo_redo() {
+    let (_f, d) = open(b"id;name\n1;A\n2;B\n3;C\n", Format::default());
+    let mut model = vec![String::from("1"), String::from("2"), String::from("3")];
+    let actual = || {
+        d.page(0, 256, 0, 1)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.cells[0].clone())
+            .collect::<Vec<_>>()
+    };
+    let mut rng = 43usize;
+    for i in 0..200 {
+        rng = rng.wrapping_mul(65537).wrapping_add(943);
+        let before = model.clone();
+        if model.is_empty() || rng % 5 < 3 {
+            let at = rng % (model.len() + 1);
+            let name = format!("n{i}");
+            d.structure(AddRow {
+                at: at as u64,
+                values: vec![name.clone()],
+            })
+            .unwrap();
+            model.insert(at, name);
+        } else {
+            let at = rng % model.len();
+            model.remove(at);
+            d.structure(RemoveRow { at: at as u64 }).unwrap();
+        }
+        assert_eq!(actual(), model);
+        d.history(false).unwrap();
+        assert_eq!(actual(), before);
+        d.history(true).unwrap();
+        assert_eq!(actual(), model);
+    }
+}

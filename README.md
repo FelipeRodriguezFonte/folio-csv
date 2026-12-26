@@ -23,6 +23,20 @@ Folio se ejecuta desde una carpeta del usuario sin instalar servicios ni solicit
 6. **Guardar como** permite guardar el archivo completo en su orden original o exportar los resultados en el orden de la vista. Se incluyen las columnas ocultas. La aplicación conserva el separador y escribe en UTF-8. El entrecomillado y los finales de línea pueden cambiar. Elige un destino distinto del original.
 7. Si la barra lateral está oculta, usa el icono del panel en la parte superior para acceder a las vistas, al tema oscuro y a los atajos.
 
+## Editar filas, columnas y celdas
+
+- **Añadir → Añadir fila** permite elegir la posición en el archivo, rellenar los campos o dejarlos en blanco. En tablas anchas puedes buscar un campo por nombre. Si una fila nueva queda fuera del filtro, Folio te avisa.
+- Pulsa el **número de fila** o haz clic derecho en una celda para editar varios campos a la vez, insertar una fila encima o debajo, o eliminar la fila. El número corresponde a la posición actual en el archivo antes de filtrar y ordenar. El salto de la barra inferior usa la posición en el resultado visible.
+- Pulsa **Añadir → Añadir columna** para elegir un nombre, una posición y un valor inicial opcional. Se aplica a todas las filas, incluso las que quedan fuera del filtro. El menú de la cabecera permite insertar a la izquierda o a la derecha y eliminar la columna.
+- Para borrar un valor, selecciona su celda y pulsa **Supr** o **Retroceso**. También puedes usar **Vaciar celda** con el botón derecho. Al pegar una fila con tabuladores desde una hoja de cálculo se rellenan las columnas visibles desde la celda seleccionada. El formulario de fila permite pegar también en campos ocultos.
+- Antes de borrar una fila o columna, Folio pide confirmación. **Deshacer** y **Rehacer** incluyen los cambios de estructura y tratan la edición conjunta de varios campos como una sola operación.
+
+![Formulario para insertar una fila](docs/insertar-fila.png)
+
+Los cambios quedan en memoria hasta que uses **Guardar como**. Una copia completa respeta las inserciones y eliminaciones en el orden del documento. Exportar la vista conserva los resultados en el orden mostrado. Ambas opciones incluyen las columnas ocultas y conservan el CSV de origen. Si el archivo carece de cabecera, los nombres de las columnas nuevas solo aparecen en la interfaz.
+
+Las condiciones y el orden se adaptan cuando se desplazan las columnas. La vista vuelve a todas las filas si quitas una columna usada para filtrar u ordenar, o si cambias la estructura de columnas durante una búsqueda global.
+
 ## Cómo combinar filtros
 
 ![Editor de filtros con dos grupos](docs/filtros.png)
@@ -33,8 +47,6 @@ Para encontrar los pedidos de Madrid o Vigo con importe entre 500 y 1200 que sig
 - En el segundo grupo selecciona **Alguna condición (O)**. Usa `Estado → es igual a → Pendiente` y `Estado → es igual a → En tránsito`.
 
 Los rangos incluyen ambos límites. Los operadores de comparación interpretan números decimales con punto o coma, sin separadores de miles, y fechas ISO como `2026-04-15`. Las fechas con hora admiten segundos y zona. La igualdad compara el texto literal. También hay operadores de prefijo, sufijo, vacío, exclusión y expresiones regulares de Rust. En las listas, **Elegir** sugiere hasta 100 valores a partir de las primeras 2048 filas. Puedes escribir otros valores separados por `|`.
-
-El número de la izquierda identifica la fila de datos original. El salto de fila de la barra inferior usa la posición dentro del resultado visible.
 
 ### Tiempo de consulta
 
@@ -64,11 +76,13 @@ Junto al tiempo aparece el método usado. Al situar el cursor sobre el cronómet
 
 ## Rendimiento y límites
 
-El motor procesa las primeras 256 filas y continúa leyendo en segundo plano. Guarda un desplazamiento de 64 bits cada 64 registros. La cuadrícula virtualiza filas y columnas y recorta la previsualización de cada campo a 4096 bytes. Al editar se recupera el valor completo. El filtro y la ordenación trabajan sobre el archivo entero cuando termina la lectura inicial.
+El motor procesa las primeras 256 filas y continúa leyendo en segundo plano. Para archivos grandes distribuye bloques de hasta 2 MiB entre un máximo de 10 hilos. Respeta las comillas y los saltos de línea de cada registro. Si no encuentra una separación fiable, continúa con el lector secuencial. Guarda un desplazamiento de 64 bits cada 64 registros. La cuadrícula virtualiza filas y columnas y recorta la previsualización de cada campo a 4096 bytes. Al editar se recupera el valor completo. El filtro y la ordenación trabajan sobre el archivo entero cuando termina la lectura inicial.
 
 El índice básico ocupa aproximadamente 0,125 bytes por fila, además del espacio reservado por los vectores. La lectura en paralelo también guarda un byte por registro para las primeras 67.108.864 filas, con un máximo de 64 MiB por archivo. Ese byte permite saltarse el resto de la fila una vez leídas las columnas que requiere el filtro. En el CSV de 5 GB se usan unos 33 MiB de datos adicionales para estas longitudes, más la capacidad reservada por el vector.
 
-La lectura abreviada se usa para condiciones sobre las primeras 16 columnas de un CSV UTF-8 cuando quedan columnas a la derecha, sin ediciones, búsqueda global ni ordenación. Ante registros de más de 255 bytes o campos entrecomillados en las columnas que hay que leer, Folio procesa el bloque entero con el lector CSV habitual. Los saltos de línea de las demás columnas se resuelven con los límites de registro del índice.
+En archivos UTF-8, el filtro puede comparar las primeras 16 columnas de origen directamente en el búfer de lectura, sin copiar cada registro. Este camino se usa sin búsqueda global ni ordenación. Cuando hay campos entrecomillados en las columnas necesarias, registros de más de 255 bytes o ediciones de celdas, el motor usa el lector CSV completo en los bloques afectados.
+
+Las inserciones y eliminaciones se representan mediante tramos de filas de origen y referencias estables a las columnas. Un valor inicial común se guarda una sola vez. Así se puede añadir una columna a millones de filas sin reescribir todo el archivo. Las operaciones de deshacer guardan los cambios individuales.
 
 Una vista filtrada u ordenada conserva un identificador de 8 bytes por resultado. Las claves de ordenación se dividen en bloques con un objetivo de 64 MiB antes de mezclarse mediante archivos temporales. Las ediciones recalculan la pertenencia y la posición de la fila afectada. La memoria real también depende del tamaño de cada registro, las ediciones, las vistas activas y el motor de la interfaz. Ordenar archivos grandes y guardar copias requiere espacio de disco libre.
 
@@ -76,19 +90,20 @@ Por archivo abierto se conservan hasta ocho consultas recientes con un límite c
 
 ### Prueba con Pedidos-5GB.csv
 
-La prueba automatizada usa la interfaz en Chromium y el motor de Rust en modo release sobre un Mac con M1 Max de 10 núcleos. El archivo tiene 4.999.999.875 bytes, 17 columnas y 34.379.765 registros. El filtro combina `Ciudad = Madrid`, `Estado = En tránsito` e `Importe ≥ 500` mediante **Y**. La versión anterior tardó 8,47 s en la misma prueba.
+La prueba automatizada usa la interfaz en Chromium y el motor de Rust en modo release sobre un Mac con M1 Max de 10 núcleos. El archivo tiene 4.999.999.875 bytes, 17 columnas y 34.379.765 registros. El filtro combina `Ciudad = Madrid`, `Estado = En tránsito` e `Importe ≥ 500` mediante **Y**. El primer prototipo tardó 8,47 s. En Folio 0.1.0 la mediana fue de 692 ms. Estas son las mediciones de Folio 0.2.0.
 
 | Operación | Filas evaluadas | Coincidencias | Prueba 1 | Prueba 2 | Prueba 3 | Mediana |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Filtro completo en paralelo | 34.379.765 | 152.897 | 667 ms | 735 ms | 692 ms | 692 ms |
-| Repetición desde caché | 0 | 152.897 | 16 ms | 2 ms | 16 ms | 16 ms |
-| Añadir `Canal = Web` con **Y** | 152.897 | 35.738 | 89 ms | 102 ms | 93 ms | 93 ms |
+| Filtro completo en paralelo | 34.379.765 | 152.897 | 493 ms | 407 ms | 437 ms | 437 ms |
+| Repetición desde caché | 0 | 152.897 | 2 ms | 2 ms | 2 ms | 2 ms |
+| Añadir `Canal = Web` con **Y** | 152.897 | 35.738 | 83 ms | 87 ms | 183 ms | 87 ms |
+| Recalcular las cuatro reglas tras insertar una columna y una fila coincidente | 34.379.766 | 35.739 | 529 ms | 481 ms | 475 ms | 481 ms |
 
-En la aplicación nativa de macOS, la primera ejecución del filtro sobre el archivo recién indexado marcó **827 ms** en la barra inferior. Evaluó las 34.379.765 filas con 10 hilos. Esta prueba usa la vista local «Madrid · En tránsito · ≥ 500», que guarda los criterios de búsqueda y ordenación. Los resultados se descartan al cerrar el archivo.
+En la aplicación nativa de macOS, la primera ejecución del filtro sobre el archivo recién indexado marcó **643 ms** en la barra inferior. Evaluó las 34.379.765 filas con 10 hilos. Esta prueba usa la vista local «Madrid · En tránsito · ≥ 500», que guarda los criterios de búsqueda y ordenación. Los resultados se descartan al cerrar el archivo.
 
-Al comparar ambas versiones se comprobó que coinciden todos los números de pedido y sus posiciones originales, tanto en el filtro de tres condiciones como al añadir Canal Web.
+Al comparar el motor inicial con el de Folio 0.2.0 se comprobó que coinciden todos los números de pedido y sus posiciones originales, tanto en el filtro de tres condiciones como al añadir Canal Web.
 
-Cada prueba arranca un proceso independiente, abre el archivo y espera a que termine el índice antes de medir. La primera consulta de cada prueba parte de una caché de resultados vacía. El sistema operativo puede conservar datos del archivo en memoria. La indexación se mide aparte. En un ensayo independiente con el motor, tardó 10,50 s. Los tiempos dependen del equipo, de la carga del sistema, de la selectividad y de los operadores.
+Cada prueba arranca un proceso independiente, abre el archivo y espera a que termine el índice antes de medir. La primera consulta de cada prueba parte de una caché de resultados vacía. El sistema operativo puede conservar datos del archivo en memoria. La indexación se mide aparte. En tres ensayos independientes del motor, abrir e indexar el archivo tardó 1,633 s, 1,529 s y 1,623 s, con una mediana de 1,623 s. En la prueba previa tardó 10,50 s. Los tiempos dependen del equipo, de la carga del sistema, de la selectividad y de los operadores.
 
 [Ver la consulta incremental en la barra inferior](docs/tiempo-incremental.png)
 

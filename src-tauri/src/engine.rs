@@ -1,5 +1,7 @@
 use crate::filter::{self, Query};
+mod indexing;
 mod query;
+mod structure;
 use csv::{ByteRecord, ReaderBuilder};
 use encoding_rs::WINDOWS_1252;
 use query::Cache;
@@ -12,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
+pub use structure::Structure;
+use structure::{Layout, Mutation};
 
 pub type Result<T> = std::result::Result<T, String>;
 type Edits = HashMap<u64, BTreeMap<usize, String>>;
@@ -63,6 +67,10 @@ pub struct Info {
     pub size: u64,
     pub format: Format,
     pub columns: Vec<Column>,
+    pub column_keys: Vec<usize>,
+    pub defaults: Vec<String>,
+    pub query: Query,
+    pub sort: Option<Sort>,
     pub status: Status,
 }
 #[derive(Serialize, Debug)]
@@ -85,6 +93,7 @@ pub struct Status {
 pub struct Row {
     pub id: u64,
     pub cells: Vec<String>,
+    pub added: bool,
     pub changed: Vec<usize>,
     pub truncated: Vec<usize>,
 }
@@ -110,6 +119,7 @@ fn note_length(lengths: &mut Vec<u8>, row: &ByteRecord, csv: &Reader) {
 #[derive(Clone)]
 struct Change {
     id: u64,
+    source: u64,
     column: usize,
     before: Option<String>,
     after: Option<String>,
@@ -117,8 +127,10 @@ struct Change {
 #[derive(Default)]
 struct History {
     edits: Arc<Edits>,
-    undo: Vec<Change>,
-    redo: Vec<Change>,
+    layout: Arc<Layout>,
+    undo: Vec<Mutation>,
+    redo: Vec<Mutation>,
+    structural: usize,
     changes: usize,
 }
 impl History {
@@ -129,7 +141,7 @@ impl History {
             &change.before
         };
         let map = Arc::make_mut(&mut self.edits);
-        let row = map.entry(change.id).or_default();
+        let row = map.entry(change.source).or_default();
         if let Some(v) = value {
             if row.insert(change.column, v.clone()).is_none() {
                 self.changes += 1;
@@ -139,7 +151,7 @@ impl History {
                 self.changes -= 1;
             }
             if row.is_empty() {
-                map.remove(&change.id);
+                map.remove(&change.source);
             }
         }
     }
@@ -148,6 +160,7 @@ impl History {
 #[derive(Default)]
 struct View {
     cache: Cache,
+    reusable: bool,
     query: Option<Query>,
     execution: Option<Execution>,
     filter: Option<filter::Filter>,
@@ -501,7 +514,11 @@ impl Document {
 
     fn scan(&self, mut csv: Reader) -> Result<()> {
         let mut row = ByteRecord::new();
-        let mut n = SAMPLE;
+        if self.parallel_index(&mut csv)? {
+            return Ok(());
+        }
+        let mut n = self.index.read().unwrap().total;
+        let mut previous = self.index.read().unwrap().bytes;
         let mut width = 0;
         let mut offsets = Vec::with_capacity(256);
         let mut lengths = std::mem::take(&mut self.index.write().unwrap().lengths);
@@ -509,9 +526,13 @@ impl Document {
             let more = csv.read_byte_record(&mut row).map_err(err)?;
             if more {
                 if n.is_multiple_of(STEP) {
-                    offsets.push(row.position().unwrap().byte());
+                    offsets.push(previous);
                 }
-                note_length(&mut lengths, &row, &csv);
+                let end = csv.position().byte();
+                if lengths.len() < MAX_LENGTH_BYTES {
+                    lengths.push(u8::try_from(end - previous).unwrap_or(0));
+                }
+                previous = end;
                 n += 1;
                 width = width.max(row.len());
                 if !self.latin && std::str::from_utf8(row.as_slice()).is_err() {
@@ -559,17 +580,35 @@ impl Document {
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
-    pub fn info(&self) -> Info {
-        let status = self.status();
+    fn base_columns(&self, width: usize) -> Vec<Column> {
         let mut columns = self.columns.clone();
-        for i in columns.len()..status.width {
+        for i in columns.len()..width {
             columns.push(Column {
                 name: format!("Columna {}", i + 1),
                 kind: "text".into(),
                 width: 150,
             });
         }
+        columns
+    }
+    pub fn info(&self) -> Info {
+        let h = self.history.lock().unwrap();
+        let v = self.view.read().unwrap();
+        let status = self.make_status(&h, &v);
+        let columns = if h.layout.live() {
+            h.layout.metadata()
+        } else {
+            self.base_columns(status.width)
+        };
         Info {
+            defaults: (0..status.width)
+                .map(|i| {
+                    String::from_utf8_lossy(h.layout.default_at(i).unwrap_or_default()).into_owned()
+                })
+                .collect(),
+            column_keys: (0..status.width).map(|i| h.layout.key(i)).collect(),
+            query: v.query.clone().unwrap_or_default(),
+            sort: v.sort.clone(),
             name: self
                 .path
                 .as_ref()
@@ -590,10 +629,14 @@ impl Document {
     pub fn status(&self) -> Status {
         let h = self.history.lock().unwrap();
         let v = self.view.read().unwrap();
+        self.make_status(&h, &v)
+    }
+    fn make_status(&self, h: &History, v: &View) -> Status {
         let ix = self.index.read().unwrap();
+        let total = h.layout.count(ix.total);
         Status {
-            total: ix.total,
-            count: v.ids.as_ref().map_or(ix.total, |m| m.len() as u64),
+            total,
+            count: v.ids.as_ref().map_or(total, |m| m.len() as u64),
             ready: ix.ready,
             progress: if ix.ready {
                 1.0
@@ -603,11 +646,11 @@ impl Document {
             work: self.work.load(Relaxed),
             execution: v.execution,
             error: ix.error.clone(),
-            width: ix.width,
+            width: h.layout.width(ix.width),
             revision: v.revision,
             undo: !h.undo.is_empty(),
             redo: !h.redo.is_empty(),
-            changes: h.changes,
+            changes: h.changes + h.structural,
         }
     }
     pub fn close(&self) {
@@ -643,36 +686,69 @@ impl Document {
         }
         decode(row, self.latin)
     }
-    fn patch(row: &mut ByteRecord, edits: &Edits, id: u64) {
-        if let Some(patch) = edits.get(&id) {
-            let mut new = ByteRecord::new();
-            let len = row.len().max(patch.keys().last().map_or(0, |i| i + 1));
-            for i in 0..len {
-                new.push_field(
-                    patch
-                        .get(&i)
-                        .map_or_else(|| row.get(i).unwrap_or_default(), |s| s.as_bytes()),
-                );
-            }
-            *row = new;
+    fn read_logical(
+        &self,
+        r: &mut Reader,
+        next: &mut Option<u64>,
+        id: u64,
+        row: &mut ByteRecord,
+        layout: &Layout,
+        edits: &Edits,
+    ) -> Result<()> {
+        let source = layout.source(id);
+        if layout.live() && source >= layout.original {
+            row.clear();
+        } else {
+            self.record(r, next, source, row)?;
         }
+        Self::materialize(row, edits, layout, source);
+        Ok(())
+    }
+    fn materialize(row: &mut ByteRecord, edits: &Edits, layout: &Layout, source: u64) {
+        let patch = if edits.is_empty() {
+            None
+        } else {
+            edits.get(&source)
+        };
+        if patch.is_none()
+            && (!layout.live() || (source < layout.original && !layout.column_changed()))
+        {
+            return;
+        }
+        let width = layout.width(
+            row.len()
+                .max(patch.and_then(|m| m.keys().last()).map_or(0, |i| i + 1)),
+        );
+        let mut new = ByteRecord::new();
+        for col in 0..width {
+            let field = patch
+                .and_then(|m| m.get(&layout.key(col)))
+                .map_or_else(|| layout.base_value(row, col, source), |s| s.as_bytes());
+            new.push_field(field);
+        }
+        *row = new;
     }
     pub fn page(&self, start: u64, limit: usize, from: usize, to: usize) -> Result<Vec<Row>> {
-        let (total, width) = {
+        let (layout, edits, ids, total, width) = {
+            let h = self.history.lock().unwrap();
+            let v = self.view.read().unwrap();
             let ix = self.index.read().unwrap();
-            (ix.total, ix.width)
+            (
+                h.layout.clone(),
+                h.edits.clone(),
+                v.ids.clone(),
+                h.layout.count(ix.total),
+                h.layout.width(ix.width),
+            )
         };
-        let ids = self.view.read().unwrap().ids.clone();
         let count = ids.as_ref().map_or(total, |v| v.len() as u64);
-        let edits = self.history.lock().unwrap().edits.clone();
         let mut r = self.new_reader()?;
         let mut next = None;
         let mut row = ByteRecord::new();
         let mut rows = Vec::new();
         for pos in start..start.saturating_add(limit.min(PAGE) as u64).min(count) {
             let id = ids.as_ref().map_or(pos, |v| v[pos as usize]);
-            self.record(&mut r, &mut next, id, &mut row)?;
-            Self::patch(&mut row, &edits, id);
+            self.read_logical(&mut r, &mut next, id, &mut row, &layout, &edits)?;
             let mut truncated = Vec::new();
             let cells = (from..to.min(width))
                 .map(|j| {
@@ -684,11 +760,15 @@ impl Document {
                     s.to_owned()
                 })
                 .collect();
-            let changed = edits
-                .get(&id)
-                .map_or_else(Vec::new, |m| m.keys().copied().collect());
+            let source = layout.source(id);
+            let changed = edits.get(&source).map_or_else(Vec::new, |m| {
+                (from..to.min(width))
+                    .filter(|&i| m.contains_key(&layout.key(i)))
+                    .collect()
+            });
             rows.push(Row {
                 id,
+                added: layout.live() && source >= layout.original,
                 cells,
                 changed,
                 truncated,
@@ -696,46 +776,64 @@ impl Document {
         }
         Ok(rows)
     }
-    fn original(&self, id: u64, column: usize) -> Result<String> {
-        if id >= self.index.read().unwrap().total {
-            return Err("Fila no válida.".into());
+    fn raw(&self, h: &History, id: u64, column: usize) -> Result<ByteRecord> {
+        let ix = self.index.read().unwrap();
+        if id >= h.layout.count(ix.total) || column >= h.layout.width(ix.width) {
+            return Err("Celda fuera del archivo.".into());
         }
-        let mut r = self.new_reader()?;
+        let source = h.layout.source(id);
+        let virtual_row = source >= ix.total;
+        drop(ix);
         let mut row = ByteRecord::new();
-        self.record(&mut r, &mut None, id, &mut row)?;
-        Ok(text(&row, column).into())
+        if !virtual_row {
+            self.record(&mut self.new_reader()?, &mut None, source, &mut row)?;
+        }
+        Ok(row)
+    }
+    pub fn row_values(&self, id: u64) -> Result<Vec<String>> {
+        let h = self.history.lock().unwrap();
+        let mut row = self.raw(&h, id, 0)?;
+        Self::materialize(&mut row, &h.edits, &h.layout, h.layout.source(id));
+        let width = h.layout.width(self.index.read().unwrap().width);
+        Ok((0..width).map(|i| text(&row, i).to_string()).collect())
     }
     pub fn cell(&self, id: u64, column: usize) -> Result<String> {
-        if let Some(v) = self
-            .history
-            .lock()
-            .unwrap()
-            .edits
-            .get(&id)
-            .and_then(|r| r.get(&column))
-        {
-            return Ok(v.clone());
-        }
-        self.original(id, column)
+        let h = self.history.lock().unwrap();
+        let mut row = self.raw(&h, id, column)?;
+        Self::materialize(&mut row, &h.edits, &h.layout, h.layout.source(id));
+        Ok(text(&row, column).into())
     }
     pub fn edit(&self, id: u64, column: usize, value: String) -> Result<Status> {
-        if column >= self.index.read().unwrap().width {
-            return Err("Columna no válida.".into());
-        }
-        let original = self.original(id, column)?;
+        self.edit_row(id, vec![(column, value)])
+    }
+    pub fn edit_row(&self, id: u64, values: Vec<(usize, String)>) -> Result<Status> {
         let mut h = self.history.lock().unwrap();
-        let before = h.edits.get(&id).and_then(|r| r.get(&column)).cloned();
-        let after = (value != original).then_some(value);
-        if before != after {
-            let change = Change {
-                id,
-                column,
-                before,
-                after,
-            };
-            self.apply_change(&mut h, &change, true)?;
-            h.undo.push(change);
-            h.redo.clear();
+        let fields: BTreeMap<_, _> = values.into_iter().collect();
+        if let Some(&last) = fields.keys().last() {
+            let row = self.raw(&h, id, last)?;
+            let source = h.layout.source(id);
+            let changes = fields
+                .into_iter()
+                .filter_map(|(column, value)| {
+                    let key = h.layout.key(column);
+                    let before = h.edits.get(&source).and_then(|m| m.get(&key)).cloned();
+                    let after = (value.as_bytes() != h.layout.base_value(&row, column, source))
+                        .then_some(value);
+                    (before != after).then_some(Change {
+                        id,
+                        source,
+                        column: key,
+                        before,
+                        after,
+                    })
+                })
+                .collect::<Vec<_>>();
+            if !changes.is_empty() {
+                let mutation = Mutation::Cells(changes);
+                self.apply_change(&mut h, &mutation, true)?;
+                h.undo.push(mutation);
+                h.redo.clear();
+            }
         }
         drop(h);
         Ok(self.status())
@@ -755,50 +853,28 @@ impl Document {
         drop(h);
         Ok(self.status())
     }
-    fn apply_change(&self, h: &mut History, change: &Change, forward: bool) -> Result<()> {
-        let mut view = self.view.write().unwrap();
-        // Advance the generation under the same lock used for query planning.
-        self.cancel();
-        // Release shared IDs before mutating this result (including undo/redo).
-        view.cache.clear();
-        view.query = None;
-        h.apply(change, forward);
-        if let Err(e) = self.reposition(&mut view, &h.edits, change) {
-            h.apply(change, !forward);
-            return Err(e);
-        }
-        view.revision += 1;
-        Ok(())
-    }
-
     // Only the edited record can enter, leave or move in the current result.
     // Look up neighbouring keys on disk, without materialising a second table.
-    fn reposition(&self, view: &mut View, edits: &Edits, change: &Change) -> Result<()> {
+    fn reposition(&self, view: &mut View, h: &History, id: u64) -> Result<()> {
         let Some(ids) = view.ids.as_mut() else {
             return Ok(());
         };
-        let id = change.id;
         let mut r = self.new_reader()?;
         let mut row = ByteRecord::new();
         let mut next = None;
-        self.record(&mut r, &mut next, id, &mut row)?;
-        Self::patch(&mut row, edits, id);
+        self.read_logical(&mut r, &mut next, id, &mut row, &h.layout, &h.edits)?;
         let matches = view.filter.as_ref().is_none_or(|f| f.matches(&row));
         if let Some(sort) = &view.sort {
             let old = ids.iter().position(|v| *v == id);
-            if matches && old.is_some() && change.column != sort.column {
-                return Ok(());
-            }
             let mut left = 0;
             if matches {
-                let key = self.sort_key(&row, id, sort);
+                let key = self.sort_key(&row, id, sort, &h.layout);
                 let mut right = ids.len() - usize::from(old.is_some());
                 while left < right {
                     let mid = left + (right - left) / 2;
                     let other = ids[mid + usize::from(old.is_some_and(|p| mid >= p))];
-                    self.record(&mut r, &mut next, other, &mut row)?;
-                    Self::patch(&mut row, edits, other);
-                    if self.sort_key(&row, other, sort) < key {
+                    self.read_logical(&mut r, &mut next, other, &mut row, &h.layout, &h.edits)?;
+                    if self.sort_key(&row, other, sort, &h.layout) < key {
                         left = mid + 1;
                     } else {
                         right = mid;
@@ -826,11 +902,8 @@ impl Document {
         Ok(())
     }
 
-    fn sort_key(&self, row: &ByteRecord, id: u64, sort: &Sort) -> Key {
-        let numeric = self
-            .columns
-            .get(sort.column)
-            .is_some_and(|c| c.kind == "number");
+    fn sort_key(&self, row: &ByteRecord, id: u64, sort: &Sort, layout: &Layout) -> Key {
+        let numeric = layout.is_numeric(sort.column, &self.columns);
         Key::new(text(row, sort.column), id, numeric, sort.desc)
     }
     fn start(&self) -> u64 {
@@ -844,7 +917,7 @@ impl Document {
             Ok(())
         }
     }
-    fn ready(&self) -> Result<(u64, usize)> {
+    fn ready(&self, h: &History) -> Result<(u64, usize)> {
         let ix = self.index.read().unwrap();
         if let Some(e) = &ix.error {
             return Err(e.clone());
@@ -852,21 +925,23 @@ impl Document {
         if !ix.ready {
             return Err("Espera a que termine la lectura del archivo.".into());
         }
-        Ok((ix.total, ix.width))
+        Ok((h.layout.count(ix.total), h.layout.width(ix.width)))
     }
     pub fn suggestions(&self, column: usize) -> Result<Vec<String>> {
-        let (total, width) = self.ready()?;
+        let (total, width, layout, edits) = {
+            let h = self.history.lock().unwrap();
+            let (total, width) = self.ready(&h)?;
+            (total, width, h.layout.clone(), h.edits.clone())
+        };
         if column >= width {
             return Err("Columna no válida.".into());
         }
         let mut r = self.new_reader()?;
         let mut row = ByteRecord::new();
         let mut choices = std::collections::BTreeSet::new();
-        let edits = self.history.lock().unwrap().edits.clone();
         let mut next = None;
         for id in 0..total.min(2048) {
-            self.record(&mut r, &mut next, id, &mut row)?;
-            Self::patch(&mut row, &edits, id);
+            self.read_logical(&mut r, &mut next, id, &mut row, &layout, &edits)?;
             let value = text(&row, column);
             if value.len() <= 120 && !value.is_empty() && !value.contains(['\n', '\r', '|']) {
                 choices.insert(value.to_owned());
@@ -879,7 +954,6 @@ impl Document {
     }
 
     pub fn save(&self, path: &Path, filtered: bool) -> Result<u64> {
-        let (total, _) = self.ready()?;
         if let Some(source) = &self.path {
             if path
                 .canonicalize()
@@ -888,14 +962,15 @@ impl Document {
                 return Err("Elige otro nombre para conservar el original.".into());
             }
         }
-        let token = self.start();
-        let ids = if filtered {
-            self.view.read().unwrap().ids.clone()
-        } else {
-            None
+        // Row numbers and column keys must refer to the same revision as the view.
+        let (token, total, ids, layout, edits) = {
+            let h = self.history.lock().unwrap();
+            let (total, _) = self.ready(&h)?;
+            let view = self.view.read().unwrap();
+            let ids = if filtered { view.ids.clone() } else { None };
+            (self.start(), total, ids, h.layout.clone(), h.edits.clone())
         };
         let count = ids.as_ref().map_or(total, |m| m.len() as u64);
-        let edits = self.history.lock().unwrap().edits.clone();
         let mut r = self.new_reader()?;
         let mut tmp =
             tempfile::NamedTempFile::new_in(path.parent().ok_or("Ruta de destino no válida.")?)
@@ -907,7 +982,11 @@ impl Document {
                 .buffer_capacity(128 * 1024)
                 .from_writer(tmp.as_file_mut());
             if let Some(h) = &self.header {
-                w.write_byte_record(h).map_err(err)?;
+                if layout.column_changed() {
+                    w.write_byte_record(&layout.header(h)).map_err(err)?;
+                } else {
+                    w.write_byte_record(h).map_err(err)?;
+                }
             }
             let mut next = None;
             let mut row = ByteRecord::new();
@@ -917,10 +996,7 @@ impl Document {
                     self.work.store(pos, Relaxed);
                 }
                 let id = ids.as_ref().map_or(pos, |v| v[pos as usize]);
-                self.record(&mut r, &mut next, id, &mut row)?;
-                if !edits.is_empty() {
-                    Self::patch(&mut row, &edits, id);
-                }
+                self.read_logical(&mut r, &mut next, id, &mut row, &layout, &edits)?;
                 w.write_byte_record(&row).map_err(err)?;
             }
             w.flush().map_err(err)?;
@@ -930,6 +1006,7 @@ impl Document {
             self.check(&std::fs::metadata(path).map_err(err)?)?;
         }
         tmp.as_file().sync_all().map_err(err)?;
+        self.active(token)?;
         tmp.persist(path).map_err(err)?;
         Ok(count)
     }

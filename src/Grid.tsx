@@ -1,5 +1,11 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import {
+  Columns3,
+  Rows3,
+  PencilLine,
+  Trash2,
+  Plus,
+  Eraser,
   ArrowDown,
   ArrowUp,
   ArrowDownAZ,
@@ -11,6 +17,7 @@ import {
   X,
 } from 'lucide-react'
 import { type Doc, type Row, type Sort, type Prefs, request, n } from './model'
+import type { StructureAction } from './Structure'
 import { ColIcon } from './controls'
 
 const HEAD = 39,
@@ -27,13 +34,19 @@ const stateColor: Record<string, string> = {
   rechazado: 'red',
   inactivo: 'grey',
 }
-export type GridApi = { go: (row: number) => void }
+export type GridApi = {
+  go: (row: number) => void
+  reveal: (index?: number, col?: number) => void
+  resetSelection: () => void
+}
 type Point = { index: number; col: number }
 type Props = {
   doc: Doc
   density: Prefs['density']
   api: RefObject<GridApi | null>
   busy: boolean
+  manage: (action: StructureAction) => void
+  editFields: (row: number, values: [number, string][]) => void
   edit: (row: number, col: number, value: string) => void
   sort: (s: Sort | null) => void
   filter: (column: number) => void
@@ -52,7 +65,21 @@ type Editor = Selection & {
   initial: boolean
 }
 type Data = { base: number; from: number; to: number; rev: number; rows: Row[] }
-export function Grid({ doc, density, api, busy, edit, sort, filter, patch, clear, report, position }: Props) {
+export function Grid({
+  doc,
+  density,
+  api,
+  busy,
+  edit,
+  manage,
+  editFields,
+  sort,
+  filter,
+  patch,
+  clear,
+  report,
+  position,
+}: Props) {
   const { id, info, hidden, widths } = doc
   const { count, revision } = info.status
   const rh = { compact: 31, normal: 40, wide: 49 }[density]
@@ -60,7 +87,7 @@ export function Grid({ doc, density, api, busy, edit, sort, filter, patch, clear
   const [vp, setVp] = useState({ w: 0, h: 0, x: 0, y: 0, top: 0 })
   const [selected, select] = useState<Selection | null>(null)
   const [editor, setEditor] = useState<Editor | null>(null)
-  const [menu, setMenu] = useState<{ col: number; x: number; y: number } | null>(null)
+  const [menu, setMenu] = useState<{ col: number; x: number; y: number; row?: number } | null>(null)
   const [data, setData] = useState<Data | null>(null)
   const [message, setMessage] = useState('')
   const gutter = Math.max(54, String(n(info.status.total)).length * 7 + 16)
@@ -70,7 +97,11 @@ export function Grid({ doc, density, api, busy, edit, sort, filter, patch, clear
       .map((c, i) => ({
         ...c,
         i,
-        w: widths[i] ?? (info.path ? c.width : ([114, 126, 163, 120, 181, 125, 124, 134][i] ?? c.width)),
+        w:
+          widths[i] ??
+          (info.path
+            ? Math.max(c.width, c.kind === 'date' ? 126 : 0)
+            : ([114, 126, 163, 120, 181, 125, 124, 134][info.columnKeys[i]] ?? c.width)),
         left: 0,
       }))
       .filter((c) => !omit.has(c.i))
@@ -85,7 +116,7 @@ export function Grid({ doc, density, api, busy, edit, sort, filter, patch, clear
       left += c.w
     })
     return { cols: shown, width: left }
-  }, [info.columns, info.path, hidden, widths, vp.w, gutter])
+  }, [info.columns, info.columnKeys, info.path, hidden, widths, vp.w, gutter])
   const stageH = Math.min(CAP, count * rh)
   const h = Math.max(1, vp.h - HEAD)
   const maxY = Math.max(0, count * rh - h)
@@ -162,6 +193,20 @@ export function Grid({ doc, density, api, busy, edit, sort, filter, patch, clear
   }, [menu])
   useLayoutEffect(() => {
     api.current = {
+      resetSelection() {
+        select(null)
+        setMenu(null)
+      },
+      reveal(index, col) {
+        const column = col ?? cols[0]?.i
+        if (column === undefined) return
+        if (!count) {
+          const c = cols.find((c) => c.i === column)
+          if (c && root.current) root.current.scrollLeft = Math.max(0, c.left - gutter)
+          return
+        }
+        move(index ?? first, column)
+      },
       go(index) {
         scroll(index * rh)
         select(null)
@@ -173,6 +218,19 @@ export function Grid({ doc, density, api, busy, edit, sort, filter, patch, clear
     }
   })
   const getRow = (i: number) => (data?.rev === revision ? data.rows[i - data.base] : undefined)
+  // Filtering or sorting can move a row after the user edits a cell.
+  // Never leave destructive keyboard actions pointing at its replacement.
+  useLayoutEffect(() => {
+    if (!selected) return
+    const row = getRow(selected.index)
+    if (
+      selected.index >= count ||
+      !cols.some((c) => c.i === selected.col) ||
+      (row && selected.id !== -1 && selected.id !== row.id)
+    )
+      select(null)
+    else if (row && selected.id === -1) select({ ...selected, id: row.id })
+  }, [selected, data, revision, count, cols])
   function move(index: number, col: number) {
     const el = root.current!,
       c = cols.find((c) => c.i === col)
@@ -184,6 +242,15 @@ export function Grid({ doc, density, api, busy, edit, sort, filter, patch, clear
     if (c.left + c.w > el.scrollLeft + vp.w) el.scrollLeft = c.left + c.w - vp.w
     select({ index, col, id: getRow(index)?.id ?? -1 })
     el.focus({ preventScroll: true })
+  }
+  function rowMenu(row: Row, x: number, y: number, col = -1) {
+    if (busy || !info.status.ready) return
+    setMenu({
+      row: row.id,
+      col,
+      x: Math.max(6, Math.min(window.innerWidth - 236, x)),
+      y: Math.max(6, Math.min(window.innerHeight - (col < 0 ? 202 : 241), y)),
+    })
   }
   const editing = useRef(false)
   const full = (row: Row, col: number) =>
@@ -242,7 +309,25 @@ export function Grid({ doc, density, api, busy, edit, sort, filter, patch, clear
           style={{ width: gutter }}
           role="rowheader"
         >
-          {row ? n(row.id + 1) : ''}
+          {row && (
+            <button
+              className={'rowactions' + (row.added ? ' newrow' : '')}
+              aria-label={'Opciones de fila ' + n(row.id + 1)}
+              title={'Fila ' + n(row.id + 1) + ' · Editar, insertar o eliminar'}
+              disabled={busy || !info.status.ready}
+              onClick={(e) => {
+                const box = e.currentTarget.getBoundingClientRect()
+                rowMenu(row, box.right - 5, box.top)
+              }}
+              onContextMenu={(e) => {
+                e.preventDefault()
+                rowMenu(row, e.clientX, e.clientY)
+              }}
+            >
+              {n(row.id + 1)}
+              <ChevronDown />
+            </button>
+          )}
         </div>
         {row &&
           visible.map((c) => {
@@ -266,6 +351,11 @@ export function Grid({ doc, density, api, busy, edit, sort, filter, patch, clear
                     root.current?.focus({ preventScroll: true })
                     select({ index: i, col, id: row.id })
                   }
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault()
+                  select({ index: i, col, id: row.id })
+                  rowMenu(row, e.clientX, e.clientY, col)
                 }}
                 onDoubleClick={() => begin(i, col)}
               >
@@ -302,7 +392,19 @@ export function Grid({ doc, density, api, busy, edit, sort, filter, patch, clear
           const row = getRow(selected.index)
           if (row) {
             e.preventDefault()
-            edit(row.id, selected.col, e.clipboardData.getData('text/plain'))
+            const raw = e.clipboardData.getData('text/plain')
+            const line = raw.replace(/\r?\n$/, '')
+            if (line.includes('\t') && !/[\n\r]/.test(line)) {
+              const fields = line.split('\t')
+              const offset = cols.findIndex((c) => c.i === selected.col)
+              if (offset < 0 || offset + fields.length > cols.length)
+                report('El contenido supera el número de columnas visibles.')
+              else
+                editFields(
+                  row.id,
+                  fields.map((value, i) => [cols[offset + i].i, value]),
+                )
+            } else edit(row.id, selected.col, raw)
           }
         }
       }}
@@ -365,7 +467,10 @@ export function Grid({ doc, density, api, busy, edit, sort, filter, patch, clear
             break
           case 'Backspace':
           case 'Delete':
-            if (selected) begin(index, col, '')
+            if (selected && !busy && !e.repeat) {
+              const row = getRow(index)
+              if (row) edit(row.id, col, '')
+            }
             break
           default:
             if (selected && e.key.length === 1) begin(index, col, e.key)
@@ -386,9 +491,17 @@ export function Grid({ doc, density, api, busy, edit, sort, filter, patch, clear
             style={{ width: c.w, left: c.left }}
           >
             <button
+              onContextMenu={(e) => {
+                e.preventDefault()
+                e.currentTarget.click()
+              }}
               onClick={(e) => {
                 const r = e.currentTarget.getBoundingClientRect()
-                setMenu({ col: c.i, x: Math.min(window.innerWidth - 231, r.left), y: r.bottom + 4 })
+                setMenu({
+                  col: c.i,
+                  x: Math.min(window.innerWidth - 241, r.left),
+                  y: Math.min(window.innerHeight - 336, r.bottom + 4),
+                })
               }}
             >
               <ColIcon kind={c.kind} />
@@ -429,6 +542,16 @@ export function Grid({ doc, density, api, busy, edit, sort, filter, patch, clear
           <div className="noresult">
             <SearchX />
             <b>{info.status.total ? 'Sin coincidencias' : 'No hay filas de datos'}</b>
+            {!info.status.total && (
+              <button
+                className="btn"
+                disabled={busy || !info.status.ready}
+                onClick={() => manage({ kind: 'add_row', at: 0 })}
+              >
+                <Plus />
+                Añadir fila
+              </button>
+            )}
             {!!info.status.total && (
               <button className="btn" onClick={clear}>
                 Limpiar búsqueda y filtros
@@ -481,29 +604,83 @@ export function Grid({ doc, density, api, busy, edit, sort, filter, patch, clear
           onPointerDown={(e) => e.stopPropagation()}
           onClick={() => setMenu(null)}
         >
-          <button onClick={() => sort({ column: menu.col, desc: false })}>
-            <ArrowDownAZ />
-            Orden ascendente
-          </button>
-          <button onClick={() => sort({ column: menu.col, desc: true })}>
-            <ArrowUpZA />
-            Orden descendente
-          </button>
-          {doc.sort && (
-            <button onClick={() => sort(null)}>
-              <X />
-              Quitar orden
-            </button>
+          {menu.row !== undefined ? (
+            <>
+              <div className="pophead">Fila {n(menu.row + 1)}</div>
+              <button onClick={() => manage({ kind: 'edit_row', at: menu.row! })}>
+                <PencilLine />
+                Editar fila
+              </button>
+              {menu.col >= 0 && (
+                <button onClick={() => edit(menu.row!, menu.col, '')}>
+                  <Eraser />
+                  Vaciar celda
+                </button>
+              )}
+              <button onClick={() => manage({ kind: 'add_row', at: menu.row! })}>
+                <Rows3 />
+                Insertar fila encima
+              </button>
+              <button onClick={() => manage({ kind: 'add_row', at: menu.row! + 1 })}>
+                <Rows3 />
+                Insertar fila debajo
+              </button>
+              <hr />
+              <button className="removeitem" onClick={() => manage({ kind: 'remove_row', at: menu.row! })}>
+                <Trash2 />
+                Eliminar fila
+              </button>
+            </>
+          ) : (
+            <>
+              <button onClick={() => sort({ column: menu.col, desc: false })}>
+                <ArrowDownAZ />
+                Orden ascendente
+              </button>
+              <button onClick={() => sort({ column: menu.col, desc: true })}>
+                <ArrowUpZA />
+                Orden descendente
+              </button>
+              {doc.sort && (
+                <button onClick={() => sort(null)}>
+                  <X />
+                  Quitar orden
+                </button>
+              )}
+              <hr />
+              <button onClick={() => filter(menu.col)}>
+                <Filter />
+                Filtrar por esta columna
+              </button>
+              <button disabled={cols.length === 1} onClick={() => patch({ hidden: [...hidden, menu.col] })}>
+                <EyeOff />
+                Ocultar columna
+              </button>
+              <hr />
+              <button
+                disabled={busy || !info.status.ready}
+                onClick={() => manage({ kind: 'add_column', at: menu.col })}
+              >
+                <Columns3 />
+                Insertar a la izquierda
+              </button>
+              <button
+                disabled={busy || !info.status.ready}
+                onClick={() => manage({ kind: 'add_column', at: menu.col + 1 })}
+              >
+                <Columns3 />
+                Insertar a la derecha
+              </button>
+              <button
+                className="removeitem"
+                disabled={busy || !info.status.ready || info.columns.length === 1}
+                onClick={() => manage({ kind: 'remove_column', at: menu.col })}
+              >
+                <Trash2 />
+                Eliminar columna
+              </button>
+            </>
           )}
-          <hr />
-          <button onClick={() => filter(menu.col)}>
-            <Filter />
-            Filtrar por esta columna
-          </button>
-          <button disabled={cols.length === 1} onClick={() => patch({ hidden: [...hidden, menu.col] })}>
-            <EyeOff />
-            Ocultar columna
-          </button>
         </div>
       )}
     </div>

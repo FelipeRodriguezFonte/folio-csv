@@ -1,0 +1,433 @@
+// Logical row numbers refer to the current document, before filtering or sorting.
+// A span describes consecutive source IDs. Only insertions and deletions split it.
+use super::*;
+
+#[derive(Clone, Debug)]
+struct Span {
+    start: u64,
+    source: u64,
+}
+#[derive(Clone)]
+pub(super) struct Slot {
+    key: usize,
+    column: Column,
+    initial: String,
+}
+#[derive(Default, Clone)]
+pub(super) struct Layout {
+    spans: Vec<Span>,
+    inserted: HashMap<u64, Arc<BTreeMap<usize, String>>>,
+    columns: Vec<Slot>,
+    pub(super) original: u64,
+    pub(super) total: u64,
+    base_width: usize,
+    next_row: u64,
+    next_col: usize,
+}
+impl Layout {
+    pub(super) fn live(&self) -> bool {
+        !self.columns.is_empty()
+    }
+    pub(super) fn width(&self, base: usize) -> usize {
+        if self.live() {
+            self.columns.len()
+        } else {
+            base
+        }
+    }
+    pub(super) fn count(&self, base: u64) -> u64 {
+        if self.live() {
+            self.total
+        } else {
+            base
+        }
+    }
+    pub(super) fn key(&self, col: usize) -> usize {
+        self.columns.get(col).map_or(col, |c| c.key)
+    }
+    pub(super) fn default_at(&self, col: usize) -> Option<&[u8]> {
+        self.columns
+            .get(col)
+            .filter(|s| s.key >= self.base_width)
+            .map(|s| s.initial.as_bytes())
+    }
+    pub(super) fn metadata(&self) -> Vec<Column> {
+        self.columns.iter().map(|s| s.column.clone()).collect()
+    }
+    pub(super) fn source(&self, id: u64) -> u64 {
+        if !self.live() {
+            return id;
+        }
+        let span = &self.spans[self.spans.partition_point(|s| s.start <= id) - 1];
+        span.source + (id - span.start)
+    }
+    pub(super) fn contiguous(&self, start: u64, end: u64) -> Option<u64> {
+        if !self.live() {
+            return Some(start);
+        }
+        let n = self.spans.partition_point(|s| s.start <= start);
+        let s = &self.spans[n - 1];
+        let first = s.source + (start - s.start);
+        (first < self.original && self.spans.get(n).is_none_or(|next| next.start >= end))
+            .then_some(first)
+    }
+    fn splice(&mut self, at: u64, source: u64, insert: bool) {
+        let mut spans: Vec<Span> = Vec::with_capacity(self.spans.len() + 2);
+        let mut push = |start: u64, source: u64| {
+            if spans
+                .last()
+                .is_none_or(|p| p.source + (start - p.start) != source)
+            {
+                spans.push(Span { start, source });
+            }
+        };
+        for s in &self.spans {
+            if s.start < at {
+                push(s.start, s.source);
+            }
+        }
+        let resume = at + u64::from(!insert);
+        if insert {
+            push(at, source);
+        }
+        if resume < self.total {
+            push(at + u64::from(insert), self.source(resume));
+        }
+        for s in &self.spans {
+            if s.start > resume {
+                push(if insert { s.start + 1 } else { s.start - 1 }, s.source);
+            }
+        }
+        self.total = if insert {
+            self.total + 1
+        } else {
+            self.total - 1
+        };
+        self.spans = spans;
+    }
+    pub(super) fn base_value<'a>(
+        &'a self,
+        raw: &'a ByteRecord,
+        col: usize,
+        source: u64,
+    ) -> &'a [u8] {
+        let Some(slot) = self.columns.get(col) else {
+            return raw.get(col).unwrap_or_default();
+        };
+        if source >= self.original {
+            if let Some(value) = self
+                .inserted
+                .get(&source)
+                .and_then(|row| row.get(&slot.key))
+            {
+                return value.as_bytes();
+            }
+        }
+        if slot.key >= self.base_width {
+            slot.initial.as_bytes()
+        } else {
+            raw.get(slot.key).unwrap_or_default()
+        }
+    }
+    pub(super) fn header(&self, header: &ByteRecord) -> ByteRecord {
+        let mut result = ByteRecord::new();
+        for slot in &self.columns {
+            result.push_field(header.get(slot.key).unwrap_or(slot.column.name.as_bytes()));
+        }
+        result
+    }
+    pub(super) fn column_changed(&self) -> bool {
+        self.live()
+            && (self.columns.len() != self.base_width
+                || self.columns.iter().enumerate().any(|(i, c)| i != c.key))
+    }
+    pub(super) fn is_numeric(&self, col: usize, base: &[Column]) -> bool {
+        self.columns
+            .get(col)
+            .map(|s| &s.column)
+            .or_else(|| base.get(col))
+            .is_some_and(|c| c.kind == "number")
+    }
+}
+
+// Store deltas, never a cloned file or a copy of a filtered list per undo step.
+#[derive(Clone)]
+pub(super) enum Mutation {
+    Cells(Vec<Change>),
+    Row {
+        at: u64,
+        source: u64,
+        insert: bool,
+        values: Arc<BTreeMap<usize, String>>,
+    },
+    Column {
+        at: usize,
+        slot: Slot,
+        insert: bool,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Structure {
+    AddRow {
+        at: u64,
+        #[serde(default)]
+        values: Vec<String>,
+    },
+    RemoveRow {
+        at: u64,
+    },
+    AddColumn {
+        at: usize,
+        name: String,
+        #[serde(default)]
+        initial: String,
+    },
+    RemoveColumn {
+        at: usize,
+    },
+}
+
+impl Document {
+    pub fn structure(&self, action: Structure) -> Result<Info> {
+        self.check_source()?;
+        let mut h = self.history.lock().unwrap();
+        let ix = self.index.read().unwrap();
+        if !ix.ready || ix.error.is_some() {
+            return Err("Espera a que termine la lectura del archivo.".into());
+        }
+        if !h.layout.live() {
+            let columns = self
+                .base_columns(ix.width)
+                .into_iter()
+                .enumerate()
+                .map(|(key, column)| Slot {
+                    key,
+                    column,
+                    initial: String::new(),
+                })
+                .collect();
+            h.layout = Arc::new(Layout {
+                inserted: HashMap::new(),
+                spans: if ix.total == 0 {
+                    vec![]
+                } else {
+                    vec![Span {
+                        start: 0,
+                        source: 0,
+                    }]
+                },
+                columns,
+                original: ix.total,
+                total: ix.total,
+                base_width: ix.width,
+                next_row: ix.total,
+                next_col: ix.width,
+            });
+        }
+        drop(ix);
+        let l = Arc::make_mut(&mut h.layout);
+        let mutation = match action {
+            Structure::AddRow { at, values } => {
+                if at > l.total || values.len() > l.columns.len() {
+                    return Err("Posición o número de campos no válido.".into());
+                }
+                let source = l.next_row;
+                l.next_row += 1;
+                let values = values
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(i, v)| *v != l.columns[*i].initial)
+                    .map(|(i, v)| (l.key(i), v))
+                    .collect();
+                Mutation::Row {
+                    at,
+                    source,
+                    insert: true,
+                    values: Arc::new(values),
+                }
+            }
+            Structure::RemoveRow { at } => {
+                if at >= l.total {
+                    return Err("Fila no válida.".into());
+                }
+                Mutation::Row {
+                    at,
+                    source: l.source(at),
+                    insert: false,
+                    values: Arc::default(),
+                }
+            }
+            Structure::AddColumn { at, name, initial } => {
+                let name = name.trim().to_owned();
+                if at > l.columns.len() || name.is_empty() {
+                    return Err("Indica un nombre y una posición válidos.".into());
+                }
+                if l.columns
+                    .iter()
+                    .any(|s| s.column.name.to_lowercase() == name.to_lowercase())
+                {
+                    return Err("Ya hay una columna con ese nombre.".into());
+                }
+                let key = l.next_col;
+                l.next_col += 1;
+                let column = Column {
+                    width: (name.chars().count() * 8 + 68).clamp(150, 340),
+                    name,
+                    kind: "text".into(),
+                };
+                Mutation::Column {
+                    at,
+                    slot: Slot {
+                        key,
+                        column,
+                        initial,
+                    },
+                    insert: true,
+                }
+            }
+            Structure::RemoveColumn { at } => {
+                if l.columns.len() == 1 {
+                    return Err("El archivo necesita al menos una columna.".into());
+                }
+                let slot = l.columns.get(at).ok_or("Columna no válida.")?.clone();
+                Mutation::Column {
+                    at,
+                    slot,
+                    insert: false,
+                }
+            }
+        };
+        self.apply_change(&mut h, &mutation, true)?;
+        h.undo.push(mutation);
+        h.redo.clear();
+        drop(h);
+        Ok(self.info())
+    }
+
+    pub(super) fn apply_change(
+        &self,
+        h: &mut History,
+        change: &Mutation,
+        forward: bool,
+    ) -> Result<()> {
+        self.check_source()?;
+        let mut v = self.view.write().unwrap();
+        self.cancel();
+        v.cache.clear();
+        v.reusable = false;
+        match change {
+            Mutation::Cells(changes) => {
+                for c in changes {
+                    h.apply(c, forward);
+                }
+                if let Err(e) = self.reposition(&mut v, h, changes[0].id) {
+                    for c in changes {
+                        h.apply(c, !forward);
+                    }
+                    return Err(e);
+                }
+            }
+            Mutation::Row {
+                at,
+                source,
+                insert,
+                values,
+            } => {
+                let adding = *insert == forward;
+                if adding && *insert && !values.is_empty() {
+                    Arc::make_mut(&mut h.layout)
+                        .inserted
+                        .insert(*source, values.clone());
+                }
+                Arc::make_mut(&mut h.layout).splice(*at, *source, adding);
+                if let Some(ids) = v.ids.as_mut() {
+                    let ids = Arc::make_mut(ids);
+                    if !adding {
+                        ids.retain(|&id| id != *at);
+                    }
+                    for id in ids.iter_mut().filter(|id| **id >= *at) {
+                        if adding {
+                            *id += 1;
+                        } else {
+                            *id -= 1;
+                        }
+                    }
+                }
+                if adding {
+                    if let Err(e) = self.reposition(&mut v, h, *at) {
+                        Arc::make_mut(&mut h.layout).splice(*at, *source, false);
+                        if *insert {
+                            Arc::make_mut(&mut h.layout).inserted.remove(source);
+                        }
+                        if let Some(ids) = &mut v.ids {
+                            for id in Arc::make_mut(ids).iter_mut().filter(|id| **id > *at) {
+                                *id -= 1;
+                            }
+                        }
+                        return Err(e);
+                    }
+                } else if *insert {
+                    Arc::make_mut(&mut h.layout).inserted.remove(source);
+                }
+            }
+            Mutation::Column { at, slot, insert } => {
+                let adding = *insert == forward;
+                let layout = Arc::make_mut(&mut h.layout);
+                if adding {
+                    layout.columns.insert(*at, slot.clone());
+                } else {
+                    layout.columns.remove(*at);
+                }
+                v.remap_columns(*at, adding, layout.columns.len());
+            }
+        }
+        if !matches!(change, Mutation::Cells(_)) {
+            if forward {
+                h.structural += 1;
+            } else {
+                h.structural -= 1;
+            }
+        }
+        v.revision += 1;
+        Ok(())
+    }
+}
+impl View {
+    fn remap_columns(&mut self, at: usize, adding: bool, width: usize) {
+        let Some(mut q) = self.query.clone() else {
+            return;
+        };
+        let mut sort = self.sort.clone();
+        let mut valid = q.search.is_empty();
+        for col in q
+            .groups
+            .iter_mut()
+            .flat_map(|g| &mut g.rules)
+            .map(|r| &mut r.column)
+            .chain(sort.iter_mut().map(|s| &mut s.column))
+        {
+            if !adding && *col == at {
+                valid = false;
+                break;
+            }
+            if *col >= at {
+                *col = if adding { *col + 1 } else { *col - 1 };
+            }
+        }
+        if valid {
+            if let Ok(filter) = filter::compile(&q, width) {
+                self.filter = Some(filter);
+                self.query = Some(q);
+                self.sort = sort;
+                return;
+            }
+        }
+        self.filter = None;
+        self.query = None;
+        self.sort = None;
+        self.ids = None;
+        self.execution = None;
+    }
+}

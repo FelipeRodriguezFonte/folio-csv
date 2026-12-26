@@ -107,16 +107,21 @@ impl View {
         let mut best = Plan::Full;
         let mut count = total;
         // The current view is reusable even if too large for the LRU.
-        let current = self.query.as_ref().zip(self.ids.as_ref()).map(|(q, ids)| {
-            (
-                q,
-                &self.sort,
-                Matches {
-                    ids: ids.clone(),
-                    positions: None,
-                },
-            )
-        });
+        let current = self
+            .query
+            .as_ref()
+            .filter(|_| self.reusable)
+            .zip(self.ids.as_ref())
+            .map(|(q, ids)| {
+                (
+                    q,
+                    &self.sort,
+                    Matches {
+                        ids: ids.clone(),
+                        positions: None,
+                    },
+                )
+            });
         for (prev, order, rows) in self
             .cache
             .0
@@ -185,6 +190,8 @@ struct Scan<'a> {
     prefix: Option<usize>,
     sort: Option<&'a Sort>,
     edits: &'a Edits,
+    layout: &'a Layout,
+    edited_rows: Vec<u64>,
     candidates: Option<&'a Matches>,
     token: u64,
     total: u64,
@@ -202,26 +209,36 @@ struct Scan<'a> {
 struct Projection {
     columns: usize,
     bytes: Vec<u8>,
-    row: ByteRecord,
 }
 impl Projection {
     fn scan(
         &mut self,
-        doc: &Document,
+        scan: &Scan<'_>,
         filter: &filter::Filter,
         input: &mut dyn Source,
         part: &mut Part,
         end: u64,
         keep_offsets: bool,
     ) -> Result<bool> {
+        let doc = scan.doc;
+        let Some(first) = scan.layout.contiguous(part.start, end) else {
+            return Ok(false);
+        };
+        let last = first + (end - part.start);
+        let edited = scan.edited_rows.partition_point(|&id| id < first);
+        if scan.edited_rows.get(edited).is_some_and(|&id| id < last) {
+            return Ok(false);
+        }
         let ix = doc.index.read().unwrap();
-        let Some(lengths) = ix.lengths.get(part.start as usize..end as usize) else {
+        let Some(lengths) = ix.lengths.get(first as usize..last as usize) else {
             return Ok(false);
         };
         if lengths.contains(&0) {
             return Ok(false);
         }
-        let start = ix.offsets[(part.start / STEP) as usize];
+        let Some(start) = ix.offset(first) else {
+            return Ok(false);
+        };
         let size = lengths.iter().map(|&len| usize::from(len)).sum::<usize>();
         self.bytes.resize(size, 0);
         input.seek(SeekFrom::Start(start)).map_err(err)?;
@@ -241,16 +258,23 @@ impl Projection {
             while matches!(record.last(), Some(b'\r' | b'\n')) {
                 record = &record[..record.len() - 1];
             }
-            self.row.clear();
-            for field in record.split(|&v| v == doc.sep).take(self.columns) {
+            let mut fields = [&[][..]; 16];
+            for (dst, field) in fields[..self.columns]
+                .iter_mut()
+                .zip(record.split(|&v| v == doc.sep))
+            {
                 if field.first() == Some(&b'"') {
                     part.ids.clear();
                     part.positions.clear();
                     return Ok(false);
                 }
-                self.row.push_field(field);
+                *dst = field;
             }
-            if filter.matches(&self.row) {
+            if filter.matches_fields(|col| {
+                scan.layout
+                    .default_at(col)
+                    .or_else(|| fields.get(scan.layout.key(col)).copied())
+            }) {
                 part.ids.push(part.start + i as u64);
                 if keep_offsets {
                     part.positions.push(start + offset as u64);
@@ -301,7 +325,6 @@ impl Scan<'_> {
         let mut projection = self.prefix.map(|columns| Projection {
             columns,
             bytes: Vec::new(),
-            row: ByteRecord::new(),
         });
         let mut next = None;
         let mut pending = 0;
@@ -319,7 +342,7 @@ impl Scan<'_> {
             let keep_offsets = self.sort.is_none() && self.offset_budget.load(Relaxed) > 0;
             if let Some(p) = &mut projection {
                 if p.scan(
-                    self.doc,
+                    self,
                     &filter,
                     r.get_mut().as_mut(),
                     &mut part,
@@ -332,7 +355,7 @@ impl Scan<'_> {
                 }
             }
             let mut first_offset = 0;
-            if self.candidates.is_none() {
+            if self.candidates.is_none() && !self.layout.live() {
                 first_offset = self.doc.index.read().unwrap().offsets[(start / STEP) as usize];
                 seek_record(&mut r, first_offset)?;
             }
@@ -342,44 +365,52 @@ impl Scan<'_> {
                     pending = 0;
                 }
                 pending += 1;
-                let id;
-                let offset;
-                if let Some(base) = self.candidates {
-                    id = base.ids[k as usize];
-                    if let Some(positions) = &base.positions {
-                        offset = positions[k as usize];
-                        if next != Some(id) {
+                let id = self.candidates.map_or(k, |base| base.ids[k as usize]);
+                let physical = self.layout.source(id);
+                let cached = self
+                    .candidates
+                    .and_then(|c| c.positions.as_ref())
+                    .map(|pos| pos[k as usize])
+                    .filter(|&o| o != u64::MAX);
+                let direct = self.candidates.is_none() && !self.layout.live();
+                let offset = if direct || cached.is_some() {
+                    let offset = if let Some(offset) = cached {
+                        if next != Some(physical) {
                             seek_record(&mut r, offset)?;
                         }
-                        next = Some(id + 1);
-                    } else {
-                        self.doc.record(&mut r, &mut next, id, &mut row)?;
-                        offset = row.position().map_or(0, |p| p.byte());
-                    }
-                } else {
-                    id = k;
-                    offset = if k == start {
+                        next = Some(physical + 1);
+                        offset
+                    } else if k == start {
                         first_offset
                     } else {
                         r.position().byte()
                     };
-                }
-                if self.candidates.is_none_or(|c| c.positions.is_some()) {
                     if !r.read_byte_record(&mut row).map_err(err)? {
                         return Err("El archivo ha cambiado mientras se leía.".into());
                     }
                     if self.doc.latin {
                         decode(&mut row, true)?;
                     }
-                }
-                if !self.edits.is_empty() {
-                    Document::patch(&mut row, self.edits, id);
-                }
+                    if self.layout.live() || !self.edits.is_empty() {
+                        Document::materialize(&mut row, self.edits, self.layout, physical);
+                    }
+                    offset
+                } else {
+                    self.doc.read_logical(
+                        &mut r,
+                        &mut next,
+                        id,
+                        &mut row,
+                        self.layout,
+                        self.edits,
+                    )?;
+                    u64::MAX
+                };
                 if !filter.matches(&row) {
                     continue;
                 }
                 if let Some(sort) = self.sort {
-                    let key = self.doc.sort_key(&row, id, sort);
+                    let key = self.doc.sort_key(&row, id, sort, self.layout);
                     out.used += size_of::<Key>() + key.text.len();
                     out.keys.push(key);
                     if out.used >= SORT_BYTES / self.workers {
@@ -389,7 +420,17 @@ impl Scan<'_> {
                 } else {
                     part.ids.push(id);
                     if keep_offsets {
-                        part.positions.push(offset);
+                        let pos = if offset != u64::MAX {
+                            offset
+                        } else {
+                            self.doc
+                                .index
+                                .read()
+                                .unwrap()
+                                .offset(physical)
+                                .unwrap_or(u64::MAX)
+                        };
+                        part.positions.push(pos);
                     }
                 }
             }
@@ -505,7 +546,11 @@ impl Scan<'_> {
 impl Document {
     pub fn query(&self, query: Query, sort: Option<Sort>) -> Result<Status> {
         let token = self.start();
-        let (total, width) = self.ready()?;
+        let (total, width, layout, edits) = {
+            let h = self.history.lock().unwrap();
+            let (total, width) = self.ready(&h)?;
+            (total, width, h.layout.clone(), h.edits.clone())
+        };
         self.check_source()?;
         let filter = filter::compile(&query, width)?;
         if sort.as_ref().is_some_and(|s| s.column >= width) {
@@ -536,20 +581,25 @@ impl Document {
                         _ => None,
                     };
                     let len = candidates.as_ref().map_or(total, |c| c.ids.len() as u64);
-                    let edits = self.history.lock().unwrap().edits.clone();
+                    self.active(token)?;
                     let prefix = if candidates.is_none()
                         && sort.is_none()
                         && query.search.is_empty()
                         && !self.latin
-                        && edits.is_empty()
                     {
                         query
                             .groups
                             .iter()
                             .flat_map(|g| &g.rules)
-                            .map(|r| r.column + 1)
+                            .map(|r| {
+                                if layout.default_at(r.column).is_some() {
+                                    0
+                                } else {
+                                    layout.key(r.column) + 1
+                                }
+                            })
                             .max()
-                            .filter(|&n| n < width && n <= 16)
+                            .filter(|&n| n <= 16)
                     } else {
                         None
                     };
@@ -562,7 +612,15 @@ impl Document {
                         .map_or(1, usize::from)
                         .min(MAX_THREADS)
                         .min(len.div_ceil(chunk).max(1) as usize);
+                    let mut edited_rows = if prefix.is_some() {
+                        edits.keys().copied().collect::<Vec<_>>()
+                    } else {
+                        vec![]
+                    };
+                    edited_rows.sort_unstable();
                     let scan = Scan {
+                        layout: &layout,
+                        edited_rows,
                         doc: self,
                         filter: &filter,
                         prefix,
@@ -617,6 +675,7 @@ impl Document {
         } else {
             view.ids = None;
         }
+        view.reusable = true;
         view.query = (!empty).then_some(query);
         view.filter = (!empty).then_some(filter);
         view.sort = sort;
@@ -625,5 +684,25 @@ impl Document {
         self.work.store(total, Relaxed);
         drop(view);
         Ok(self.status())
+    }
+}
+
+impl Index {
+    // At most STEP - 1 additions, even when a row splice shifts every block.
+    fn offset(&self, id: u64) -> Option<u64> {
+        if id >= self.total {
+            return None;
+        }
+        let block = id / STEP;
+        let mut offset = self.offsets[block as usize];
+        if !id.is_multiple_of(STEP) {
+            for &n in self.lengths.get((block * STEP) as usize..id as usize)? {
+                if n == 0 {
+                    return None;
+                }
+                offset += u64::from(n);
+            }
+        }
+        Some(offset)
     }
 }

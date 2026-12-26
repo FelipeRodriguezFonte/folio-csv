@@ -26,6 +26,10 @@ export type Info = {
   size: number
   format: Format
   columns: Column[]
+  columnKeys: number[]
+  defaults: string[]
+  query: Query
+  sort: Sort | null
   status: Status
 }
 export type Rule = { column: number; op: string; value: string; value2: string }
@@ -50,7 +54,7 @@ export type Doc = {
   saved: number
   timing?: QueryTiming
 }
-export type Row = { id: number; cells: string[]; changed: number[]; truncated: number[] }
+export type Row = { id: number; added: boolean; cells: string[]; changed: number[]; truncated: number[] }
 export type Prefs = {
   density: 'compact' | 'normal' | 'wide'
   theme: 'light' | 'dark' | 'system'

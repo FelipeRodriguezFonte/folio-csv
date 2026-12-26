@@ -1,5 +1,5 @@
 use crate::{
-    engine::{Document, Format, Result, Sort},
+    engine::{Document, Format, Result, Sort, Structure},
     filter::Query,
 };
 use serde::Deserialize;
@@ -49,6 +49,19 @@ pub enum Action {
         row: u64,
         column: usize,
         value: String,
+    },
+    Structure {
+        id: u32,
+        change: Structure,
+    },
+    RowValues {
+        id: u32,
+        row: u64,
+    },
+    EditRow {
+        id: u32,
+        row: u64,
+        values: Vec<(usize, String)>,
     },
     History {
         id: u32,
@@ -139,7 +152,14 @@ impl Workspace {
                 column,
                 value,
             } => json!(self.get(id)?.edit(row, column, value)?),
-            Action::History { id, redo } => json!(self.get(id)?.history(redo)?),
+            Action::Structure { id, change } => json!(self.get(id)?.structure(change)?),
+            Action::RowValues { id, row } => json!(self.get(id)?.row_values(row)?),
+            Action::EditRow { id, row, values } => json!(self.get(id)?.edit_row(row, values)?),
+            Action::History { id, redo } => {
+                let d = self.get(id)?;
+                d.history(redo)?;
+                json!(d.info())
+            }
             Action::Validate { id, query } => {
                 crate::filter::compile(&query, self.get(id)?.status().width)?;
                 Value::Null

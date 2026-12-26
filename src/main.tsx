@@ -75,12 +75,13 @@ import {
   ColIcon,
 } from './controls'
 import { Grid, type GridApi } from './Grid'
+import { StructureDialog, type StructureAction } from './Structure'
 import { QueryTime } from './QueryTime'
 import '@fontsource-variable/inter/index.css'
 import './styles.css'
 
 type Modal = 'filters' | 'sort' | 'settings' | 'shortcuts' | 'save' | 'name' | 'goto' | 'format' | 'rename'
-type Menu = 'columns' | 'density' | 'view' | 'file'
+type Menu = 'insert' | 'columns' | 'density' | 'view' | 'file'
 type Notice = { message: string; error?: boolean }
 type Task = { label: string; total: number; queryStartedAt?: number }
 type Confirmation = { title: string; body: string; action: string; accept: () => void }
@@ -97,6 +98,7 @@ function App() {
   const [collapsed, setCollapsed] = useState(() => persisted('collapsed', false))
   const [menu, setMenu] = useState<Menu | null>(null)
   const [modal, setModal] = useState<Modal | null>(null)
+  const [structure, setStructure] = useState<StructureAction | null>(null)
   const [viewIndex, setViewIndex] = useState(0)
   const [filterColumn, setFilterColumn] = useState<number>()
   const [drag, setDrag] = useState(false)
@@ -130,6 +132,7 @@ function App() {
   }
   const updateStatus = (id: number, status: Status) => patch(id, (d) => ({ info: { ...d.info, status } }))
   function switchTo(d: Doc) {
+    setStructure(null)
     setActive(d.id)
     setSearch(d.query.search)
     setPendingSearch(false)
@@ -366,12 +369,111 @@ function App() {
     }, 260)
     return () => clearTimeout(t)
   }, [search, active, pendingSearch, doc?.info.status.ready])
-  async function change(action: 'edit' | 'history', params: object) {
+  function changedInfo(d: Doc, info: Info, op?: StructureAction) {
+    const changedSchema = keyFor(info) !== keyFor(d.info)
+    const reset = (hasFilters(d.query) || !!d.sort) && !hasFilters(info.query) && !info.sort
+    const next: Partial<Doc> = {
+      info,
+      query: info.query.mode ? info.query : { ...info.query, mode: 'all' },
+      sort: info.sort,
+      timing: reset ? undefined : d.timing,
+    }
+    if (changedSchema) {
+      const ids = new Map(info.columnKeys.map((key, i) => [key, i]))
+      const map = (i: number) => ids.get(d.info.columnKeys[i]) ?? -1
+      next.hidden = d.hidden.map(map).filter((i) => i >= 0)
+      if (next.hidden.length === info.columns.length) next.hidden = []
+      next.widths = Object.fromEntries(
+        Object.entries(d.widths)
+          .map(([i, w]) => [map(Number(i)), w])
+          .filter(([i]) => i >= 0),
+      )
+      const migrated = d.views
+        .map((v) => ({
+          ...v,
+          query: {
+            ...v.query,
+            groups: v.query.groups.map((g) => ({
+              ...g,
+              rules: g.rules.map((r) => ({ ...r, column: map(r.column) })),
+            })),
+          },
+          sort: v.sort ? { ...v.sort, column: map(v.sort.column) } : null,
+        }))
+        .filter(
+          (v) => v.sort?.column !== -1 && v.query.groups.every((g) => g.rules.every((r) => r.column >= 0)),
+        )
+      next.views = persisted<View[]>(
+        keyFor(info),
+        !info.path && info.columnKeys.every((k, i) => i === k) && info.columns.length === 8
+          ? demoViews
+          : migrated,
+      )
+    }
+    patch(d.id, next)
+    if (activeRef.current !== d.id) return
+    setPendingSearch(false)
+    setSearch(info.query.search)
+    if (reset) notify({ message: 'Se ha restablecido la vista al cambiar las columnas.' })
+    if (op?.kind === 'add_row' && info.status.count === d.info.status.count)
+      notify({ message: 'Fila añadida. El filtro actual la deja fuera de la vista.' })
+    requestAnimationFrame(() => {
+      if (activeRef.current !== d.id) return
+      if (reset) grid.current?.go(0)
+      else if (op?.kind === 'add_row' && !hasFilters(info.query) && !info.sort)
+        grid.current?.reveal(op.at, undefined)
+      else if (op?.kind === 'add_column') grid.current?.reveal(undefined, op.at)
+      else if (op || changedSchema || info.status.total !== d.info.status.total)
+        grid.current?.resetSelection()
+    })
+  }
+  async function change(action: 'edit' | 'history' | 'edit_row', params: object) {
     if (!doc || task) return
     const { id } = doc
     try {
-      const status = await request<Status>(action, { id, ...params })
-      updateStatus(id, status)
+      if (action === 'history') changedInfo(doc, await request<Info>(action, { id, ...params }))
+      else updateStatus(id, await request<Status>(action, { id, ...params }))
+    } catch (e) {
+      error(e)
+    }
+  }
+  async function commitStructure(op: StructureAction) {
+    if (!doc || busy) return
+    const { id } = doc
+    if (op.kind === 'edit_row') {
+      const values = (op.values ?? []).map((value, i) => [i, value])
+      updateStatus(id, await request<Status>('edit_row', { id, row: op.at, values }))
+    } else {
+      const info = await request<Info>('structure', { id, change: op })
+      changedInfo(doc, info, op)
+    }
+  }
+  async function manage(op: StructureAction) {
+    if (!doc || busy) return
+    setMenu(null)
+    if (op.kind === 'remove_column' || op.kind === 'remove_row') {
+      const col = op.kind === 'remove_column'
+      const reset =
+        col && (doc.query.search || doc.sort?.column === op.at || rules.some((r) => r.column === op.at))
+      ask({
+        title: col ? '¿Eliminar columna?' : '¿Eliminar la fila ' + n(op.at + 1) + '?',
+        body:
+          (col
+            ? 'Se quitará «' + doc.info.columns[op.at].name + '» y todos sus valores del archivo completo.'
+            : 'Se quitarán todos los datos de esta fila.') +
+          (reset ? ' La vista actual se restablecerá.' : '') +
+          ' Puedes deshacer esta acción. El CSV original se conserva.',
+        action: col ? 'Eliminar columna' : 'Eliminar fila',
+        accept: () => {
+          void commitStructure(op).catch(error)
+        },
+      })
+      return
+    }
+    try {
+      if (op.kind === 'edit_row')
+        op = { ...op, values: await request<string[]>('row_values', { id: doc.id, row: op.at }) }
+      if (activeRef.current === doc.id) setStructure(op)
     } catch (e) {
       error(e)
     }
@@ -413,7 +515,7 @@ function App() {
   }
   useEffect(() => {
     function key(e: KeyboardEvent) {
-      if (confirm || modal) return
+      if (confirm || modal || structure) return
       if (e.key === 'Escape') {
         setMenu(null)
         return
@@ -727,6 +829,32 @@ function App() {
                 <span>Ordenar</span>
               </button>
               <div className="grow" />
+              <div className="addwrap">
+                <button
+                  className={'btn poptrigger tooltext additem' + (menu === 'insert' ? ' on' : '')}
+                  title="Añadir"
+                  aria-label="Añadir"
+                  aria-expanded={menu === 'insert'}
+                  disabled={busy}
+                  onClick={() => toggle('insert')}
+                >
+                  <Plus />
+                  <span>Añadir</span>
+                  <ChevronDown />
+                </button>
+                {menu === 'insert' && (
+                  <div className="popup addmenu">
+                    <button onClick={() => manage({ kind: 'add_row', at: status.total })}>
+                      <Rows3 />
+                      Añadir fila
+                    </button>
+                    <button onClick={() => manage({ kind: 'add_column', at: info.columns.length })}>
+                      <Columns3 />
+                      Añadir columna
+                    </button>
+                  </div>
+                )}
+              </div>
               <button
                 className={'btn poptrigger tooltext' + (menu === 'columns' || doc.hidden.length ? ' on' : '')}
                 title="Columnas"
@@ -757,6 +885,13 @@ function App() {
                     value={columnSearch}
                     onChange={(e) => setColumnSearch(e.target.value)}
                   />
+                  <button
+                    disabled={busy}
+                    onClick={() => manage({ kind: 'add_column', at: info.columns.length })}
+                  >
+                    <Plus />
+                    Añadir columna
+                  </button>
                   <div className="colscroll">
                     {info.columns.map(
                       (c, i) =>
@@ -878,6 +1013,8 @@ function App() {
               busy={!!task || !!status.error}
               position={setPosition}
               patch={update}
+              manage={manage}
+              editFields={(row, values) => change('edit_row', { row, values })}
               report={error}
               edit={(row, column, value) => change('edit', { row, column, value })}
               sort={(s) => apply(doc.query, s)}
@@ -959,6 +1096,14 @@ function App() {
       )}
       {doc && info && status && (
         <>
+          {structure && (
+            <StructureDialog
+              action={structure}
+              doc={doc}
+              submit={commitStructure}
+              close={() => setStructure(null)}
+            />
+          )}
           {modal === 'filters' && (
             <Filters
               id={doc.id}

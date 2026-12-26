@@ -114,39 +114,39 @@ impl Filter {
                 return false;
             }
         }
+        self.matches_fields(|col| row.get(col))
+    }
+    // Projected scans borrow slices directly from the input buffer. The same
+    // comparison logic is used for fully decoded and projected records.
+    pub(crate) fn matches_fields<'a>(
+        &self,
+        get: impl Fn(usize) -> Option<&'a [u8]> + Copy,
+    ) -> bool {
         if self.groups.is_empty() {
             return true;
         }
+        let group = |g: &CompiledGroup| {
+            let rule = |r: &CompiledRule| r.matches(get, self.case_sensitive);
+            match g.mode {
+                MatchMode::All => g.rules.iter().all(rule),
+                MatchMode::Any => g.rules.iter().any(rule),
+            }
+        };
         match self.mode {
-            MatchMode::All => self
-                .groups
-                .iter()
-                .all(|g| g.matches(row, self.case_sensitive)),
-            MatchMode::Any => self
-                .groups
-                .iter()
-                .any(|g| g.matches(row, self.case_sensitive)),
-        }
-    }
-}
-
-impl CompiledGroup {
-    fn matches(&self, row: &ByteRecord, case_sensitive: bool) -> bool {
-        match self.mode {
-            MatchMode::All => self.rules.iter().all(|r| r.matches(row, case_sensitive)),
-            MatchMode::Any => self.rules.iter().any(|r| r.matches(row, case_sensitive)),
+            MatchMode::All => self.groups.iter().all(group),
+            MatchMode::Any => self.groups.iter().any(group),
         }
     }
 }
 
 impl CompiledRule {
-    fn matches(&self, row: &ByteRecord, case_sensitive: bool) -> bool {
+    fn matches<'a>(&self, get: impl Fn(usize) -> Option<&'a [u8]>, case_sensitive: bool) -> bool {
         let field = match self {
             Self::Text { column, .. }
             | Self::Empty { column, .. }
             | Self::Compare { column, .. }
             | Self::Regex { column, .. }
-            | Self::Set { column, .. } => row.get(*column),
+            | Self::Set { column, .. } => get(*column),
         };
         let bytes = field.unwrap_or_default();
         let Ok(text) = std::str::from_utf8(bytes) else {
