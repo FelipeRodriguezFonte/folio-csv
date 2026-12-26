@@ -1,6 +1,7 @@
 import { CompareDialog } from './CompareDialog'
 import { ConcatDialog, JoinDialog, SplitDialog } from './CombineDialogs'
 import { AuditDialog } from './AuditDialog'
+import { FormulaDialog } from './FormulaDialog'
 import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { invoke, isTauri } from '@tauri-apps/api/core'
@@ -50,6 +51,7 @@ import {
   Combine,
   Scissors,
   ShieldCheck,
+  Calculator,
   Clock,
 } from 'lucide-react'
 import {
@@ -118,6 +120,7 @@ type Modal =
   | 'concat'
   | 'split'
   | 'audit'
+  | 'formula'
   | 'settings'
   | 'shortcuts'
   | 'save'
@@ -360,7 +363,7 @@ function App() {
     const jump = pendingJump.current
     if (!jump || jump.id !== active) return
     pendingJump.current = null
-    const id = requestAnimationFrame(() => grid.current?.go(jump.row))
+    const id = requestAnimationFrame(() => grid.current?.reveal(jump.row))
     return () => cancelAnimationFrame(id)
   }, [active])
   useEffect(() => {
@@ -1109,6 +1112,10 @@ function App() {
                       <ShieldCheck />
                       Auditoría y calidad…
                     </button>
+                    <button onClick={() => show('formula')}>
+                      <Calculator />
+                      Fórmulas y columnas…
+                    </button>
                   </div>
                 )}
               </div>
@@ -1544,7 +1551,7 @@ function App() {
                   return
                 }
                 if (target.id === activeRef.current) {
-                  grid.current?.go(rowZeroBased)
+                  grid.current?.reveal(rowZeroBased)
                 } else {
                   pendingJump.current = { id: target.id, row: rowZeroBased }
                   switchTo(target)
@@ -1557,7 +1564,7 @@ function App() {
             <AuditDialog
               doc={doc}
               hasView={hasView}
-              onJump={(docId, rowZeroBased) => {
+              onJump={(docId, rowZeroBased, inActiveView) => {
                 const target = latest.current.find((d) => d.id === docId)
                 close()
                 if (!target) return
@@ -1565,7 +1572,7 @@ function App() {
                   hasFilters(target.query) ||
                   getSorts(target).length > 0 ||
                   target.info.status.duplicatesOnly
-                if (filtered) {
+                if (filtered && !inActiveView) {
                   notify({
                     message:
                       'Quita los filtros o la ordenación para ir a la fila exacta #' +
@@ -1601,6 +1608,17 @@ function App() {
             />
           )}
           {modal === 'split' && <SplitDialog doc={doc} hasView={hasView} close={close} />}
+          {modal === 'formula' && (
+            <FormulaDialog
+              doc={doc}
+              hasView={hasView}
+              onApplied={(info, message) => {
+                changedInfo(doc, info)
+                notify({ message })
+              }}
+              close={close}
+            />
+          )}
           {modal === 'name' && (
             <NameDialog
               close={close}

@@ -1,11 +1,11 @@
 use crate::{
     engine::{
         audit_document, concat_export, concat_preview, export_audit, export_validation,
-        join_export, join_preview, split_export, split_preview, validate_data, AuditRequest,
-        ConcatRequest, ConcatResult, DiffArchive, DiffRequest, DiffRules, Document,
-        DuplicateRequest, Format, GroupRequest, JoinRequest, JoinResult, ReplaceRequest, Result,
-        SaveOptions, Sort, SplitRequest, SplitResult, Structure, TransformRequest,
-        ValidationRequest, DIFF_PAGE_SIZE,
+        join_export, join_preview, split_export, split_preview, validate_data,
+        AdvancedTransformRequest, AuditRequest, ConcatRequest, ConcatResult, DiffArchive,
+        DiffRequest, DiffRules, Document, DuplicateRequest, Format, FormulaRequest, GroupRequest,
+        JoinRequest, JoinResult, ReplaceRequest, Result, SaveOptions, Sort, SplitRequest,
+        SplitResult, Structure, TransformRequest, ValidationRequest, DIFF_PAGE_SIZE,
     },
     filter::Query,
 };
@@ -160,6 +160,14 @@ pub enum Action {
     ValidateData {
         id: u32,
         options: ValidationRequest,
+    },
+    Formula {
+        id: u32,
+        options: FormulaRequest,
+    },
+    AdvancedTransform {
+        id: u32,
+        options: AdvancedTransformRequest,
     },
     Query {
         id: u32,
@@ -486,6 +494,14 @@ impl Workspace {
             Action::ValidateData { id, options } => {
                 let doc = self.get(id)?;
                 json!(validate_data(&doc, &options)?)
+            }
+            Action::Formula { id, options } => {
+                let doc = self.get(id)?;
+                json!(doc.apply_formula(options)?)
+            }
+            Action::AdvancedTransform { id, options } => {
+                let doc = self.get(id)?;
+                json!(doc.advanced_transform(options)?)
             }
             Action::Query {
                 id,

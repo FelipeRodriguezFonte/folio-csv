@@ -1192,6 +1192,7 @@ pub fn export_audit(
         w.flush().map_err(err)?;
     }
     tmp.as_file().sync_all().map_err(err)?;
+    doc.check_source()?;
     tmp.persist(path).map_err(err)?;
     Ok(report.columns.len() as u64)
 }
@@ -1245,6 +1246,7 @@ pub fn export_validation(
         report.total_violations
     };
     tmp.as_file().sync_all().map_err(err)?;
+    doc.check_source()?;
     tmp.persist(path).map_err(err)?;
     Ok(count)
 }

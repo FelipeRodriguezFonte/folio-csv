@@ -101,6 +101,16 @@ Desde **Analizar → Auditoría y calidad…** puedes perfilar la salud del arch
 - **Perfil de calidad**: infiere el tipo de cada columna (`entero`, `número`, `fecha`, `booleano`, `email`, `URL`, `UUID`, `texto`, `mixto` o `vacía`, preservando los códigos con cero inicial como texto), detecta posibles claves únicas (`PK`), calcula vacíos y únicos (con límite de memoria acotado por columna entre 2.000 y 50.000 valores), espacios en extremos, caracteres de control e invisibles (`\u200B`, BOM, etc.), inconsistencias de mayúsculas/minúsculas, valores mixtos y atípicos numéricos (Welford `|z| > 3` con al menos 10 valores). Calcula un índice de **Salud (0–100)**, muestra hasta 10 ejemplos por columna con salto directo a la fila, permite filtrar vacíos y exporta el informe de forma atómica en **CSV**, **TSV** o **JSON**.
 - **Reglas de validación**: admite reglas `no vacío`, `valor único` (hasta 500.000 claves con aviso explícito), `tipo de dato`, `rango` (numérico o fecha), `longitud` (en caracteres Unicode), `expresión regular` y `valores permitidos` (lista separada por `|` con escape en una sola pasada). Permite guardar perfiles locales por esquema en este equipo, muestra las primeras 500 incidencias con salto a la fila y exporta el listado completo (sin límite de 500) en **CSV**, **TSV** o **JSON** rechazando enlaces simbólicos y archivos abiertos.
 
+## Fórmulas y transformaciones avanzadas (1.5.0)
+
+Desde **Analizar → Fórmulas y columnas…** puedes crear columnas calculadas y aplicar transformaciones estructurales con vista previa y **un único Deshacer atómico** (`Mutation::Batch`, límite de 200.000 celdas modificadas por operación):
+
+- **Motor de fórmulas**: parser propio de descenso recursivo con profundidad acotada (`64`), referencias `[Columna]` (con escape `\]` y `\\`), operadores aritméticos, de comparación, `&` y lógicos (`AND`/`OR`/`NOT`), y funciones de matemáticas (`ABS`, `ROUND`, `FLOOR`, `CEIL`, `MIN`, `MAX`, `POW`, `SQRT`, `NUM`), texto (`LEN`, `UPPER`, `LOWER`, `TITLE`, `TRIM`, `CONCAT`, `LEFT`, `RIGHT`, `MID`, `REPLACE`, `CONTAINS`, `STARTSWITH`, `ENDSWITH`, `SPLIT_PART`, `REGEX_EXTRACT`, `TEXT`), lógica (`IF` perezoso, `IFERROR`, `COALESCE`, `ISBLANK`, `ISNUMBER`), fechas (`YEAR`, `MONTH`, `DAY`, `DATE_DIFF`, `FORMAT_DATE` en una sola pasada) y `ROW()`. Los errores no capturados escriben `#ERROR` y se reportan explícitamente en el resumen.
+- **Dividir columna**: por separador literal o regex hasta 20 partes, conservando cualquier resto íntegro en la última columna (con aviso `overflowRows`), recorte opcional y opción de eliminar la columna original en el mismo Deshacer.
+- **Combinar columnas**: concatena dos o más columnas con separador configurable, omisión opcional de vacíos y eliminación atómica de las columnas originales.
+- **Rellenar huecos**: hacia abajo (`forward-fill`), hacia arriba (`backward-fill`) o con un valor fijo, opcionalmente sobre la vista filtrada actual.
+- **Extraer regex**: crea una columna nueva con un grupo de captura validado y un valor alternativo para las filas sin coincidencia.
+
 ## Editar filas, columnas y celdas
 
 - **Añadir → Añadir fila** permite elegir la posición en el archivo, rellenar los campos o dejarlos en blanco. En tablas anchas puedes buscar un campo por nombre. Si una fila nueva queda fuera del filtro, Folio te avisa.

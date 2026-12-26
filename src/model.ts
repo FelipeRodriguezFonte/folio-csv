@@ -312,6 +312,71 @@ export type ValidationReport = {
   samples: ViolationSample[]
   samplesCapped: boolean
 }
+export type FormulaRequest = {
+  expression: string
+  targetColumn: number | null
+  newColumnName: string | null
+  insertAt: number | null
+  filteredOnly: boolean
+  dryRun: boolean
+}
+export type FormulaPreviewRow = { row: number; value: string; error: string | null }
+export type FormulaErrorSample = { row: number; message: string }
+export type FormulaResult = {
+  columnsCreated: string[]
+  affectedRows: number
+  cellsChanged: number
+  errorCount: number
+  sampleErrors: FormulaErrorSample[]
+  preview: FormulaPreviewRow[]
+  capped: boolean
+  info: Info | null
+}
+export type AdvancedTransform =
+  | {
+      kind: 'split_column'
+      column: number
+      delimiter: string
+      regex: boolean
+      maxParts: number
+      prefix: string
+      trimParts: boolean
+      keepOriginal: boolean
+    }
+  | {
+      kind: 'merge_columns'
+      columns: number[]
+      separator: string
+      newName: string
+      skipEmpty: boolean
+      removeOriginals: boolean
+    }
+  | {
+      kind: 'fill_blanks'
+      column: number
+      mode: 'down' | 'up' | 'constant'
+      value: string
+      filteredOnly: boolean
+    }
+  | {
+      kind: 'regex_extract'
+      column: number
+      pattern: string
+      group: number
+      newName: string
+      fallback: string
+    }
+export type AdvancedTransformRequest = { dryRun: boolean; op: AdvancedTransform }
+export type AdvancedTransformResult = {
+  columnsCreated: string[]
+  affectedRows: number
+  cellsChanged: number
+  overflowRows: number
+  previewColumns: string[]
+  previewRows: string[][]
+  capped: boolean
+  info: Info | null
+}
 
 function parseExportNumber(raw: string): number | null {
   const s = raw.trim()

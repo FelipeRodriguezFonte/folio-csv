@@ -5,6 +5,7 @@ mod combine;
 mod delimited;
 mod diff;
 mod formats;
+mod formula;
 mod indexing;
 mod json;
 mod preview;
@@ -26,6 +27,10 @@ pub use combine::{
     JoinRequest, JoinResult, SplitFileInfo, SplitPreview, SplitRequest, SplitResult,
 };
 pub use diff::{DiffRules, Normalization, DiffArchive, DiffCell, DiffRequest, DiffResult, DiffRow, DIFF_PAGE_SIZE};
+pub use formula::{
+    AdvancedTransform, AdvancedTransformRequest, AdvancedTransformResult, FormulaErrorSample,
+    FormulaPreviewRow, FormulaRequest, FormulaResult,
+};
 use csv::{ByteRecord, ReaderBuilder};
 use delimited::{DataReader, Delimiter, Encoding, RecordWriter, SAMPLE_BYTES};
 use encoding_rs::WINDOWS_1252;

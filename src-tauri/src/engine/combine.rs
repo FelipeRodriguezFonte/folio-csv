@@ -565,10 +565,16 @@ fn run_join(
             job,
             0,
         )?;
+        let right_proj: Vec<usize> = plan
+            .right_cols
+            .iter()
+            .chain(req.right_keys.iter())
+            .copied()
+            .collect();
         let mut right = sorted_projected(
             b,
             &req.right_keys,
-            &plan.right_cols,
+            &right_proj,
             req.case_sensitive,
             req.trim_keys,
             job,
@@ -625,6 +631,9 @@ fn run_join(
                         if !preview_only || output_rows <= PREVIEW_ROWS as u64 {
                             out_buf.clear();
                             out_buf.extend(empty_a.iter().cloned());
+                            for (k_idx, &lk) in req.left_keys.iter().enumerate() {
+                                out_buf[lk] = text(r, 1 + plan.right_cols.len() + k_idx).to_owned();
+                            }
                             for c in 0..plan.right_cols.len() {
                                 out_buf.push(text(r, c + 1).to_owned());
                             }
@@ -850,6 +859,7 @@ fn plan_concat(snaps: &[Snapshot], req: &ConcatRequest) -> Result<ConcatPlan> {
     let (mut columns, omitted_columns, maps) = match req.mode.as_str() {
         "" | "union" => {
             let mut cols = Vec::new();
+            let mut col_keys: Vec<(String, usize)> = Vec::new();
             let mut key_to_idx: HashMap<(String, usize), usize> = HashMap::new();
             for snap in snaps {
                 let mut seen: HashMap<String, usize> = HashMap::new();
@@ -862,8 +872,9 @@ fn plan_concat(snaps: &[Snapshot], req: &ConcatRequest) -> Result<ConcatPlan> {
                     let occ = seen.entry(norm.clone()).or_insert(0);
                     *occ += 1;
                     let key = (norm, *occ);
-                    if let std::collections::hash_map::Entry::Vacant(e) = key_to_idx.entry(key) {
+                    if let std::collections::hash_map::Entry::Vacant(e) = key_to_idx.entry(key.clone()) {
                         e.insert(cols.len());
+                        col_keys.push(key);
                         cols.push(name.clone());
                     }
                 }
@@ -883,16 +894,9 @@ fn plan_concat(snaps: &[Snapshot], req: &ConcatRequest) -> Result<ConcatPlan> {
                         *occ += 1;
                         local.insert((norm, *occ), idx);
                     }
-                    cols.iter()
-                        .enumerate()
-                        .map(|(col_i, _)| {
-                            let key = key_to_idx
-                                .iter()
-                                .find(|(_, &v)| v == col_i)
-                                .map(|(k, _)| k)
-                                .unwrap();
-                            local.get(key).copied()
-                        })
+                    col_keys
+                        .iter()
+                        .map(|key| local.get(key).copied())
                         .collect()
                 })
                 .collect();

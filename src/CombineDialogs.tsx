@@ -535,8 +535,22 @@ export function ConcatDialog({
   const [openAfter, setOpenAfter] = useState(true)
   const [preview, setPreview] = useState<ConcatPreview | null>(null)
   const [busy, setBusy] = useState<'preview' | 'export' | null>(null)
+  const [canceling, setCanceling] = useState(false)
   const [error, setError] = useState('')
   const [saved, setSaved] = useState('')
+
+  function cancelOrClose() {
+    if (!busy) {
+      close()
+      return
+    }
+    if (canceling || selectedIds.length === 0) return
+    setCanceling(true)
+    void request('cancel', { id: selectedIds[0] }).catch((e) => {
+      setError(String(e))
+      setCanceling(false)
+    })
+  }
 
   const orderedDocs = order
     .map((id) => docs.find((d) => d.id === id))
@@ -612,11 +626,12 @@ export function ConcatDialog({
       setError(String(e))
     } finally {
       setBusy(null)
+      setCanceling(false)
     }
   }
 
   return (
-    <Dialog wide title="Unir archivos (apilar filas)" icon={<Combine />} close={close}>
+    <Dialog wide title="Unir archivos (apilar filas)" icon={<Combine />} close={cancelOrClose}>
       <div className="modalcontent formstack diffbody">
         {docs.length < 2 ? (
           <>
@@ -873,8 +888,8 @@ export function ConcatDialog({
         )}
       </div>
       <footer>
-        <button className="btn" disabled={!!busy} onClick={close}>
-          Cerrar
+        <button className="btn" disabled={canceling} onClick={cancelOrClose}>
+          {busy ? 'Cancelar' : 'Cerrar'}
         </button>
       </footer>
     </Dialog>
@@ -903,8 +918,22 @@ export function SplitDialog({
   const [overwrite, setOverwrite] = useState(false)
   const [preview, setPreview] = useState<SplitPreview | null>(null)
   const [busy, setBusy] = useState<'preview' | 'export' | null>(null)
+  const [canceling, setCanceling] = useState(false)
   const [error, setError] = useState('')
   const [saved, setSaved] = useState('')
+
+  function cancelOrClose() {
+    if (!busy) {
+      close()
+      return
+    }
+    if (canceling) return
+    setCanceling(true)
+    void request('cancel', { id: doc.id }).catch((e) => {
+      setError(String(e))
+      setCanceling(false)
+    })
+  }
 
   function reset() {
     setPreview(null)
@@ -962,11 +991,12 @@ export function SplitDialog({
       setError(String(e))
     } finally {
       setBusy(null)
+      setCanceling(false)
     }
   }
 
   return (
-    <Dialog wide title={'Dividir «' + doc.info.name + '»'} icon={<Scissors />} close={close}>
+    <Dialog wide title={'Dividir «' + doc.info.name + '»'} icon={<Scissors />} close={cancelOrClose}>
       <div className="modalcontent formstack diffbody">
         <div className="readoptions joinoptions">
           <label>
@@ -1177,8 +1207,8 @@ export function SplitDialog({
         )}
       </div>
       <footer>
-        <button className="btn" disabled={!!busy} onClick={close}>
-          Cerrar
+        <button className="btn" disabled={canceling} onClick={cancelOrClose}>
+          {busy ? 'Cancelar' : 'Cerrar'}
         </button>
       </footer>
     </Dialog>

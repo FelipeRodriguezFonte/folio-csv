@@ -135,7 +135,7 @@ fn join_modes_composite_keys_trim_case_and_pending_edits() {
     assert_eq!(right_res.unmatched_b, 1);
     assert_eq!(right_res.output_rows, 6);
     let (_, rrows) = read_csv(&right_out, b',');
-    assert!(rrows.iter().any(|r| r[0].is_empty() && r[3] == "onlyB"));
+    assert!(rrows.iter().any(|r| r[0] == "4" && r[1] == "w" && r[3] == "onlyB"));
 
     // FULL (external merge sort path)
     let full_out = dir.path().join("full.csv");
@@ -145,6 +145,8 @@ fn join_modes_composite_keys_trim_case_and_pending_edits() {
     assert_eq!(full_res.unmatched_b, 1);
     assert_eq!(full_res.output_rows, 7);
     assert_eq!(full_res.many_to_many_keys, 1);
+    let (_, frows) = read_csv(&full_out, b',');
+    assert!(frows.iter().any(|r| r[0] == "4" && r[1] == "w" && r[3] == "onlyB"));
 
     // Case-sensitive should fail to match " x " vs "X".
     let mut sens = base("inner");

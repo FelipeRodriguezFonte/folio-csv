@@ -71,7 +71,7 @@ export function AuditDialog({
 }: {
   doc: Doc
   hasView: boolean
-  onJump: (docId: number, rowZeroBased: number) => void
+  onJump: (docId: number, rowZeroBased: number, inActiveView?: boolean) => void
   onFilterEmpty: (column: number) => void
   close: () => void
 }) {
@@ -420,9 +420,15 @@ export function AuditDialog({
                                       <button
                                         type="button"
                                         className="link rowjump"
-                                        onClick={() => onJump(doc.id, s.logicalRow - 1)}
+                                        onClick={() =>
+                                          onJump(
+                                            doc.id,
+                                            (report.filtered ? s.row : s.logicalRow) - 1,
+                                            report.filtered,
+                                          )
+                                        }
                                       >
-                                        Fila {n(s.logicalRow)}
+                                        Fila {n(report.filtered ? s.row : s.logicalRow)}
                                       </button>
                                       <span className="hint">{anomalyLabels[s.kind] ?? s.kind}</span>
                                       <code>{s.value}</code>
@@ -725,9 +731,15 @@ export function AuditDialog({
                               <button
                                 type="button"
                                 className="link rowjump"
-                                onClick={() => onJump(doc.id, s.logicalRow - 1)}
+                                onClick={() =>
+                                  onJump(
+                                    doc.id,
+                                    (validation.filtered ? s.row : s.logicalRow) - 1,
+                                    validation.filtered,
+                                  )
+                                }
                               >
-                                Fila {n(s.logicalRow)}
+                                Fila {n(validation.filtered ? s.row : s.logicalRow)}
                               </button>
                             </td>
                             <td>{s.columnName}</td>

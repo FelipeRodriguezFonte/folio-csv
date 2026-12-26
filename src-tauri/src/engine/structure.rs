@@ -9,9 +9,9 @@ struct Span {
 }
 #[derive(Clone)]
 pub(super) struct Slot {
-    key: usize,
-    column: Column,
-    initial: String,
+    pub(super) key: usize,
+    pub(super) column: Column,
+    pub(super) initial: String,
 }
 #[derive(Default, Clone)]
 pub(super) struct Layout {
@@ -22,7 +22,7 @@ pub(super) struct Layout {
     pub(super) total: u64,
     base_width: usize,
     next_row: u64,
-    next_col: usize,
+    pub(super) next_col: usize,
 }
 impl Layout {
     pub(super) fn live(&self) -> bool {
@@ -173,6 +173,7 @@ pub(super) enum Mutation {
         slot: Slot,
         insert: bool,
     },
+    Batch(Vec<Mutation>),
 }
 
 #[derive(Deserialize)]
@@ -329,7 +330,43 @@ impl Document {
         self.cancel();
         v.cache.clear();
         v.reusable = false;
+        self.apply_mutation(h, &mut v, change, forward)?;
+        v.duplicates = None;
+        v.revision += 1;
+        Ok(())
+    }
+
+    fn apply_mutation(
+        &self,
+        h: &mut History,
+        v: &mut View,
+        change: &Mutation,
+        forward: bool,
+    ) -> Result<()> {
         match change {
+            Mutation::Batch(items) => {
+                if forward {
+                    for (i, item) in items.iter().enumerate() {
+                        if let Err(e) = self.apply_mutation(h, v, item, true) {
+                            for prev in items[..i].iter().rev() {
+                                let _ = self.apply_mutation(h, v, prev, false);
+                            }
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    for (rev_i, item) in items.iter().rev().enumerate() {
+                        if let Err(e) = self.apply_mutation(h, v, item, false) {
+                            let done_start = items.len() - rev_i;
+                            for next in &items[done_start..] {
+                                let _ = self.apply_mutation(h, v, next, true);
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                return Ok(());
+            }
             Mutation::Cells(changes) => {
                 for c in changes {
                     h.apply(c, forward);
@@ -341,7 +378,7 @@ impl Document {
                 let batch = v.ids.is_some() && unique_ids.len() > 1;
                 let before = if batch { v.ids.clone() } else { None };
                 let res = if batch && unique_ids.len() > 256 {
-                    self.rebuild_view(&mut v, h)
+                    self.rebuild_view(v, h)
                 } else {
                     if batch && !v.sorts.is_empty() {
                         if let Some(ids) = &mut v.ids {
@@ -350,7 +387,7 @@ impl Document {
                     }
                     unique_ids
                         .into_iter()
-                        .try_for_each(|id| self.reposition(&mut v, h, id))
+                        .try_for_each(|id| self.reposition(v, h, id))
                 };
                 if let Err(e) = res {
                     if batch {
@@ -389,7 +426,7 @@ impl Document {
                     }
                 }
                 if adding {
-                    if let Err(e) = self.reposition(&mut v, h, *at) {
+                    if let Err(e) = self.reposition(v, h, *at) {
                         Arc::make_mut(&mut h.layout).splice(*at, *source, false);
                         if *insert {
                             Arc::make_mut(&mut h.layout).inserted.remove(source);
@@ -420,7 +457,7 @@ impl Document {
                 }
                 if v.ids.is_some() {
                     if v.filter.is_some() || !v.sorts.is_empty() {
-                        if let Err(e) = self.rebuild_view(&mut v, h) {
+                        if let Err(e) = self.rebuild_view(v, h) {
                             let layout = Arc::make_mut(&mut h.layout);
                             if forward {
                                 for &(at, source) in rows {
@@ -457,8 +494,6 @@ impl Document {
                 h.structural -= 1;
             }
         }
-        v.duplicates = None;
-        v.revision += 1;
         Ok(())
     }
 
