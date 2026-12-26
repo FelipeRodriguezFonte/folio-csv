@@ -4,6 +4,7 @@ import { AuditDialog } from './AuditDialog'
 import { FormulaDialog } from './FormulaDialog'
 import { RecipeDialog } from './RecipeDialog'
 import { PivotChartDialog } from './PivotChartDialog'
+import { SqlDialog } from './SqlDialog'
 import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { invoke, isTauri } from '@tauri-apps/api/core'
@@ -56,6 +57,7 @@ import {
   Calculator,
   Workflow,
   BarChart3,
+  Database,
   Clock,
 } from 'lucide-react'
 import {
@@ -127,6 +129,7 @@ type Modal =
   | 'formula'
   | 'recipe'
   | 'pivot'
+  | 'sql'
   | 'settings'
   | 'shortcuts'
   | 'save'
@@ -1130,6 +1133,11 @@ function App() {
                       <BarChart3 />
                       Tablas dinámicas y gráficos…
                     </button>
+                    <hr />
+                    <button onClick={() => show('sql')}>
+                      <Database />
+                      Consola SQL…
+                    </button>
                   </div>
                 )}
               </div>
@@ -1652,6 +1660,14 @@ function App() {
                 close()
                 apply(restrictToValue(filteredScope ? doc.query : clean(), col, val))
               }}
+              close={close}
+            />
+          )}
+          {modal === 'sql' && (
+            <SqlDialog
+              doc={doc}
+              docs={docs}
+              onOpenResult={(path) => void open(path)}
               close={close}
             />
           )}

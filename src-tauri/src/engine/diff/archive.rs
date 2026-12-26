@@ -157,7 +157,7 @@ impl DiffArchive {
         Ok(count)
     }
 
-    pub(crate) fn export(&self, path: &Path, filter: &str, owner: &Document) -> Result<u64> {
+    pub fn export(&self, path: &Path, filter: &str, owner: &Document) -> Result<u64> {
         let token = owner.start();
         let parent = path.parent().ok_or("Ruta de destino no válida.")?;
         let mut tmp = NamedTempFile::new_in(parent).map_err(err)?;

@@ -127,6 +127,32 @@ Desde **Analizar → Tablas dinámicas y gráficos…** puedes cruzar datos en m
 - **Tabla dinámica**: filas, columnas opcionales, agregaciones (`recuento`, `no vacíos`, `suma`, `promedio` ponderado exacto, `mínimo`, `máximo`), ordenación, vista filtrada opcional, límites explícitos (`top_rows` / `top_cols`, hasta 500×50) con agrupación explícita de excedentes en **«Otros»**, clic para filtrar la tabla principal, copia TSV y exportación atómica CSV/TSV.
 - **Gráficos SVG interactivos**: **barras**, **líneas** (con orden cronológico real para fechas ISO y `DD/MM/AAAA`), **sectores** (rechaza valores negativos y agrupa excedentes en «Otros»), **histograma** (intervalos iguales y conteo de filas omitidas) y **dispersión** (correlación de Pearson `r` exacta sobre todos los pares válidos y muestreo determinístico para el dibujo). Permite filtrar al hacer clic en barras o sectores y exportar el gráfico como **SVG** validado.
 
+## Motor SQL integrado y CLI `folio-cli` (2.0.0)
+
+Desde **Analizar → Consola SQL…** puedes ejecutar consultas `SELECT` de solo lectura sobre uno o varios archivos abiertos (respetando ediciones pendientes en memoria):
+
+- **Dialecto soportado**: `SELECT [DISTINCT]`, `FROM`, `INNER` / `LEFT` / `RIGHT` / `FULL [OUTER] JOIN ... ON` (hash join automático para igualdades y nested-loop acotado para condiciones generales), `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` (por alias, ordinal 1-based o expresión; `NULL` al final en `ASC`), `LIMIT` y `OFFSET`.
+- **Expresiones y funciones**: `AND`/`OR`/`NOT`, `=`, `!=`/`<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] NULL`, `[NOT] LIKE`/`ILIKE` (iterativo `O(n·m)` sin backtracking exponencial), `[NOT] IN`, `[NOT] BETWEEN`, `||`, aritmética con coma decimal española, `CASE WHEN`, agregados (`COUNT(*)`, `COUNT(col)`, `COUNT(DISTINCT col)`, `SUM`, `AVG`, `MIN`, `MAX`) y funciones escalares (`LOWER`, `UPPER`, `TRIM`, `LEN`/`LENGTH`, `COALESCE`, `IF`, `ROUND`, `ABS`, `FLOOR`, `CEIL`, `CONCAT`, `SUBSTR`/`SUBSTRING` Unicode, `REPLACE`, `YEAR`, `MONTH`, `DAY`).
+- **Seguridad y límites**: rechaza sentencias de escritura/DDL (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `CREATE`, etc.), múltiples sentencias, columnas ambiguas en `JOIN`, profundidad > 64 y enlaces simbólicos en exportación. La interfaz muestra hasta 5.000 filas con aviso explícito; la exportación **CSV / TSV / JSON / JSON Lines** guarda el 100% de las filas de forma atómica.
+
+### Uso de `folio-cli`
+
+El binario `folio-cli` se compila junto al proyecto sin dependencias adicionales (`cargo build --locked --release --manifest-path src-tauri/Cargo.toml --bin folio-cli`):
+
+```sh
+folio-cli info datos.csv --json
+folio-cli sql -i ventas.csv --as v -i clientes.csv --as c \
+  --query "SELECT v.id, c.nombre, v.total FROM v INNER JOIN c ON v.cliente = c.id" \
+  -o cruce.csv
+folio-cli diff anterior.csv actual.csv --key Pedido --json -o diferencias.tsv
+folio-cli audit datos.csv --json -o auditoria.json
+folio-cli recipe limpieza.json datos.csv -o limpio.xlsx
+folio-cli convert datos.parquet -o datos.csv
+folio-cli split datos.csv -d salida --rows 10000
+```
+
+Códigos de salida: `0` éxito, `1` error de ejecución o archivo (incluyendo rechazo de enlaces simbólicos o sobrescritura de un archivo de entrada), `2` argumentos no válidos.
+
 ## Editar filas, columnas y celdas
 
 - **Añadir → Añadir fila** permite elegir la posición en el archivo, rellenar los campos o dejarlos en blanco. En tablas anchas puedes buscar un campo por nombre. Si una fila nueva queda fuera del filtro, Folio te avisa.

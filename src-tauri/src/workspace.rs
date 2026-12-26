@@ -1,13 +1,13 @@
 use crate::{
     engine::{
-        audit_document, chart_data, concat_export, concat_preview, export_audit, export_pivot,
-        export_svg, export_validation, join_export, join_preview, load_recipe, pivot_table,
-        run_recipe_batch, save_recipe, split_export, split_preview, validate_data,
-        AdvancedTransformRequest, AuditRequest, BatchOptions, BatchRunResult, ChartRequest,
-        ConcatRequest, ConcatResult, DiffArchive, DiffRequest, DiffRules, Document,
-        DuplicateRequest, Format, FormulaRequest, GroupRequest, JoinRequest, JoinResult,
-        PivotRequest, Recipe, ReplaceRequest, Result, SaveOptions, Sort, SplitRequest, SplitResult,
-        Structure, TransformRequest, ValidationRequest, DIFF_PAGE_SIZE,
+        audit_document, chart_data, concat_export, concat_preview, execute_sql, export_audit,
+        export_pivot, export_sql, export_svg, export_validation, join_export, join_preview,
+        list_sql_tables, load_recipe, pivot_table, run_recipe_batch, save_recipe, split_export,
+        split_preview, validate_data, AdvancedTransformRequest, AuditRequest, BatchOptions,
+        BatchRunResult, ChartRequest, ConcatRequest, ConcatResult, DiffArchive, DiffRequest,
+        DiffRules, Document, DuplicateRequest, Format, FormulaRequest, GroupRequest, JoinRequest,
+        JoinResult, PivotRequest, Recipe, ReplaceRequest, Result, SaveOptions, Sort, SplitRequest,
+        SplitResult, SqlSource, Structure, TransformRequest, ValidationRequest, DIFF_PAGE_SIZE,
     },
     filter::Query,
 };
@@ -186,6 +186,15 @@ pub enum Action {
     Chart {
         id: u32,
         options: ChartRequest,
+    },
+    SqlTables {
+        #[serde(default)]
+        id: Option<u32>,
+    },
+    SqlQuery {
+        #[serde(default)]
+        id: Option<u32>,
+        sql: String,
     },
     Query {
         id: u32,
@@ -366,6 +375,35 @@ impl Workspace {
     pub fn export_svg(&self, svg: &str, path: &Path) -> Result<()> {
         self.validate_destination(path)?;
         export_svg(svg, path)
+    }
+    fn sql_sources(&self, active_id: Option<u32>) -> Vec<SqlSource> {
+        let mut entries: Vec<(u32, Arc<Document>)> = self
+            .docs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(&id, doc)| (id, doc.clone()))
+            .collect();
+        entries.sort_by_key(|(id, _)| (if Some(*id) == active_id { 0 } else { 1 }, *id));
+        entries
+            .into_iter()
+            .map(|(id, doc)| SqlSource {
+                id,
+                name: doc.info().name,
+                doc,
+            })
+            .collect()
+    }
+    pub fn export_sql(
+        &self,
+        id: Option<u32>,
+        sql: &str,
+        format: &str,
+        path: &Path,
+    ) -> Result<u64> {
+        self.validate_destination(path)?;
+        let sources = self.sql_sources(id);
+        export_sql(&sources, sql, format, path)
     }
     fn run_disk_diff(
         &self,
@@ -569,6 +607,14 @@ impl Workspace {
             Action::Chart { id, options } => {
                 let doc = self.get(id)?;
                 json!(chart_data(&doc, &options)?)
+            }
+            Action::SqlTables { id } => {
+                let sources = self.sql_sources(id);
+                json!(list_sql_tables(&sources))
+            }
+            Action::SqlQuery { id, sql } => {
+                let sources = self.sql_sources(id);
+                json!(execute_sql(&sources, &sql)?)
             }
             Action::Query {
                 id,

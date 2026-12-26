@@ -1,4 +1,4 @@
-# Funcionalidades implementadas — Folio CSV 1.7.0
+# Funcionalidades implementadas — Folio CSV 2.0.0
 
 ## 1. Motor de lectura, formatos y codificaciones
 
@@ -41,6 +41,8 @@
 - **Fórmulas y transformaciones avanzadas** incluye un parser propio con referencias `[Columna]`, operadores, `IF` perezoso, `IFERROR`, funciones matemáticas, de texto, lógicas, fechas y `REGEX_EXTRACT` (profundidad máxima 64, errores explícitos `#ERROR`). Añade **dividir columna** (literal o regex hasta 20 partes conservando el resto), **combinar columnas**, **rellenar huecos** (hacia abajo, arriba o valor fijo) y **extraer regex** en una nueva columna, todo con vista previa y **Deshacer atómico en un solo paso** (límite de 200.000 celdas).
 - **Automatización y recetas** permite encadenar hasta 50 pasos portables en JSON (máx. 1 MiB) o en biblioteca local con 11 operaciones (transformar, reemplazar, deduplicar, fórmula, dividir, combinar, rellenar, extraer regex, filtrar, añadir/eliminar columna), validación previa de esquema, rollback atómico ante fallo, **Deshacer en un único paso** y ejecución por lotes de hasta 200 archivos con protección contra colisiones y enlaces simbólicos.
 - **Tablas dinámicas y gráficos** ofrece tablas dinámicas 1D/2D con promedio ponderado exacto (`recuento`, `no vacíos`, `suma`, `promedio`, `mínimo`, `máximo`), agrupación explícita de excedentes en «Otros», drill-down con clic, copia TSV y exportación atómica CSV/TSV. Incluye gráficos SVG nativos (**barras**, **líneas**, **sectores**, **histograma** y **dispersión** con correlación `r` de Pearson) y exportación SVG validada.
+- **Motor SQL integrado** de solo lectura sobre una o varias pestañas abiertas (`SELECT [DISTINCT]`, `INNER`/`LEFT`/`RIGHT`/`FULL JOIN` con hash join automático, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`/`OFFSET`, `CASE WHEN`, `LIKE`/`ILIKE` iterativo `O(n·m)`, agregados y funciones escalares). Rechaza escritura/DDL, múltiples sentencias y anidamiento > 64; muestra hasta 5.000 filas con aviso explícito, incluye historial local y exporta el 100% de forma atómica en CSV, TSV, JSON o JSON Lines.
+- **CLI `folio-cli`** sin dependencias extra con subcomandos `info`, `sql`, `diff`, `audit`, `recipe`, `convert` y `split`, salida estructurada `--json` y validación segura de destinos (rechaza enlaces simbólicos y sobrescritura de archivos de entrada).
 - Historial completo de **Deshacer y Rehacer** (incluye ediciones, reemplazos, transformaciones, eliminaciones masivas y cambios de estructura) sin modificar nunca el archivo original.
 
 ## 4. Exportación, portapapeles y utilidades de escritorio
@@ -52,4 +54,4 @@
 - Copia de fila o selección como **JSON**, **Markdown** o `SQL INSERT` desde el menú de fila. JSON y SQL conservan los enteros fuera del rango seguro como texto. La copia de rangos admite hasta 5.000 celdas y la recuperación de valores completos desde el motor tiene un límite de 32 MiB. Si se supera un límite, se avisa sin copiar datos parciales.
 - **Archivos recientes** con hasta 10 entradas en la barra lateral y 5 en la pantalla de inicio. La barra lateral permite borrar una entrada o vaciar la lista.
 - **8 temas visuales** (Claro, Papel, Glaciar, Alto contraste, Oscuro, Noche nórdica, Grafito cálido y Medianoche, más automático del sistema) y atajos de teclado.
-- Aplicación de escritorio local para **macOS** (universal Intel y Apple Silicon) y **Windows x64** portable. La suite habitual incluye 142 pruebas, 97 de Rust y 45 de Playwright. La prueba adicional de 5 GB se activa con `FOLIO_5GB`. El repositorio incluye flujos de integración y publicación en GitHub Actions.
+- Aplicación de escritorio local para **macOS** (universal Intel y Apple Silicon) y **Windows x64** portable. La suite habitual incluye 149 pruebas, 102 de Rust y 47 de Playwright. La prueba adicional de 5 GB se activa con `FOLIO_5GB`. El repositorio incluye flujos de integración y publicación en GitHub Actions.

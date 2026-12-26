@@ -1,0 +1,491 @@
+use folio_csv::{
+    engine::{
+        execute_sql, export_sql, list_sql_tables, Document, Format, SqlSource, SQL_UI_ROW_CAP,
+    },
+    workspace::{Action, Workspace},
+};
+use serde_json::json;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tempfile::tempdir;
+
+fn open_ready(path: &Path) -> Arc<Document> {
+    let doc = Document::open(Some(path.to_path_buf()), Format::default()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !doc.status().ready {
+        assert!(Instant::now() < deadline, "timeout waiting for index");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if let Some(err) = doc.status().error {
+        panic!("index error: {err}");
+    }
+    doc
+}
+
+fn write_and_open(dir: &Path, name: &str, content: &str) -> (std::path::PathBuf, Arc<Document>) {
+    let path = dir.join(name);
+    fs::write(&path, content).unwrap();
+    let doc = open_ready(&path);
+    (path, doc)
+}
+
+#[test]
+fn sql_select_where_functions_group_having_order_limit() {
+    let dir = tempdir().unwrap();
+    let (_, doc) = write_and_open(
+        dir.path(),
+        "ventas.csv",
+        "id;ciudad;fecha;importe;nota\n\
+1;Madrid;2025-01-10;10,50;VIP\n\
+2;Madrid;2025-01-15;20,00;\n\
+3;Vigo;2025-02-01;30,50;vip\n\
+4;Sevilla;05/03/2025;5,00;Normal\n\
+5;Madrid;2025-03-20;10,00;VIP\n\
+6;Bilbao;2025-04-01;;Nuevo\n",
+    );
+    let src = [SqlSource {
+        id: 1,
+        name: "ventas.csv".into(),
+        doc,
+    }];
+
+    let tables = list_sql_tables(&src);
+    assert_eq!(tables.len(), 1);
+    assert_eq!(tables[0].alias, "ventas");
+    assert_eq!(tables[0].rows, 6);
+
+    // Spanish comma decimals, CASE WHEN, scalar functions, LIKE/ILIKE, IS NULL, BETWEEN, IN
+    let res = execute_sql(
+        &src,
+        "SELECT id, UPPER(TRIM(ciudad)) AS c, COALESCE(nota, 'SIN_NOTA') AS n, \
+         ROUND(importe * 2, 1) AS doble, \
+         CASE WHEN importe >= 20 THEN 'ALTO' ELSE 'BAJO' END AS tramo, \
+         SUBSTR('Árboles', 1, 3) AS sub, \
+         YEAR(fecha) AS y, MONTH(fecha) AS m, DAY(fecha) AS d \
+         FROM ventas \
+         WHERE (ciudad IN ('Madrid', 'Sevilla') OR nota ILIKE 'vip') \
+           AND (importe BETWEEN 5 AND 40 OR importe IS NULL) \
+         ORDER BY id ASC",
+    )
+    .unwrap();
+    assert_eq!(res.total_rows, 5);
+    assert_eq!(res.rows[0], vec!["1", "MADRID", "VIP", "21", "BAJO", "Árb", "2025", "1", "10"]);
+    assert_eq!(res.rows[1], vec!["2", "MADRID", "SIN_NOTA", "40", "ALTO", "Árb", "2025", "1", "15"]);
+    assert_eq!(res.rows[3], vec!["4", "SEVILLA", "Normal", "10", "BAJO", "Árb", "2025", "3", "5"]);
+
+    // DISTINCT preserves first occurrence order
+    let dist = execute_sql(&src, "SELECT DISTINCT ciudad FROM ventas").unwrap();
+    assert_eq!(
+        dist.rows,
+        vec![vec!["Madrid"], vec!["Vigo"], vec!["Sevilla"], vec!["Bilbao"]]
+    );
+
+    // GROUP BY + HAVING + COUNT(*) / COUNT(col) / COUNT(DISTINCT col) / SUM / AVG / MIN / MAX + alias ORDER BY
+    let grp = execute_sql(
+        &src,
+        "SELECT ciudad, COUNT(*) AS n, COUNT(nota) AS con_nota, \
+         COUNT(DISTINCT nota) AS d_nota, SUM(importe) AS suma, AVG(importe) AS media, \
+         MIN(importe) AS minimo, MAX(importe) AS maximo \
+         FROM ventas \
+         GROUP BY ciudad \
+         HAVING COUNT(*) >= 1 \
+         ORDER BY suma DESC, 1 ASC",
+    )
+    .unwrap();
+    // NULL suma sorts LAST in DESC? Wait: our cmp_vals_order puts NULL FIRST in DESC!
+    // Verify exact ordering: Bilbao has NULL suma (first in DESC), Madrid=40.5, Vigo=30.5, Sevilla=5.
+    assert_eq!(grp.rows[0][0], "Bilbao");
+    assert_eq!(grp.rows[0][4], "");
+    assert_eq!(grp.rows[1][0], "Madrid");
+    assert_eq!(grp.rows[1][1], "3");
+    assert_eq!(grp.rows[1][2], "2");
+    assert_eq!(grp.rows[1][3], "1");
+    assert_eq!(grp.rows[1][4], "40.5");
+    assert_eq!(grp.rows[1][5], "13.5");
+    assert_eq!(grp.rows[1][6], "10,00");
+    assert_eq!(grp.rows[1][7], "20,00");
+
+    // NULL sorts LAST in ASC
+    let asc = execute_sql(&src, "SELECT id, importe FROM ventas ORDER BY importe ASC, id ASC").unwrap();
+    assert_eq!(asc.rows.last().unwrap()[0], "6");
+    assert_eq!(asc.rows.last().unwrap()[1], "");
+
+    // LIMIT / OFFSET
+    let page = execute_sql(&src, "SELECT id FROM ventas ORDER BY id ASC LIMIT 2 OFFSET 2").unwrap();
+    assert_eq!(page.total_rows, 2);
+    assert_eq!(page.rows, vec![vec!["3"], vec!["4"]]);
+}
+
+#[test]
+fn sql_empty_table_aggregates() {
+    let dir = tempdir().unwrap();
+    let (_, doc) = write_and_open(dir.path(), "vacia.csv", "id;val\n");
+    let src = [SqlSource {
+        id: 1,
+        name: "vacia.csv".into(),
+        doc,
+    }];
+
+    // Without GROUP BY -> 1 row with COUNT=0 and NULL SUM
+    let no_grp = execute_sql(&src, "SELECT COUNT(*) AS n, SUM(val) AS s FROM vacia").unwrap();
+    assert_eq!(no_grp.total_rows, 1);
+    assert_eq!(no_grp.rows, vec![vec!["0", ""]]);
+
+    // With GROUP BY -> 0 rows
+    let with_grp = execute_sql(&src, "SELECT id, COUNT(*) FROM vacia GROUP BY id").unwrap();
+    assert_eq!(with_grp.total_rows, 0);
+    assert!(with_grp.rows.is_empty());
+}
+
+#[test]
+fn sql_joins_and_unsaved_edits() {
+    let dir = tempdir().unwrap();
+    let (_, a) = write_and_open(
+        dir.path(),
+        "pedidos.csv",
+        "id;cliente;total\n1;C1;100\n2;C2;50\n3;C9;25\n",
+    );
+    let (_, b) = write_and_open(
+        dir.path(),
+        "clientes.csv",
+        "id;nombre\nC1;Ana\nC2;Luis\nC3;Eva\n",
+    );
+    // Unsaved edit on pedidos must be visible to SQL!
+    a.edit(0, 2, "150".into()).unwrap();
+
+    let sources = [
+        SqlSource {
+            id: 1,
+            name: "pedidos.csv".into(),
+            doc: a,
+        },
+        SqlSource {
+            id: 2,
+            name: "clientes.csv".into(),
+            doc: b,
+        },
+    ];
+
+    let inner = execute_sql(
+        &sources,
+        "SELECT p.id, c.nombre, p.total FROM pedidos p INNER JOIN clientes c ON p.cliente = c.id ORDER BY p.id ASC",
+    )
+    .unwrap();
+    assert_eq!(inner.rows, vec![vec!["1", "Ana", "150"], vec!["2", "Luis", "50"]]);
+
+    let left = execute_sql(
+        &sources,
+        "SELECT p.id, c.nombre FROM pedidos p LEFT JOIN clientes c ON p.cliente = c.id ORDER BY p.id ASC",
+    )
+    .unwrap();
+    assert_eq!(left.rows, vec![vec!["1", "Ana"], vec!["2", "Luis"], vec!["3", ""]]);
+
+    let right = execute_sql(
+        &sources,
+        "SELECT p.id, c.nombre FROM pedidos p RIGHT JOIN clientes c ON p.cliente = c.id ORDER BY c.nombre ASC",
+    )
+    .unwrap();
+    assert_eq!(right.rows, vec![vec!["1", "Ana"], vec!["", "Eva"], vec!["2", "Luis"]]);
+
+    let full = execute_sql(
+        &sources,
+        "SELECT p.id, c.nombre FROM pedidos p FULL OUTER JOIN clientes c ON p.cliente = c.id ORDER BY c.nombre ASC, p.id ASC",
+    )
+    .unwrap();
+    assert_eq!(full.total_rows, 4);
+
+    // Ambiguous unqualified column `id` must error clearly.
+    let amb = execute_sql(
+        &sources,
+        "SELECT id FROM pedidos INNER JOIN clientes ON pedidos.cliente = clientes.id",
+    )
+    .unwrap_err();
+    assert!(amb.contains("ambigua"), "unexpected error: {amb}");
+}
+
+#[test]
+fn sql_adversarial_security_depth_like_and_truncation() {
+    let dir = tempdir().unwrap();
+    let (p_small, doc_small) = write_and_open(dir.path(), "small.csv", "id;txt\n1;hello\n");
+    let src_small = [SqlSource {
+        id: 1,
+        name: "small.csv".into(),
+        doc: doc_small,
+    }];
+
+    // Reject write / DDL statements and multiple statements
+    for bad in [
+        "INSERT INTO small VALUES (2, 'x')",
+        "DELETE FROM small WHERE id = 1",
+        "DROP TABLE small",
+        "UPDATE small SET txt = 'x'",
+        "CREATE TABLE x (a int)",
+        "SELECT * FROM small; DROP TABLE small",
+    ] {
+        assert!(execute_sql(&src_small, bad).is_err(), "should reject: {bad}");
+    }
+
+    // Reject excessive nesting (> 64 parens) without stack overflow
+    let deep = format!("SELECT {}1{} FROM small", "(".repeat(70), ")".repeat(70));
+    let deep_err = execute_sql(&src_small, &deep).unwrap_err();
+    assert!(deep_err.contains("profundidad"), "unexpected error: {deep_err}");
+
+    // Pathological LIKE finishes quickly in O(n*m)
+    let long_a = "a".repeat(200);
+    let (_, doc_like) = write_and_open(dir.path(), "long.csv", &format!("txt\n{long_a}\n"));
+    let t0 = Instant::now();
+    let like_res = execute_sql(
+        &[SqlSource {
+            id: 1,
+            name: "long.csv".into(),
+            doc: doc_like,
+        }],
+        "SELECT txt FROM long WHERE txt LIKE '%a%a%a%a%a%a%a%a%a%a%b'",
+    )
+    .unwrap();
+    assert_eq!(like_res.total_rows, 0);
+    assert!(t0.elapsed() < Duration::from_secs(2), "LIKE took too long");
+
+    // Workspace export rejects symlink and open source file
+    let ws = Workspace::default();
+    let open = ws
+        .dispatch(Action::Open {
+            path: Some(p_small.clone()),
+            format: Format::default(),
+            replace: None,
+        })
+        .unwrap();
+    let doc_id = open["id"].as_u64().unwrap() as u32;
+    assert!(ws
+        .export_sql(Some(doc_id), "SELECT * FROM small", "csv", &p_small)
+        .is_err());
+
+    #[cfg(unix)]
+    {
+        let target = dir.path().join("target.csv");
+        fs::write(&target, "keep").unwrap();
+        let link = dir.path().join("link.csv");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = ws
+            .export_sql(Some(doc_id), "SELECT * FROM small", "csv", &link)
+            .unwrap_err();
+        assert!(err.contains("simbólico"), "unexpected error: {err}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+    }
+
+    // Truncation at SQL_UI_ROW_CAP (5,000) while export_sql writes 100%
+    let mut big = String::from("id\n");
+    for i in 1..=(SQL_UI_ROW_CAP + 123) {
+        big.push_str(&format!("{i}\n"));
+    }
+    let (_, doc_big) = write_and_open(dir.path(), "big.csv", &big);
+    let src_big = [SqlSource {
+        id: 1,
+        name: "big.csv".into(),
+        doc: doc_big,
+    }];
+    let ui_res = execute_sql(&src_big, "SELECT id FROM big").unwrap();
+    assert_eq!(ui_res.total_rows, (SQL_UI_ROW_CAP + 123) as u64);
+    assert_eq!(ui_res.rows.len(), SQL_UI_ROW_CAP);
+    assert!(ui_res.truncated);
+
+    let out_csv = dir.path().join("full.csv");
+    let written = export_sql(&src_big, "SELECT id FROM big", "csv", &out_csv).unwrap();
+    assert_eq!(written, (SQL_UI_ROW_CAP + 123) as u64);
+    let line_count = fs::read_to_string(&out_csv).unwrap().lines().count();
+    assert_eq!(line_count, SQL_UI_ROW_CAP + 124); // header + all rows
+}
+
+#[test]
+fn cli_all_subcommands_and_adversarial_checks() {
+    let bin = env!("CARGO_BIN_EXE_folio-cli");
+    let dir = tempdir().unwrap();
+
+    // --version & usage exit code 2
+    let ver = Command::new(bin).arg("--version").output().unwrap();
+    assert!(ver.status.success());
+    assert!(String::from_utf8_lossy(&ver.stdout).contains("folio-cli 2.0.0"));
+
+    let bad = Command::new(bin).arg("no-existe").output().unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+
+    // Create > 300 rows file to exercise wait_ready in CLI
+    let mut a_content = String::from("id;ciudad;importe\n");
+    for i in 1..=320 {
+        let city = if i % 2 == 0 { "Madrid" } else { "Vigo" };
+        a_content.push_str(&format!("{i};{city};{}\n", i * 10));
+    }
+    let file_a = dir.path().join("a.csv");
+    fs::write(&file_a, &a_content).unwrap();
+    let file_b = dir.path().join("b.csv");
+    fs::write(&file_b, "id;ciudad;importe\n1;Vigo;10\n2;Barcelona;20\n").unwrap();
+
+    // info --json
+    let info = Command::new(bin).args(["info", file_a.to_str().unwrap(), "--json"]).output().unwrap();
+    assert!(info.status.success(), "{}", String::from_utf8_lossy(&info.stderr));
+    let info_json: serde_json::Value = serde_json::from_slice(&info.stdout).unwrap();
+    assert_eq!(info_json["status"]["total"], 320);
+
+    // sql stdout (single file) & file output (JOIN with --as)
+    let sql_out = Command::new(bin)
+        .args([
+            "sql",
+            "-i",
+            file_a.to_str().unwrap(),
+            "--as",
+            "ventas",
+            "-i",
+            file_b.to_str().unwrap(),
+            "--as",
+            "ref",
+            "--query",
+            "SELECT ventas.id, ref.ciudad FROM ventas INNER JOIN ref ON ventas.id = ref.id ORDER BY ventas.id ASC",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(sql_out.status.success(), "{}", String::from_utf8_lossy(&sql_out.stderr));
+    let sql_json: serde_json::Value = serde_json::from_slice(&sql_out.stdout).unwrap();
+    assert_eq!(sql_json.as_array().unwrap().len(), 2);
+
+    let sql_file = dir.path().join("sql_out.tsv");
+    let sql_f = Command::new(bin)
+        .args([
+            "sql",
+            "-i",
+            file_a.to_str().unwrap(),
+            "--query",
+            "SELECT ciudad, COUNT(*) AS n FROM a GROUP BY ciudad ORDER BY ciudad ASC",
+            "-o",
+            sql_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(sql_f.status.success(), "{}", String::from_utf8_lossy(&sql_f.stderr));
+    assert!(fs::read_to_string(&sql_file).unwrap().contains("Madrid\t160"));
+
+    // diff --json
+    let diff = Command::new(bin)
+        .args([
+            "diff",
+            file_a.to_str().unwrap(),
+            file_b.to_str().unwrap(),
+            "--key",
+            "id",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(diff.status.success(), "{}", String::from_utf8_lossy(&diff.stderr));
+    let diff_json: serde_json::Value = serde_json::from_slice(&diff.stdout).unwrap();
+    assert_eq!(diff_json["rowsA"], 320);
+    assert_eq!(diff_json["rowsB"], 2);
+    assert_eq!(diff_json["modified"], 1);
+
+    // audit --json
+    let audit = Command::new(bin)
+        .args(["audit", file_a.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(audit.status.success(), "{}", String::from_utf8_lossy(&audit.stderr));
+    let audit_json: serde_json::Value = serde_json::from_slice(&audit.stdout).unwrap();
+    assert_eq!(audit_json["totalRows"], 320);
+
+    // recipe
+    let recipe_path = dir.path().join("r.json");
+    fs::write(
+        &recipe_path,
+        serde_json::to_string(&json!({
+            "version": 1,
+            "name": "CLI",
+            "description": "",
+            "steps": [{ "kind": "transform_column", "column": "ciudad", "op": "upper" }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let recipe_out = dir.path().join("rec_out.csv");
+    let rec = Command::new(bin)
+        .args([
+            "recipe",
+            recipe_path.to_str().unwrap(),
+            file_b.to_str().unwrap(),
+            "-o",
+            recipe_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(rec.status.success(), "{}", String::from_utf8_lossy(&rec.stderr));
+    assert!(fs::read_to_string(&recipe_out).unwrap().contains("BARCELONA"));
+
+    // convert -> jsonl
+    let conv_out = dir.path().join("b.jsonl");
+    let conv = Command::new(bin)
+        .args([
+            "convert",
+            file_b.to_str().unwrap(),
+            "-o",
+            conv_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(conv.status.success(), "{}", String::from_utf8_lossy(&conv.stderr));
+    assert_eq!(fs::read_to_string(&conv_out).unwrap().lines().count(), 2);
+
+    // split --rows
+    let split_dir = dir.path().join("split_out");
+    fs::create_dir(&split_dir).unwrap();
+    let sp = Command::new(bin)
+        .args([
+            "split",
+            file_a.to_str().unwrap(),
+            "-d",
+            split_dir.to_str().unwrap(),
+            "--rows",
+            "100",
+        ])
+        .output()
+        .unwrap();
+    assert!(sp.status.success(), "{}", String::from_utf8_lossy(&sp.stderr));
+    let sp_json: serde_json::Value = serde_json::from_slice(&sp.stdout).unwrap();
+    assert_eq!(sp_json["filesCreated"], 4);
+
+    // Adversarial: refuse overwriting input file (exit code 1)
+    let overwrite = Command::new(bin)
+        .args([
+            "convert",
+            file_b.to_str().unwrap(),
+            "-o",
+            file_b.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(overwrite.status.code(), Some(1));
+
+    // Adversarial: refuse symlink output (exit code 1)
+    #[cfg(unix)]
+    {
+        let real_target = dir.path().join("real.csv");
+        fs::write(&real_target, "intact").unwrap();
+        let sym_out = dir.path().join("sym.csv");
+        std::os::unix::fs::symlink(&real_target, &sym_out).unwrap();
+        let sym_res = Command::new(bin)
+            .args([
+                "sql",
+                "-i",
+                file_b.to_str().unwrap(),
+                "--query",
+                "SELECT * FROM b",
+                "-o",
+                sym_out.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(sym_res.status.code(), Some(1));
+        assert_eq!(fs::read_to_string(&real_target).unwrap(), "intact");
+    }
+}

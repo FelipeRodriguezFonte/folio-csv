@@ -378,6 +378,37 @@ async fn export_chart_svg(
     .map_err(|e| e.to_string())?
 }
 #[tauri::command]
+async fn export_sql(
+    id: Option<u32>,
+    sql: String,
+    format: String,
+    state: State<'_, Arc<Workspace>>,
+) -> Result<Option<serde_json::Value>> {
+    let ws = state.inner().clone();
+    let ext = match format.as_str() {
+        "tsv" => "tsv",
+        "json" => "json",
+        "jsonl" => "jsonl",
+        _ => "csv",
+    };
+    let dest = rfd::AsyncFileDialog::new()
+        .set_title("Exportar resultado SQL")
+        .set_file_name(format!("Resultado_SQL.{ext}"))
+        .add_filter(ext.to_uppercase(), &[ext])
+        .save_file()
+        .await;
+    let Some(file) = dest else {
+        return Ok(None);
+    };
+    let path = file.path().to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let count = ws.export_sql(id, &sql, &format, &path)?;
+        Ok(Some(serde_json::json!({ "path": path, "count": count })))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
 fn quit(app: tauri::AppHandle) {
     app.exit(0);
 }
@@ -407,6 +438,7 @@ fn main() {
             run_recipe_batch,
             export_pivot,
             export_chart_svg,
+            export_sql,
             quit
         ])
         .build(tauri::generate_context!())

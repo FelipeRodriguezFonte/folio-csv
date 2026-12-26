@@ -530,6 +530,20 @@ export type ChartData = {
   sampled: boolean
   correlation: number | null
 }
+export type SqlTableInfo = {
+  id: number
+  name: string
+  alias: string
+  columns: string[]
+  rows: number
+}
+export type SqlResult = {
+  columns: string[]
+  rows: string[][]
+  totalRows: number
+  truncated: boolean
+  elapsedMs: number
+}
 
 function parseExportNumber(raw: string): number | null {
   const s = raw.trim()

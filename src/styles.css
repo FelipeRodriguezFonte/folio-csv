@@ -2687,6 +2687,42 @@ select.mode {
   height: auto;
   display: block;
 }
+.sqltables {
+  display: grid;
+  gap: 8px;
+  max-height: 150px;
+  overflow: auto;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--bg);
+}
+.sqltable {
+  display: grid;
+  gap: 5px;
+}
+.sqltablehead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.sqlbar {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px;
+}
+.btn.chip {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  border-radius: 5px;
+  background: var(--header);
+  border: 1px solid var(--edge);
+}
+.btn.chip:hover {
+  background: var(--hover);
+}
 @media (max-width: 690px) {
   .readoptions.joinoptions {
     grid-template-columns: minmax(0, 1fr);

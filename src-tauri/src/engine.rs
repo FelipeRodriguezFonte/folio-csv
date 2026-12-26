@@ -13,6 +13,7 @@ mod preview;
 mod query;
 mod recipe;
 mod replace;
+mod sql;
 mod stats;
 mod structure;
 pub use analytics::{
@@ -49,6 +50,10 @@ pub use recipe::{
 use query::Cache;
 pub use query::Execution;
 pub use replace::{ReplaceRequest, ReplaceResult};
+pub use sql::{
+    execute_sql, execute_sql_to_writer, export_sql, list_sql_tables, SqlResult, SqlSource,
+    SqlTableInfo, SQL_MAX_ROWS, SQL_UI_ROW_CAP,
+};
 use serde::{Deserialize, Serialize};
 pub use stats::ColumnStats;
 use std::collections::{BTreeMap, HashMap};

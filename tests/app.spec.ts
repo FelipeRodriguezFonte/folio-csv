@@ -121,13 +121,9 @@ test.beforeEach(async ({ page }, testInfo) => {
               },
             }
           }
-          if (method === 'export_pivot') {
-            ;(window as any).__pivotSave = args
-            return { path: 'Tabla_Dinamica.csv', count: 2 }
-          }
-          if (method === 'export_chart_svg') {
-            ;(window as any).__svgSave = args
-            return '/tmp/Grafico_bar.svg'
+          if (method === 'export_sql') {
+            ;(window as any).__sqlSave = args
+            return { path: `/tmp/Resultado_SQL.${args.format}`, count: 2 }
           }
           const result = await (window as any).engine(args.request)
           if (result.error) throw new Error(result.error)
@@ -1338,4 +1334,42 @@ test('gráficos SVG dibujan barras, histograma y dispersión con exportación SV
   await dialog.getByLabel('Eje Y').selectOption({ label: 'Y' })
   await dialog.getByRole('button', { name: 'Generar gráfico' }).click()
   await expect(dialog).toContainText('1.000')
+})
+
+test('consola SQL ejecuta GROUP BY / ORDER BY, exporta y guarda historial', async ({ page }) => {
+  await openTable(page, 'Ciudad;Importe\nMadrid;100\nMadrid;50\nVigo;200\n')
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page.getByRole('button', { name: 'Consola SQL…' }).click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog.getByLabel('Tablas disponibles')).toContainText('separadores')
+  const editor = dialog.getByLabel('Editor SQL')
+  await editor.fill(
+    'SELECT Ciudad, SUM(Importe) AS total FROM separadores GROUP BY Ciudad ORDER BY total DESC',
+  )
+  await dialog.getByRole('button', { name: 'Ejecutar', exact: true }).click()
+  await expect(dialog.locator('.grouptable tbody tr')).toHaveCount(2)
+  await expect(dialog.locator('.grouptable tbody tr').first()).toContainText('Vigo')
+  await expect(dialog.locator('.grouptable tbody tr').first()).toContainText('200')
+  await dialog.getByRole('button', { name: 'Exportar CSV' }).click()
+  await expect(dialog).toContainText('/tmp/Resultado_SQL.csv')
+  await dialog.getByRole('button', { name: 'Exportar JSON' }).click()
+  await expect(dialog).toContainText('/tmp/Resultado_SQL.json')
+  await expect(dialog.getByLabel('Historial SQL')).toBeVisible()
+})
+
+test('consola SQL permite JOIN entre dos pestañas abiertas', async ({ page }) => {
+  await openTable(page, 'Pedido;Nota\nPED-34850;VIP\n')
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page.getByRole('button', { name: 'Consola SQL…' }).click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog.getByLabel('Tablas disponibles')).toContainText('pedidos')
+  await dialog
+    .getByLabel('Editor SQL')
+    .fill(
+      'SELECT s.Pedido, s.Nota, p.Ciudad FROM separadores s INNER JOIN pedidos p ON s.Pedido = p.Pedido',
+    )
+  await dialog.getByRole('button', { name: 'Ejecutar', exact: true }).click()
+  await expect(dialog.locator('.grouptable tbody tr')).toHaveCount(1)
+  await expect(dialog.locator('.grouptable tbody tr').first()).toContainText('VIP')
+  await expect(dialog.locator('.grouptable tbody tr').first()).toContainText('Madrid')
 })
