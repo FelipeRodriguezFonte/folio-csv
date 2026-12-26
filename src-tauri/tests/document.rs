@@ -1341,3 +1341,83 @@ fn transform_column_single_pass_decimal_and_undo() {
     .unwrap();
     assert_eq!(d2.status().changes, 0);
 }
+
+#[test]
+fn diff_by_position_and_key_handles_duplicates_schema_diff_and_case() {
+    use folio_csv::engine::DiffRequest;
+    // Both files have duplicate key "K1" with distinct metadata to verify (key, occurrence) pairing.
+    let (_fa, a) = open(
+        b"Clave;Valor;SoloA\nK1;uno;a1\nK1;dos;a2\nK2;igual;a3\nK3;solo_en_a;a4\n",
+        Format::default(),
+    );
+    let (_fb, b) = open(
+        b"Clave;Valor;SoloB\nK1;uno;b1\nK1;DOS_MOD;b2\nK2;igual;b3\nK4;nuevo;b4\n",
+        Format::default(),
+    );
+
+    // By position: rows 0 & 2 unchanged, rows 1 & 3 modified.
+    let by_pos = a
+        .diff(
+            &b,
+            DiffRequest {
+                key_column: None,
+                case_sensitive: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(by_pos.common_columns, vec!["Clave", "Valor"]);
+    assert_eq!(by_pos.only_in_a, vec!["SoloA"]);
+    assert_eq!(by_pos.only_in_b, vec!["SoloB"]);
+    assert_eq!(by_pos.unchanged, 2);
+    assert_eq!(by_pos.modified, 2);
+    assert_eq!(by_pos.added, 0);
+    assert_eq!(by_pos.removed, 0);
+    assert!(!by_pos.key_capped);
+    assert!(!by_pos.samples_capped);
+
+    // By key (case-sensitive): K1#1 unchanged, K1#2 modified, K2 unchanged, K3 removed, K4 added.
+    let by_key = a
+        .diff(
+            &b,
+            DiffRequest {
+                key_column: Some("Clave".into()),
+                case_sensitive: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(by_key.unchanged, 2);
+    assert_eq!(by_key.modified, 1);
+    assert_eq!(by_key.added, 1);
+    assert_eq!(by_key.removed, 1);
+    let mod_row = by_key.samples.iter().find(|s| s.kind == "modified").unwrap();
+    assert_eq!(mod_row.key, "K1 (#2)");
+    assert_eq!(mod_row.changes[0].before, "dos");
+    assert_eq!(mod_row.changes[0].after, "DOS_MOD");
+
+    // Case-insensitive key diff treats "k1" == "K1" and "Igual" == "igual".
+    let (_fc, c) = open(b"clave;valor\nk1;UNO\nk1;dos\nk2;IGUAL\n", Format::default());
+    let ci = a
+        .diff(
+            &c,
+            DiffRequest {
+                key_column: Some("Clave".into()),
+                case_sensitive: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(ci.unchanged, 3);
+    assert_eq!(ci.modified, 0);
+    assert_eq!(ci.removed, 1); // K3
+
+    // Missing key column returns a clear Spanish error.
+    let err = a
+        .diff(
+            &b,
+            DiffRequest {
+                key_column: Some("SoloA".into()),
+                case_sensitive: true,
+            },
+        )
+        .unwrap_err();
+    assert!(err.contains("columna clave"), "{err}");
+}

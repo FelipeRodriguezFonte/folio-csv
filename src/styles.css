@@ -1723,6 +1723,56 @@ select.mode {
   justify-content: space-between;
   align-items: center;
 }
+.recentlist .sidehead {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.emptyrecent {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  max-width: 340px;
+  margin-top: 8px;
+}
+.emptyrecent .link {
+  max-width: 320px;
+}
+.difffilters {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.difffilters .btn.on {
+  color: var(--brand);
+  background: var(--tint);
+  border-color: var(--soft);
+}
+.diffbadge {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 560;
+}
+.diffbadge.added {
+  background: #16a34a20;
+  color: #15803d;
+}
+.diffbadge.removed {
+  background: #dc262620;
+  color: #b91c1c;
+}
+.diffbadge.modified {
+  background: #d9770620;
+  color: #b45309;
+}
+.diffchanges {
+  max-width: 360px !important;
+  white-space: normal !important;
+  line-height: 1.35;
+}
 .index .rowactions {
   position: relative;
   width: 100%;

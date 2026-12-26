@@ -715,3 +715,62 @@ test('vista previa y apertura de archivo .gz y opción de exportar a Excel (.xls
   await expect(page.locator('.statusbar')).toContainText('GZ')
   await expect(page.locator('.resultcount')).toHaveText('2 filas')
 })
+
+test('copiar fila como JSON, Markdown y SQL INSERT escapa correctamente', async ({ page }) => {
+  await page.evaluate(() => {
+    const w = window as unknown as { __copied: string[] }
+    w.__copied = []
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          w.__copied.push(text)
+        },
+      },
+    })
+  })
+  writeFileSync(delimited, 'Codigo;Nota;Precio\n08001;"O\'Brien | A";12,50\n')
+  await page.getByRole('button', { name: 'Abrir con vista previa' }).click()
+  await page.getByRole('dialog').getByRole('button', { name: 'Abrir archivo', exact: true }).click()
+  await expect(page.locator('.resultcount')).toHaveText('1 filas')
+
+  const rowBtn = page.locator('.tr .index .rowactions').first()
+  await rowBtn.click()
+  await page.getByRole('button', { name: 'Copiar como JSON', exact: true }).click()
+  await expect(page.locator('.toast')).toContainText('JSON')
+
+  await rowBtn.click()
+  await page.getByRole('button', { name: 'Copiar como Markdown', exact: true }).click()
+  await expect(page.locator('.toast')).toContainText('Markdown')
+
+  await rowBtn.click()
+  await page.getByRole('button', { name: 'Copiar como SQL INSERT', exact: true }).click()
+  await expect(page.locator('.toast')).toContainText('SQL INSERT')
+
+  const copied = await page.evaluate(() => (window as unknown as { __copied: string[] }).__copied)
+  expect(copied).toHaveLength(3)
+  const parsed = JSON.parse(copied[0])
+  expect(parsed[0].Codigo).toBe('08001')
+  expect(parsed[0].Precio).toBe(12.5)
+  expect(copied[1]).toContain("O'Brien \\| A")
+  expect(copied[2]).toContain("'08001'")
+  expect(copied[2]).toContain("'O''Brien | A'")
+  expect(copied[2]).toContain('12.5')
+})
+
+test('comparar dos archivos abiertos y lista de archivos recientes', async ({ page }) => {
+  writeFileSync(delimited, 'Pedido;Ciudad;Importe\nPED-1;Madrid;100\nPED-2;Vigo;200\n')
+  await page.getByRole('button', { name: 'Abrir con vista previa' }).click()
+  await page.getByRole('dialog').getByRole('button', { name: 'Abrir archivo', exact: true }).click()
+  await expect(page.locator('.recentlist')).toContainText('Separadores.dat')
+  await expect(page.locator('.resultcount')).toHaveText('2 filas')
+
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page.getByRole('button', { name: 'Comparar con otro archivo…', exact: true }).click()
+  const dlg = page.getByRole('dialog')
+  await dlg.getByLabel('Comparar con', { exact: true }).selectOption({ label: 'Pedidos.csv' })
+  await dlg.getByRole('button', { name: 'Comparar', exact: true }).click()
+  await expect(dlg.locator('.statsgrid')).toContainText('Añadidas')
+  await expect(dlg.locator('.statsgrid')).toContainText('Modificadas')
+  await dlg.getByRole('button', { name: 'Listo', exact: true }).click()
+})

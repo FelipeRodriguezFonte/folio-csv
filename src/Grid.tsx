@@ -21,6 +21,7 @@ import {
   ArrowRight,
   SearchX,
   X,
+  Copy,
 } from 'lucide-react'
 import {
   type Doc,
@@ -28,6 +29,9 @@ import {
   type Sort,
   type Prefs,
   type SelectionSummary,
+  formatRowsAsJson,
+  formatRowsAsMarkdown,
+  formatRowsAsSql,
   getSorts,
   parseCellNumber,
   request,
@@ -68,6 +72,7 @@ type Props = {
   filter: (column: number) => void
   stats: (column: number) => void
   onTransform: (column: number) => void
+  onCopied?: (message: string) => void
   onSummary: (summary: SelectionSummary | null) => void
   patch: (p: Partial<Doc>) => void
   clear: () => void
@@ -96,6 +101,7 @@ export function Grid({
   filter,
   stats,
   onTransform,
+  onCopied,
   onSummary,
   patch,
   clear,
@@ -401,6 +407,48 @@ export function Grid({
     row.truncated.includes(col)
       ? request<string>('cell', { id, row: row.id, column: col })
       : Promise.resolve(row.cells[col - data!.from] ?? '')
+  async function copyFormatted(kind: 'json' | 'markdown' | 'sql', fallbackRowId: number) {
+    try {
+      let headers: string[]
+      let outRows: string[][]
+      const rangeSize = range ? (range.r1 - range.r0 + 1) * (range.c1 - range.c0 + 1) : 0
+      if (range && rangeSize >= 2 && data && data.rev === revision) {
+        const selCols = cols.slice(range.c0, range.c1 + 1)
+        headers = selCols.map((c) => c.name)
+        outRows = []
+        const endRow = Math.min(range.r1, range.r0 + 499)
+        for (let r = range.r0; r <= endRow; r++) {
+          const row = getRow(r)
+          if (!row) continue
+          const vals: string[] = []
+          for (const c of selCols) {
+            if (row.truncated.includes(c.i) || c.i < data.from || c.i >= data.to) {
+              vals.push(await request<string>('cell', { id, row: row.id, column: c.i }))
+            } else {
+              vals.push(row.cells[c.i - data.from] ?? '')
+            }
+          }
+          outRows.push(vals)
+        }
+      } else {
+        const raw = await request<string[]>('row_values', { id, row: fallbackRowId })
+        headers = cols.map((c) => c.name)
+        outRows = [cols.map((c) => raw[c.i] ?? '')]
+      }
+      const text =
+        kind === 'json'
+          ? formatRowsAsJson(headers, outRows)
+          : kind === 'markdown'
+            ? formatRowsAsMarkdown(headers, outRows)
+            : formatRowsAsSql(info.name, headers, outRows)
+      await navigator.clipboard.writeText(text)
+      const label = kind === 'json' ? 'JSON' : kind === 'markdown' ? 'Markdown' : 'SQL INSERT'
+      const countLabel = outRows.length === 1 ? 'Fila copiada' : `${n(outRows.length)} filas copiadas`
+      onCopied?.(`${countLabel} como ${label}.`)
+    } catch (e) {
+      report(String(e))
+    }
+  }
   async function begin(index: number, col: number, replace?: string) {
     const row = getRow(index),
       c = cols.find((c) => c.i === col)
@@ -888,6 +936,19 @@ export function Grid({
               <button onClick={() => manage({ kind: 'add_row', at: menu.row! + 1 })}>
                 <Rows3 />
                 Insertar fila debajo
+              </button>
+              <hr />
+              <button onClick={() => void copyFormatted('json', menu.row!)}>
+                <Copy />
+                Copiar como JSON
+              </button>
+              <button onClick={() => void copyFormatted('markdown', menu.row!)}>
+                <Copy />
+                Copiar como Markdown
+              </button>
+              <button onClick={() => void copyFormatted('sql', menu.row!)}>
+                <Copy />
+                Copiar como SQL INSERT
               </button>
               <hr />
               <button className="removeitem" onClick={() => manage({ kind: 'remove_row', at: menu.row! })}>

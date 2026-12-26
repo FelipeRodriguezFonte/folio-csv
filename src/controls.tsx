@@ -19,10 +19,13 @@ import {
   Layers,
   Copy,
   Wand2,
+  GitCompareArrows,
 } from 'lucide-react'
 import {
   type Column,
   type ColumnStats,
+  type DiffResult,
+  type Doc,
   type DuplicateResult,
   type GroupResult,
   type Query,
@@ -1633,6 +1636,276 @@ export function TransformDialog({
           </button>
         </footer>
       </form>
+    </Dialog>
+  )
+}
+
+export function CompareDialog({
+  doc,
+  docs,
+  onPickOther,
+  close,
+}: {
+  doc: Doc
+  docs: Doc[]
+  onPickOther: () => void
+  close: () => void
+}) {
+  const others = docs.filter((d) => d.id !== doc.id)
+  const [otherId, setOtherId] = useState<number>(others[0]?.id ?? 0)
+  const [keyColumn, setKeyColumn] = useState('')
+  const [caseSensitive, setCaseSensitive] = useState(true)
+  const [filterKind, setFilterKind] = useState<'all' | 'modified' | 'added' | 'removed'>('all')
+  const [result, setResult] = useState<DiffResult | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [copied, setCopied] = useState(false)
+  const [error, setError] = useState('')
+
+  const otherDoc = others.find((d) => d.id === otherId) ?? others[0]
+  const commonCols = otherDoc
+    ? doc.info.columns
+        .map((c) => c.name)
+        .filter((name) =>
+          otherDoc.info.columns.some((o) =>
+            caseSensitive ? o.name === name : o.name.toLowerCase() === name.toLowerCase(),
+          ),
+        )
+    : []
+
+  async function runDiff() {
+    if (!otherDoc || loading) return
+    setLoading(true)
+    setError('')
+    setCopied(false)
+    try {
+      const res = await request<DiffResult>('diff', {
+        id: doc.id,
+        other: otherDoc.id,
+        options: {
+          keyColumn: keyColumn || null,
+          caseSensitive,
+        },
+      })
+      setResult(res)
+      setFilterKind('all')
+    } catch (e) {
+      setError(String(e))
+      setResult(null)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  function copyTsv() {
+    if (!result) return
+    const lines = ['Tipo\tClave\tCambios']
+    for (const s of result.samples) {
+      const label = s.kind === 'added' ? 'Añadida' : s.kind === 'removed' ? 'Eliminada' : 'Modificada'
+      const detail = s.changes.map((c) => `${c.column}: ${c.before} -> ${c.after}`).join('; ')
+      lines.push(`${label}\t${s.key}\t${detail}`)
+    }
+    void navigator.clipboard.writeText(lines.join('\n')).then(() => {
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1800)
+    })
+  }
+
+  const shown = result ? result.samples.filter((s) => filterKind === 'all' || s.kind === filterKind) : []
+
+  return (
+    <Dialog wide title="Comparar archivos" icon={<GitCompareArrows />} close={close}>
+      <div className="modalcontent formstack">
+        {others.length === 0 ? (
+          <>
+            <div className="hint">Abre un segundo archivo para compararlo con «{doc.info.name}».</div>
+            <div>
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => {
+                  close()
+                  onPickOther()
+                }}
+              >
+                Abrir archivo…
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="readoptions">
+              <label>
+                Comparar con
+                <select
+                  aria-label="Comparar con"
+                  value={String(otherDoc?.id ?? '')}
+                  onChange={(e) => {
+                    setOtherId(Number(e.target.value))
+                    setKeyColumn('')
+                    setResult(null)
+                  }}
+                >
+                  {others.map((d) => (
+                    <option key={d.id} value={String(d.id)}>
+                      {d.info.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Emparejar por
+                <select
+                  aria-label="Emparejar por"
+                  value={keyColumn}
+                  onChange={(e) => {
+                    setKeyColumn(e.target.value)
+                    setResult(null)
+                  }}
+                >
+                  <option value="">Por posición de fila</option>
+                  {commonCols.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <div className="replacechecks">
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={caseSensitive}
+                  onChange={(e) => {
+                    setCaseSensitive(e.target.checked)
+                    setResult(null)
+                  }}
+                />
+                Distinguir mayúsculas
+              </label>
+              <button type="button" className="btn primary" disabled={loading} onClick={() => void runDiff()}>
+                {loading ? 'Comparando…' : 'Comparar'}
+              </button>
+              {result && result.samples.length > 0 && (
+                <button type="button" className="btn" onClick={copyTsv}>
+                  {copied ? 'Copiado' : 'Copiar TSV'}
+                </button>
+              )}
+            </div>
+            {error && (
+              <div role="alert" className="validation">
+                {error}
+              </div>
+            )}
+            {result && (
+              <>
+                <div className="statsgrid">
+                  <div className="statcard">
+                    <span>Añadidas</span>
+                    <b>{n(result.added)}</b>
+                  </div>
+                  <div className="statcard">
+                    <span>Eliminadas</span>
+                    <b>{n(result.removed)}</b>
+                  </div>
+                  <div className="statcard">
+                    <span>Modificadas</span>
+                    <b>{n(result.modified)}</b>
+                  </div>
+                  <div className="statcard">
+                    <span>Sin cambios</span>
+                    <b>{n(result.unchanged)}</b>
+                  </div>
+                </div>
+                {(result.onlyInA.length > 0 || result.onlyInB.length > 0) && (
+                  <div className="hint">
+                    {result.onlyInA.length > 0 && `Solo en ${doc.info.name}: ${result.onlyInA.join(', ')}. `}
+                    {otherDoc &&
+                      result.onlyInB.length > 0 &&
+                      `Solo en ${otherDoc.info.name}: ${result.onlyInB.join(', ')}.`}
+                  </div>
+                )}
+                {result.keyCapped && (
+                  <div className="readwarning" role="alert">
+                    <AlertTriangle />
+                    El primer archivo supera el límite de 200.000 claves indexadas en memoria para el diff por
+                    clave. Usa el modo por posición o filtra primero.
+                  </div>
+                )}
+                {result.samplesCapped && (
+                  <div className="readwarning" role="alert">
+                    <AlertTriangle />
+                    Se muestran las primeras 500 diferencias; los contadores superiores reflejan el total
+                    comparado.
+                  </div>
+                )}
+                {result.samples.length > 0 && (
+                  <>
+                    <div className="difffilters">
+                      {(
+                        [
+                          ['all', 'Todas'],
+                          ['modified', 'Modificadas'],
+                          ['added', 'Añadidas'],
+                          ['removed', 'Eliminadas'],
+                        ] as const
+                      ).map(([k, label]) => (
+                        <button
+                          key={k}
+                          type="button"
+                          className={'btn' + (filterKind === k ? ' on' : '')}
+                          onClick={() => setFilterKind(k)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="grouptablewrap">
+                      <table className="grouptable">
+                        <thead>
+                          <tr>
+                            <th>Tipo</th>
+                            <th>Clave</th>
+                            <th>Cambios</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {shown.map((s, i) => (
+                            <tr key={i} style={{ cursor: 'default' }}>
+                              <td>
+                                <span className={'diffbadge ' + s.kind}>
+                                  {s.kind === 'added'
+                                    ? 'Añadida'
+                                    : s.kind === 'removed'
+                                      ? 'Eliminada'
+                                      : 'Modificada'}
+                                </span>
+                              </td>
+                              <td>{s.key}</td>
+                              <td className="diffchanges">
+                                {s.changes
+                                  .slice(0, 6)
+                                  .map((c) => `${c.column}: ${c.before || '∅'} → ${c.after || '∅'}`)
+                                  .join(' · ')}
+                                {s.changes.length > 6 ? ` (+${s.changes.length - 6})` : ''}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
+                )}
+              </>
+            )}
+          </>
+        )}
+      </div>
+      <footer>
+        <button className="btn primary" onClick={close}>
+          Listo
+        </button>
+      </footer>
     </Dialog>
   )
 }

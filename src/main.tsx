@@ -42,6 +42,8 @@ import {
   Layers,
   Copy,
   Wand2,
+  GitCompareArrows,
+  Clock,
 } from 'lucide-react'
 import {
   clean,
@@ -73,8 +75,10 @@ import {
   type Query,
   type QueryTiming,
   type Prefs,
+  type RecentFile,
 } from './model'
 import {
+  CompareDialog,
   Dialog,
   DuplicatesDialog,
   Filters,
@@ -103,6 +107,7 @@ type Modal =
   | 'group'
   | 'duplicates'
   | 'transform'
+  | 'compare'
   | 'settings'
   | 'shortcuts'
   | 'save'
@@ -124,7 +129,12 @@ function App() {
   const info = doc?.info,
     status = info?.status
   const [prefs, setPrefs] = useState(() => persisted('prefs', initPrefs))
+  const [recent, setRecent] = useState<RecentFile[]>(() => persisted('recent', []))
   const [collapsed, setCollapsed] = useState(() => persisted('collapsed', false))
+  const saveRecent = (next: RecentFile[]) => {
+    setRecent(next)
+    persist('recent', next)
+  }
   const [menu, setMenu] = useState<Menu | null>(null)
   const [modal, setModal] = useState<Modal | null>(null)
   const [previewPath, setPreviewPath] = useState<string | null>(null)
@@ -242,6 +252,16 @@ function App() {
         saved: -1,
       }
       setDocs((a) => [...a.filter((x) => x.id !== replaces), d])
+      if (info.path) {
+        setRecent((prev) => {
+          const next = [
+            { path: info.path!, name: info.name },
+            ...prev.filter((r) => r.path !== info.path),
+          ].slice(0, 10)
+          persist('recent', next)
+          return next
+        })
+      }
       switchTo(d)
       if (replaces) {
         setTasks((a) => {
@@ -744,6 +764,36 @@ function App() {
             ))}
             {!docs.length && <p className="sidehint">Sin archivos abiertos</p>}
           </section>
+          {recent.length > 0 && (
+            <section className="recentlist">
+              <div className="sidehead">
+                Recientes
+                <button
+                  type="button"
+                  className="link"
+                  style={{ fontSize: 11, fontWeight: 500 }}
+                  onClick={() => saveRecent([])}
+                >
+                  Limpiar
+                </button>
+              </div>
+              {recent.map((r) => (
+                <div key={r.path} className="sideitem file">
+                  <button className="sideentry" title={r.path} onClick={() => void open(r.path)}>
+                    <Clock />
+                    <span className="ellipsis">{r.name}</span>
+                  </button>
+                  <button
+                    className="tiny"
+                    title={'Quitar ' + r.name + ' de recientes'}
+                    onClick={() => saveRecent(recent.filter((x) => x.path !== r.path))}
+                  >
+                    <X />
+                  </button>
+                </div>
+              ))}
+            </section>
+          )}
           {doc && (
             <section>
               <div className="sidehead">
@@ -1018,6 +1068,11 @@ function App() {
                       <Wand2 />
                       Transformar columna…
                     </button>
+                    <hr />
+                    <button onClick={() => show('compare')}>
+                      <GitCompareArrows />
+                      Comparar con otro archivo…
+                    </button>
                   </div>
                 )}
               </div>
@@ -1219,6 +1274,7 @@ function App() {
                 setTransformCol(column)
                 setModal('transform')
               }}
+              onCopied={(message) => notify({ message })}
               onSummary={setSelectionSummary}
               clear={() => apply(clean(), [])}
             />
@@ -1284,6 +1340,23 @@ function App() {
                 Probar con un ejemplo
                 <ArrowRight />
               </button>
+            )}
+            {recent.length > 0 && !opening && (
+              <div className="emptyrecent">
+                <div className="sidehead">Recientes</div>
+                {recent.slice(0, 5).map((r) => (
+                  <button
+                    key={r.path}
+                    type="button"
+                    className="link"
+                    title={r.path}
+                    onClick={() => void open(r.path)}
+                  >
+                    <Clock />
+                    <span className="ellipsis">{r.name}</span>
+                  </button>
+                ))}
+              </div>
             )}
             <span className="local">
               <HardDrive />
@@ -1409,6 +1482,9 @@ function App() {
                 })
               }}
             />
+          )}
+          {modal === 'compare' && (
+            <CompareDialog doc={doc} docs={docs} onPickOther={() => void pick()} close={close} />
           )}
           {modal === 'name' && (
             <NameDialog

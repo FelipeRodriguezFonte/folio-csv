@@ -138,6 +138,98 @@ export type DuplicateResult = {
 }
 export type TransformOp =
   'trim' | 'collapse_spaces' | 'upper' | 'lower' | 'title' | 'comma_to_dot' | 'dot_to_comma'
+export type DiffCell = { column: string; before: string; after: string }
+export type DiffRow = { kind: 'added' | 'removed' | 'modified'; key: string; changes: DiffCell[] }
+export type DiffResult = {
+  commonColumns: string[]
+  onlyInA: string[]
+  onlyInB: string[]
+  rowsA: number
+  rowsB: number
+  added: number
+  removed: number
+  modified: number
+  unchanged: number
+  samples: DiffRow[]
+  samplesCapped: boolean
+  keyCapped: boolean
+}
+export type RecentFile = { path: string; name: string }
+
+function parseExportNumber(raw: string): number | null {
+  const s = raw.trim()
+  if (!s || s.startsWith('+')) return null
+  const unsigned = s.startsWith('-') ? s.slice(1) : s
+  if (
+    unsigned.length > 1 &&
+    unsigned.startsWith('0') &&
+    !unsigned.startsWith('0.') &&
+    !unsigned.startsWith('0,')
+  ) {
+    return null
+  }
+  if (s.includes('.') && s.includes(',')) return null
+  const n = parseCellNumber(s)
+  return n !== null && Number.isFinite(n) ? n : null
+}
+
+function toTypedJsonValue(raw: string): unknown {
+  if (raw === '') return null
+  if (raw === 'true') return true
+  if (raw === 'false') return false
+  const num = parseExportNumber(raw)
+  if (num !== null) return num
+  return raw
+}
+
+export function formatRowsAsJson(headers: string[], rows: string[][]): string {
+  const items = rows.map((row) => {
+    const obj: Record<string, unknown> = {}
+    headers.forEach((h, i) => {
+      obj[h] = toTypedJsonValue(row[i] ?? '')
+    })
+    return obj
+  })
+  return JSON.stringify(items, null, 2)
+}
+
+function escapeMarkdownCell(raw: string): string {
+  // Single-pass escape for pipes and line breaks so no double-escaping can happen.
+  return raw.replace(/\r?\n|\|/g, (m) => (m === '|' ? '\\|' : '<br>'))
+}
+
+export function formatRowsAsMarkdown(headers: string[], rows: string[][]): string {
+  const head = '| ' + headers.map(escapeMarkdownCell).join(' | ') + ' |'
+  const sep = '| ' + headers.map(() => '---').join(' | ') + ' |'
+  const body = rows.map(
+    (row) => '| ' + headers.map((_, i) => escapeMarkdownCell(row[i] ?? '')).join(' | ') + ' |',
+  )
+  return [head, sep, ...body].join('\n')
+}
+
+function escapeSqlIdent(raw: string): string {
+  return '"' + raw.replaceAll('"', '""') + '"'
+}
+
+function toSqlLiteral(raw: string): string {
+  if (raw === '') return 'NULL'
+  const num = parseExportNumber(raw)
+  if (num !== null) return String(num)
+  // Single-pass quote doubling for SQL string literals.
+  return "'" + raw.replaceAll("'", "''") + "'"
+}
+
+export function formatRowsAsSql(tableName: string, headers: string[], rows: string[][]): string {
+  const base = tableName.replace(/\.gz$/i, '').replace(/\.[^.]*$/, '') || 'tabla'
+  const tbl = escapeSqlIdent(base)
+  const cols = headers.map(escapeSqlIdent).join(', ')
+  return rows
+    .map((row) => {
+      const vals = headers.map((_, i) => toSqlLiteral(row[i] ?? '')).join(', ')
+      return `INSERT INTO ${tbl} (${cols}) VALUES (${vals});`
+    })
+    .join('\n')
+}
 export function splitList(input: string): string[] {
   const items: string[] = []
   let current = ''

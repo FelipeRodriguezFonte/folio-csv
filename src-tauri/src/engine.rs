@@ -10,7 +10,8 @@ mod replace;
 mod stats;
 mod structure;
 pub use analytics::{
-    DuplicateRequest, DuplicateResult, GroupRequest, GroupResult, GroupRow, TransformRequest,
+    DiffCell, DiffRequest, DiffResult, DiffRow, DuplicateRequest, DuplicateResult, GroupRequest,
+    GroupResult, GroupRow, TransformRequest,
 };
 use csv::{ByteRecord, ReaderBuilder};
 use delimited::{DataReader, Delimiter, Encoding, RecordWriter, SAMPLE_BYTES};

@@ -1,7 +1,7 @@
 use crate::{
     engine::{
-        Document, DuplicateRequest, Format, GroupRequest, ReplaceRequest, Result, SaveOptions,
-        Sort, Structure, TransformRequest,
+        DiffRequest, Document, DuplicateRequest, Format, GroupRequest, ReplaceRequest, Result,
+        SaveOptions, Sort, Structure, TransformRequest,
     },
     filter::Query,
 };
@@ -103,6 +103,11 @@ pub enum Action {
     TransformColumn {
         id: u32,
         options: TransformRequest,
+    },
+    Diff {
+        id: u32,
+        other: u32,
+        options: DiffRequest,
     },
     Query {
         id: u32,
@@ -225,6 +230,10 @@ impl Workspace {
             Action::Duplicates { id, options } => json!(self.get(id)?.duplicates(options)?),
             Action::TransformColumn { id, options } => {
                 json!(self.get(id)?.transform_column(options)?)
+            }
+            Action::Diff { id, other, options } => {
+                let b = self.get(other)?;
+                json!(self.get(id)?.diff(&b, options)?)
             }
             Action::Query {
                 id,

@@ -8,6 +8,64 @@ const MAX_THREADS: usize = 12;
 pub(super) const GROUP_CAP: usize = 50_000;
 pub(super) const DUP_KEY_CAP: usize = 500_000;
 pub(super) const REMOVE_CAP: usize = 200_000;
+pub(super) const DIFF_KEY_CAP: usize = 200_000;
+pub(super) const DIFF_SAMPLE_CAP: usize = 500;
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DiffRequest {
+    pub key_column: Option<String>,
+    pub case_sensitive: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffCell {
+    pub column: String,
+    pub before: String,
+    pub after: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffRow {
+    pub kind: String,
+    pub key: String,
+    pub changes: Vec<DiffCell>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffResult {
+    pub common_columns: Vec<String>,
+    pub only_in_a: Vec<String>,
+    pub only_in_b: Vec<String>,
+    pub rows_a: u64,
+    pub rows_b: u64,
+    pub added: u64,
+    pub removed: u64,
+    pub modified: u64,
+    pub unchanged: u64,
+    pub samples: Vec<DiffRow>,
+    pub samples_capped: bool,
+    pub key_capped: bool,
+}
+
+fn cell_eq(a: &str, b: &str, case_sensitive: bool) -> bool {
+    if case_sensitive {
+        a == b
+    } else {
+        a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase()
+    }
+}
+
+fn norm_key(s: &str, case_sensitive: bool) -> String {
+    if case_sensitive {
+        s.to_owned()
+    } else {
+        s.to_lowercase()
+    }
+}
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -660,6 +718,305 @@ impl Document {
             rows: final_rows,
             capped: false,
             status: Some(self.status()),
+        })
+    }
+
+    pub fn diff(&self, other: &Document, req: DiffRequest) -> Result<DiffResult> {
+        self.check_source()?;
+        other.check_source()?;
+        let (total_a, width_a, layout_a, edits_a, cols_a) = {
+            let h = self.history.lock().unwrap();
+            let (total, width) = self.ready(&h)?;
+            let cols: Vec<String> = if h.layout.live() {
+                h.layout.metadata()
+            } else {
+                self.base_columns(width)
+            }
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+            (total, width, h.layout.clone(), h.edits.clone(), cols)
+        };
+        let (total_b, width_b, layout_b, edits_b, cols_b) = {
+            let h = other.history.lock().unwrap();
+            let (total, width) = other.ready(&h)?;
+            let cols: Vec<String> = if h.layout.live() {
+                h.layout.metadata()
+            } else {
+                other.base_columns(width)
+            }
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+            (total, width, h.layout.clone(), h.edits.clone(), cols)
+        };
+
+        let mut common_pairs: Vec<(usize, usize, String)> = Vec::new();
+        let mut only_in_a = Vec::new();
+        let mut used_b = HashSet::new();
+        for (ia, name) in cols_a.iter().enumerate() {
+            if let Some(ib) = cols_b.iter().position(|nb| {
+                !used_b.contains(&nb.as_str())
+                    && (nb == name || (!req.case_sensitive && nb.to_lowercase() == name.to_lowercase()))
+            }) {
+                used_b.insert(cols_b[ib].as_str());
+                common_pairs.push((ia, ib, name.clone()));
+            } else {
+                only_in_a.push(name.clone());
+            }
+        }
+        let only_in_b: Vec<String> = cols_b
+            .iter()
+            .filter(|nb| !used_b.contains(nb.as_str()))
+            .cloned()
+            .collect();
+        let common_columns: Vec<String> = common_pairs.iter().map(|(_, _, n)| n.clone()).collect();
+
+        if common_pairs.is_empty() {
+            return Err("Los dos archivos no comparten columnas con el mismo nombre.".into());
+        }
+
+        let mut reader_a = self.new_reader()?;
+        let mut row_a = ByteRecord::new();
+        let mut next_a = None;
+        let mut reader_b = other.new_reader()?;
+        let mut row_b = ByteRecord::new();
+        let mut next_b = None;
+
+        let mut added = 0u64;
+        let mut removed = 0u64;
+        let mut modified = 0u64;
+        let mut unchanged = 0u64;
+        let mut samples = Vec::new();
+        let mut samples_capped = false;
+        let mut key_capped = false;
+
+        let mut push_sample = |kind: &str, key: String, changes: Vec<DiffCell>| {
+            if samples.len() < DIFF_SAMPLE_CAP {
+                samples.push(DiffRow {
+                    kind: kind.to_owned(),
+                    key,
+                    changes,
+                });
+            } else {
+                samples_capped = true;
+            }
+        };
+
+        if let Some(key_name) = req.key_column.as_deref().filter(|s| !s.is_empty()) {
+            let key_idx_a = cols_a
+                .iter()
+                .position(|n| cell_eq(n, key_name, req.case_sensitive));
+            let key_idx_b = cols_b
+                .iter()
+                .position(|n| cell_eq(n, key_name, req.case_sensitive));
+            let (Some(ka), Some(kb)) = (key_idx_a, key_idx_b) else {
+                return Err("La columna clave no existe en ambos archivos.".into());
+            };
+            if ka >= width_a || kb >= width_b {
+                return Err("La columna clave no es válida.".into());
+            }
+
+            // Pair duplicate keys deterministically by occurrence index (key, occ)
+            // so duplicate rows are never silently overwritten or lost.
+            let mut occ_a: HashMap<String, u32> = HashMap::new();
+            let mut map_a: HashMap<(String, u32), (String, Vec<String>)> = HashMap::new();
+            for id in 0..total_a {
+                self.read_logical(&mut reader_a, &mut next_a, id, &mut row_a, &layout_a, &edits_a)?;
+                let raw_key = text(&row_a, ka);
+                let nk = norm_key(raw_key, req.case_sensitive);
+                let occ = occ_a.entry(nk.clone()).or_insert(0);
+                let idx = *occ;
+                *occ += 1;
+                if map_a.len() < DIFF_KEY_CAP {
+                    let vals = common_pairs
+                        .iter()
+                        .map(|&(ia, _, _)| text(&row_a, ia).to_owned())
+                        .collect();
+                    map_a.insert((nk, idx), (raw_key.to_owned(), vals));
+                } else {
+                    key_capped = true;
+                }
+            }
+
+            let mut occ_b: HashMap<String, u32> = HashMap::new();
+            for id in 0..total_b {
+                other.read_logical(
+                    &mut reader_b,
+                    &mut next_b,
+                    id,
+                    &mut row_b,
+                    &layout_b,
+                    &edits_b,
+                )?;
+                let raw_key = text(&row_b, kb);
+                let nk = norm_key(raw_key, req.case_sensitive);
+                let occ = occ_b.entry(nk.clone()).or_insert(0);
+                let idx = *occ;
+                *occ += 1;
+                let vals_b: Vec<&str> = common_pairs
+                    .iter()
+                    .map(|&(_, ib, _)| text(&row_b, ib))
+                    .collect();
+                if let Some((_, vals_a)) = map_a.remove(&(nk, idx)) {
+                    let mut changes = Vec::new();
+                    for (ci, (_, _, name)) in common_pairs.iter().enumerate() {
+                        if !cell_eq(&vals_a[ci], vals_b[ci], req.case_sensitive) {
+                            changes.push(DiffCell {
+                                column: name.clone(),
+                                before: vals_a[ci].clone(),
+                                after: vals_b[ci].to_owned(),
+                            });
+                        }
+                    }
+                    if changes.is_empty() {
+                        unchanged += 1;
+                    } else {
+                        modified += 1;
+                        let label = if idx == 0 {
+                            raw_key.to_owned()
+                        } else {
+                            format!("{raw_key} (#{})", idx + 1)
+                        };
+                        push_sample("modified", label, changes);
+                    }
+                } else {
+                    added += 1;
+                    let changes = common_pairs
+                        .iter()
+                        .enumerate()
+                        .filter(|&(ci, _)| !vals_b[ci].is_empty())
+                        .map(|(ci, (_, _, name))| DiffCell {
+                            column: name.clone(),
+                            before: String::new(),
+                            after: vals_b[ci].to_owned(),
+                        })
+                        .collect();
+                    let label = if idx == 0 {
+                        raw_key.to_owned()
+                    } else {
+                        format!("{raw_key} (#{})", idx + 1)
+                    };
+                    push_sample("added", label, changes);
+                }
+            }
+
+            let mut leftover: Vec<_> = map_a.into_iter().collect();
+            leftover.sort_by(|a, b| a.0.cmp(&b.0));
+            removed += leftover.len() as u64;
+            for ((_, idx), (raw_key, vals_a)) in leftover {
+                let changes = common_pairs
+                    .iter()
+                    .enumerate()
+                    .filter(|&(ci, _)| !vals_a[ci].is_empty())
+                    .map(|(ci, (_, _, name))| DiffCell {
+                        column: name.clone(),
+                        before: vals_a[ci].clone(),
+                        after: String::new(),
+                    })
+                    .collect();
+                let label = if idx == 0 {
+                    raw_key
+                } else {
+                    format!("{raw_key} (#{})", idx + 1)
+                };
+                push_sample("removed", label, changes);
+            }
+        } else {
+            let max_rows = total_a.max(total_b);
+            for id in 0..max_rows {
+                let has_a = id < total_a;
+                let has_b = id < total_b;
+                if has_a {
+                    self.read_logical(
+                        &mut reader_a,
+                        &mut next_a,
+                        id,
+                        &mut row_a,
+                        &layout_a,
+                        &edits_a,
+                    )?;
+                }
+                if has_b {
+                    other.read_logical(
+                        &mut reader_b,
+                        &mut next_b,
+                        id,
+                        &mut row_b,
+                        &layout_b,
+                        &edits_b,
+                    )?;
+                }
+                let key = format!("Fila {}", id + 1);
+                match (has_a, has_b) {
+                    (false, true) => {
+                        added += 1;
+                        let changes = common_pairs
+                            .iter()
+                            .filter_map(|&(_, ib, ref name)| {
+                                let after = text(&row_b, ib);
+                                (!after.is_empty()).then(|| DiffCell {
+                                    column: name.clone(),
+                                    before: String::new(),
+                                    after: after.to_owned(),
+                                })
+                            })
+                            .collect();
+                        push_sample("added", key, changes);
+                    }
+                    (true, false) => {
+                        removed += 1;
+                        let changes = common_pairs
+                            .iter()
+                            .filter_map(|&(ia, _, ref name)| {
+                                let before = text(&row_a, ia);
+                                (!before.is_empty()).then(|| DiffCell {
+                                    column: name.clone(),
+                                    before: before.to_owned(),
+                                    after: String::new(),
+                                })
+                            })
+                            .collect();
+                        push_sample("removed", key, changes);
+                    }
+                    (true, true) => {
+                        let mut changes = Vec::new();
+                        for &(ia, ib, ref name) in &common_pairs {
+                            let va = text(&row_a, ia);
+                            let vb = text(&row_b, ib);
+                            if !cell_eq(va, vb, req.case_sensitive) {
+                                changes.push(DiffCell {
+                                    column: name.clone(),
+                                    before: va.to_owned(),
+                                    after: vb.to_owned(),
+                                });
+                            }
+                        }
+                        if changes.is_empty() {
+                            unchanged += 1;
+                        } else {
+                            modified += 1;
+                            push_sample("modified", key, changes);
+                        }
+                    }
+                    (false, false) => unreachable!(),
+                }
+            }
+        }
+
+        Ok(DiffResult {
+            common_columns,
+            only_in_a,
+            only_in_b,
+            rows_a: total_a,
+            rows_b: total_b,
+            added,
+            removed,
+            modified,
+            unchanged,
+            samples,
+            samples_capped,
+            key_capped,
         })
     }
 }
