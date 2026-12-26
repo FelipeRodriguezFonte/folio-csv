@@ -1757,6 +1757,82 @@ select.mode {
 .importsettings .hint {
   margin: 0;
 }
+.statsbody .hint {
+  margin: 0;
+}
+.statsgrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px;
+}
+.statcard {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  background: var(--header);
+}
+.statcard span {
+  font-size: 11.5px;
+  color: var(--sub);
+}
+.statcard b {
+  font-size: 16px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 620;
+}
+.statcard small {
+  font-size: 11px;
+  color: var(--sub);
+}
+.topvalues {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+.topvalues .pophead {
+  padding: 0 0 4px;
+}
+.toprow {
+  display: grid;
+  grid-template-columns: minmax(90px, 1.3fr) 1fr auto;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.toprow:hover {
+  background: var(--hover);
+}
+.toprow b {
+  font-variant-numeric: tabular-nums;
+  font-weight: 560;
+  color: var(--sub);
+}
+.topbar {
+  height: 6px;
+  border-radius: 99px;
+  background: var(--faint);
+  overflow: hidden;
+}
+.topbar i {
+  display: block;
+  height: 100%;
+  border-radius: 99px;
+  background: var(--brand);
+}
 @media (max-height: 650px) {
   .importsettings {
     max-height: calc(100vh - 154px);

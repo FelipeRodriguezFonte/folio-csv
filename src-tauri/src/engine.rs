@@ -3,14 +3,16 @@ mod delimited;
 mod indexing;
 mod preview;
 mod query;
+mod stats;
 mod structure;
 use csv::{ByteRecord, ReaderBuilder};
-use delimited::{DataReader, Delimiter, RecordWriter, SAMPLE_BYTES};
+use delimited::{DataReader, Delimiter, Encoding, RecordWriter, SAMPLE_BYTES};
 use encoding_rs::WINDOWS_1252;
 pub use preview::Preview;
 use query::Cache;
 pub use query::Execution;
 use serde::{Deserialize, Serialize};
+pub use stats::ColumnStats;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, Metadata};
 use std::io::{BufWriter, Cursor, Read, Seek, SeekFrom, Write};
@@ -47,6 +49,13 @@ pub struct Format {
     pub collapse_spaces: bool,
     pub encoding: Option<String>,
     pub no_header: bool,
+}
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SaveOptions {
+    pub filtered: bool,
+    pub bom: bool,
+    pub columns: Option<Vec<usize>>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Sort {
@@ -170,10 +179,13 @@ struct View {
 }
 pub struct Document {
     path: Option<PathBuf>,
+    backing: Option<Arc<tempfile::NamedTempFile>>,
     sample: Option<Arc<[u8]>>,
     size: u64,
+    source_size: u64,
     modified: Option<SystemTime>,
     delimiter: Delimiter,
+    encoding: Encoding,
     latin: bool,
     header: Option<ByteRecord>,
     columns: Vec<Column>,
@@ -309,7 +321,14 @@ fn demo() -> Arc<[u8]> {
     bytes.into()
 }
 
-fn source(path: &Option<PathBuf>, sample: &Option<Arc<[u8]>>) -> Result<Box<dyn Source>> {
+fn source(
+    path: &Option<PathBuf>,
+    sample: &Option<Arc<[u8]>>,
+    backing: &Option<Arc<tempfile::NamedTempFile>>,
+) -> Result<Box<dyn Source>> {
+    if let Some(tmp) = backing {
+        return Ok(Box::new(tmp.reopen().map_err(err)?));
+    }
     match path {
         Some(p) => Ok(Box::new(File::open(p).map_err(err)?)),
         None => Ok(Box::new(Cursor::new(sample.as_ref().unwrap().clone()))),
@@ -360,13 +379,26 @@ impl Document {
         if meta.as_ref().is_some_and(|m| !m.is_file()) {
             return Err("Selecciona un archivo de datos.".into());
         }
-        let mut file = source(&path, &sample)?;
-        let size = file.seek(SeekFrom::End(0)).map_err(err)?;
+        let mut file = source(&path, &sample, &None)?;
+        let source_size = file.seek(SeekFrom::End(0)).map_err(err)?;
         file.rewind().map_err(err)?;
-        let mut bytes = vec![0; size.min(SAMPLE_BYTES as u64) as usize];
+        let mut bytes = vec![0; source_size.min(SAMPLE_BYTES as u64) as usize];
         file.read_exact(&mut bytes).map_err(err)?;
         file.rewind().map_err(err)?;
-        let (delimiter, latin) = Delimiter::resolve(&bytes, &format)?;
+        let encoding = Encoding::detect(&bytes, format.encoding.as_deref())?;
+        let (backing, size, delimiter) = if encoding.is_utf16() {
+            let (tmp, utf8_size) = delimited::transcode_utf16(file, encoding)?;
+            let mut probe = vec![0; utf8_size.min(SAMPLE_BYTES as u64) as usize];
+            let mut reopened = tmp.reopen().map_err(err)?;
+            reopened.read_exact(&mut probe).map_err(err)?;
+            let delimiter = Delimiter::resolve(&probe, &format, encoding)?;
+            (Some(Arc::new(tmp)), utf8_size, delimiter)
+        } else {
+            let delimiter = Delimiter::resolve(&bytes, &format, encoding)?;
+            (None, source_size, delimiter)
+        };
+        let latin = encoding.is_latin();
+        let file = source(&path, &sample, &backing)?;
         let mut csv = Reader::new(file, &delimiter, 32 * 1024);
         let mut first = ByteRecord::new();
         let header = if !format.no_header && csv.read_byte_record(&mut first).map_err(err)? {
@@ -435,10 +467,13 @@ impl Document {
         let ready = ix.ready;
         let doc = Arc::new(Self {
             path,
+            backing,
             sample,
             size,
+            source_size,
             modified: meta.as_ref().and_then(|m| m.modified().ok()),
             delimiter,
+            encoding,
             latin,
             header,
             columns,
@@ -507,7 +542,7 @@ impl Document {
         }
     }
     fn check(&self, meta: &Metadata) -> Result<()> {
-        if meta.len() != self.size || meta.modified().ok() != self.modified {
+        if meta.len() != self.source_size || meta.modified().ok() != self.modified {
             return Err(
                 "El archivo ha cambiado en disco. Vuelve a abrirlo para actualizar el índice."
                     .into(),
@@ -524,7 +559,7 @@ impl Document {
     fn new_reader(&self) -> Result<Reader> {
         self.check_source()?;
         Ok(Reader::new(
-            source(&self.path, &self.sample)?,
+            source(&self.path, &self.sample, &self.backing)?,
             &self.delimiter,
             32 * 1024,
         ))
@@ -568,8 +603,8 @@ impl Document {
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or("Pedidos.csv".into()),
             path: self.path.clone(),
-            size: self.size,
-            format: self.delimiter.format(self.latin, self.header.is_none()),
+            size: self.source_size,
+            format: self.delimiter.format(self.encoding, self.header.is_none()),
             columns,
             status,
         }
@@ -902,6 +937,16 @@ impl Document {
     }
 
     pub fn save(&self, path: &Path, filtered: bool) -> Result<u64> {
+        self.save_with(
+            path,
+            SaveOptions {
+                filtered,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn save_with(&self, path: &Path, options: SaveOptions) -> Result<u64> {
         if let Some(source) = &self.path {
             if path
                 .canonicalize()
@@ -911,25 +956,58 @@ impl Document {
             }
         }
         // Row numbers and column keys must refer to the same revision as the view.
-        let (token, total, ids, layout, edits) = {
+        let (token, total, width, ids, layout, edits) = {
             let h = self.history.lock().unwrap();
-            let (total, _) = self.ready(&h)?;
+            let (total, width) = self.ready(&h)?;
             let view = self.view.read().unwrap();
-            let ids = if filtered { view.ids.clone() } else { None };
-            (self.start(), total, ids, h.layout.clone(), h.edits.clone())
+            let ids = if options.filtered {
+                view.ids.clone()
+            } else {
+                None
+            };
+            (
+                self.start(),
+                total,
+                width,
+                ids,
+                h.layout.clone(),
+                h.edits.clone(),
+            )
         };
+        if let Some(cols) = &options.columns {
+            if cols.is_empty() || cols.iter().any(|&c| c >= width) {
+                return Err("Columnas de exportación no válidas.".into());
+            }
+        }
         let count = ids.as_ref().map_or(total, |m| m.len() as u64);
         let mut r = self.new_reader()?;
         let mut tmp =
             tempfile::NamedTempFile::new_in(path.parent().ok_or("Ruta de destino no válida.")?)
                 .map_err(err)?;
         {
+            if options.bom {
+                tmp.as_file_mut().write_all(b"\xef\xbb\xbf").map_err(err)?;
+            }
             let mut w = RecordWriter::new(tmp.as_file_mut(), &self.delimiter);
+            let mut projected = ByteRecord::new();
+            let select = |src: &ByteRecord, dst: &mut ByteRecord, cols: &[usize]| {
+                dst.clear();
+                for &col in cols {
+                    dst.push_field(src.get(col).unwrap_or_default());
+                }
+            };
             if let Some(h) = &self.header {
-                if layout.column_changed() {
-                    w.write_byte_record(&layout.header(h)).map_err(err)?;
+                let header_row = if layout.column_changed() {
+                    Some(layout.header(h))
                 } else {
-                    w.write_byte_record(h).map_err(err)?;
+                    None
+                };
+                let src = header_row.as_ref().unwrap_or(h);
+                if let Some(cols) = &options.columns {
+                    select(src, &mut projected, cols);
+                    w.write_byte_record(&projected).map_err(err)?;
+                } else {
+                    w.write_byte_record(src).map_err(err)?;
                 }
             }
             let mut next = None;
@@ -941,7 +1019,12 @@ impl Document {
                 }
                 let id = ids.as_ref().map_or(pos, |v| v[pos as usize]);
                 self.read_logical(&mut r, &mut next, id, &mut row, &layout, &edits)?;
-                w.write_byte_record(&row).map_err(err)?;
+                if let Some(cols) = &options.columns {
+                    select(&row, &mut projected, cols);
+                    w.write_byte_record(&projected).map_err(err)?;
+                } else {
+                    w.write_byte_record(&row).map_err(err)?;
+                }
             }
             w.flush().map_err(err)?;
         }

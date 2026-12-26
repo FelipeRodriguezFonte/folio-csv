@@ -33,17 +33,26 @@ impl Document {
         }
         let sample = path.is_none().then(demo);
         let mut bytes = Vec::new();
-        source(&path, &sample)?
+        source(&path, &sample, &None)?
             .take((SAMPLE_BYTES + 1) as u64)
             .read_to_end(&mut bytes)
             .map_err(err)?;
         let more = bytes.len() > SAMPLE_BYTES;
         bytes.truncate(SAMPLE_BYTES);
-        let (delimiter, latin) = Delimiter::resolve(&bytes, &format)?;
-        let mut csv = DataReader::new(bytes.as_slice(), &delimiter, 32 * 1024);
+        let encoding = Encoding::detect(&bytes, format.encoding.as_deref())?;
+        let decoded;
+        let bytes = if encoding.is_utf16() {
+            decoded = delimited::decode_utf16_sample(&bytes, encoding, more);
+            decoded.as_slice()
+        } else {
+            bytes.as_slice()
+        };
+        let latin = encoding.is_latin();
+        let delimiter = Delimiter::resolve(bytes, &format, encoding)?;
+        let mut csv = DataReader::new(bytes, &delimiter, 32 * 1024);
         let mut row = ByteRecord::new();
         let mut preview = Preview {
-            format: delimiter.format(latin, format.no_header),
+            format: delimiter.format(encoding, format.no_header),
             columns: vec![],
             rows: vec![],
             width: 0,

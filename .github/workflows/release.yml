@@ -1,0 +1,93 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    name: Build macOS universal
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm ci
+      - run: ./scripts/release-mac.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-bundle
+          path: release/Folio-CSV-macOS-universal.zip
+
+  windows:
+    name: Build Windows x64 portable
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm ci
+      - run: npm run build
+      - run: cargo build --locked --release --manifest-path src-tauri/Cargo.toml --features custom-protocol --bin folio-csv
+      - name: Package portable Windows zip
+        shell: pwsh
+        run: |
+          $dest = "release/Folio CSV Windows"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $dest, "release/Folio-CSV-Windows-x64.zip"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          Copy-Item "src-tauri/target/release/folio-csv.exe" "$dest/Folio CSV.exe"
+          $loader = Get-ChildItem -Path "src-tauri/target/release/build" -Filter "WebView2Loader.dll" -Recurse | Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1
+          if (!$loader) { throw "WebView2Loader.dll (x64) not found" }
+          Copy-Item $loader.FullName "$dest/WebView2Loader.dll"
+          Copy-Item "scripts/Windows.txt" "$dest/LEEME.txt"
+          Compress-Archive -Path $dest -DestinationPath "release/Folio-CSV-Windows-x64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-bundle
+          path: release/Folio-CSV-Windows-x64.zip
+
+  publish:
+    name: Publish GitHub Release
+    needs: [macos, windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd artifacts
+          sha256sum ./Folio-CSV-Windows-x64.zip ./Folio-CSV-macOS-universal.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber Folio-CSV-macOS-universal.zip Folio-CSV-Windows-x64.zip SHA256SUMS.txt
+          else
+            gh release create "$TAG" \
+              --title "Folio CSV ${TAG#v}" \
+              --generate-notes \
+              Folio-CSV-macOS-universal.zip Folio-CSV-Windows-x64.zip SHA256SUMS.txt
+          fi

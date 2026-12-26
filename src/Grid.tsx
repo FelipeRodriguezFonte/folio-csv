@@ -13,6 +13,7 @@ import {
   ChevronDown,
   EyeOff,
   Filter,
+  BarChart3,
   SearchX,
   X,
 } from 'lucide-react'
@@ -50,6 +51,7 @@ type Props = {
   edit: (row: number, col: number, value: string) => void
   sort: (s: Sort | null) => void
   filter: (column: number) => void
+  stats: (column: number) => void
   patch: (p: Partial<Doc>) => void
   clear: () => void
   report: (error: string) => void
@@ -75,6 +77,7 @@ export function Grid({
   editFields,
   sort,
   filter,
+  stats,
   patch,
   clear,
   report,
@@ -672,6 +675,10 @@ export function Grid({
               <button disabled={busy || !info.status.ready} onClick={() => filter(menu.col)}>
                 <Filter />
                 Filtrar por esta columna
+              </button>
+              <button disabled={busy || !info.status.ready} onClick={() => stats(menu.col)}>
+                <BarChart3 />
+                Estadísticas de columna
               </button>
               <button disabled={cols.length === 1} onClick={() => patch({ hidden: [...hidden, menu.col] })}>
                 <EyeOff />

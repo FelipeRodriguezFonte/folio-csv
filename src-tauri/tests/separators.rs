@@ -382,3 +382,60 @@ fn parallel_sequence_indexer_handles_multiline_quotes_and_collapsed_spaces_acros
         );
     }
 }
+
+fn encode_utf16(text: &str, big_endian: bool, bom: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    if bom {
+        out.extend_from_slice(if big_endian { b"\xfe\xff" } else { b"\xff\xfe" });
+    }
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&if big_endian {
+            unit.to_be_bytes()
+        } else {
+            unit.to_le_bytes()
+        });
+    }
+    out
+}
+
+#[test]
+fn utf16_le_be_with_and_without_bom_preview_open_filter_edit_and_export() {
+    let text = "Pedido||Ciudad||Nota\r\n1||Córdoba||\"🚀 Café || frío\"\r\n2||Peña||Bien\r\n";
+    for (big_endian, bom, expected_enc) in [
+        (false, true, "UTF-16LE"),
+        (true, true, "UTF-16BE"),
+        (false, false, "UTF-16LE"),
+    ] {
+        let raw = encode_utf16(text, big_endian, bom);
+        let f = file(&raw);
+        let p = Document::preview(Some(f.path().into()), Format::default()).unwrap();
+        assert_eq!(p.format.encoding.as_deref(), Some(expected_enc));
+        assert_eq!(p.format.separator.as_deref(), Some("||"));
+        assert_eq!(p.columns, ["Pedido", "Ciudad", "Nota"]);
+        assert_eq!(p.rows[0][2], "🚀 Café || frío");
+
+        let d = load(&f, Format::default());
+        assert_eq!(d.info().format.encoding.as_deref(), Some(expected_enc));
+        assert_eq!(d.info().size, raw.len() as u64);
+        assert_eq!(d.row_values(0).unwrap(), ["1", "Córdoba", "🚀 Café || frío"]);
+        assert_eq!(d.row_values(1).unwrap(), ["2", "Peña", "Bien"]);
+        let q: Query =
+            serde_json::from_str(r#"{"groups":[{"rules":[{"column":1,"op":"eq","value":"córdoba"}]}]}"#)
+                .unwrap();
+        assert_eq!(d.query(q, None).unwrap().count, 1);
+        d.edit(1, 1, "León".into()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("utf8.csv");
+        d.save(&out, false).unwrap();
+        let copy = Document::open(Some(out), Format::default()).unwrap();
+        assert_eq!(copy.info().format.encoding.as_deref(), Some("UTF-8"));
+        assert_eq!(copy.row_values(1).unwrap(), ["2", "León", "Bien"]);
+    }
+
+    // UTF-32 BOM and random binary with NULs must still be rejected.
+    let utf32 = file(b"\xff\xfe\x00\x00a\x00\x00\x00");
+    assert!(Document::preview(Some(utf32.path().into()), Format::default()).is_err());
+    assert!(Document::open(Some(utf32.path().into()), Format::default()).is_err());
+    let bin = file(b"\x00\x00\x01\x02\x00\x00\x03\x04");
+    assert!(Document::open(Some(bin.path().into()), Format::default()).is_err());
+}

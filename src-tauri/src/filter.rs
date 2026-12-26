@@ -384,12 +384,11 @@ pub fn compile(query: &Query, width: usize) -> Result<Filter, String> {
                     }
                 }
                 "in" | "notIn" => {
-                    let values = rule
-                        .value
-                        .split('|')
+                    let values = split_list(&rule.value)
+                        .into_iter()
                         .map(|v| {
                             if query.case_sensitive {
-                                v.to_owned()
+                                v
                             } else {
                                 v.to_lowercase()
                             }
@@ -427,6 +426,38 @@ fn parse_mode(mode: &str, context: &str) -> Result<MatchMode, String> {
             mode
         )),
     }
+}
+
+// Single-pass list splitter for `in` / `notIn`: splits on unescaped `|`,
+// supports `\|` and `\\` without double-decoding, and trims padding around `|`.
+pub(crate) fn split_list(input: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut escaped = false;
+    for c in input.chars() {
+        if escaped {
+            match c {
+                '|' | '\\' => current.push(c),
+                other => {
+                    current.push('\\');
+                    current.push(other);
+                }
+            }
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == '|' {
+            items.push(current.trim().to_owned());
+            current.clear();
+        } else {
+            current.push(c);
+        }
+    }
+    if escaped {
+        current.push('\\');
+    }
+    items.push(current.trim().to_owned());
+    items
 }
 
 // Los números aceptan punto o coma decimal, sin separadores de miles. Las fechas
@@ -716,5 +747,31 @@ mod tests {
             };
             assert!(compile(&bad_q, 1).is_err(), "should reject {bad}");
         }
+    }
+
+    #[test]
+    fn in_list_single_pass_escapes_and_trims_without_double_decoding() {
+        assert_eq!(split_list(" Madrid | Bilbao "), vec!["Madrid", "Bilbao"]);
+        assert_eq!(split_list(r"a\|b | c"), vec!["a|b", "c"]);
+        // Single pass: `\\` becomes literal `\`, then unescaped `|` splits.
+        assert_eq!(split_list(r"a\\|b"), vec![r"a\", "b"]);
+        assert_eq!(split_list(r"a\\\|b"), vec![r"a\|b"]);
+        assert_eq!(split_list(r"C:\dir\file|otro"), vec![r"C:\dir\file", "otro"]);
+        assert_eq!(split_list(r"fin\"), vec![r"fin\"]);
+
+        let q = Query {
+            groups: vec![Group {
+                rules: vec![rule("in", r" Madrid | a\|b | x\\|y ")],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let f = compile(&q, 1).unwrap();
+        assert!(f.matches(&row(&["madrid"])));
+        assert!(f.matches(&row(&["A|B"])));
+        assert!(f.matches(&row(&[r"x\"])));
+        assert!(f.matches(&row(&["y"])));
+        assert!(!f.matches(&row(&[" Madrid "])));
+        assert!(!f.matches(&row(&[r"x\|y"])));
     }
 }

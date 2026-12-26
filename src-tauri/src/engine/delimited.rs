@@ -1,10 +1,175 @@
 // Single-byte delimiters use csv-core throughout. Sequences and runs of spaces
 // need a separate parser that also reports offsets in the original file.
 use super::*;
+use encoding_rs::{UTF_16BE, UTF_16LE, WINDOWS_1252};
 use memchr::{memchr, memchr2, memmem};
 use std::io::{BufRead, BufReader};
 
 pub(super) const SAMPLE_BYTES: usize = 128 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Encoding {
+    Utf8,
+    Windows1252,
+    Utf16Le,
+    Utf16Be,
+}
+
+impl Encoding {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Utf8 => "UTF-8",
+            Self::Windows1252 => "Windows-1252",
+            Self::Utf16Le => "UTF-16LE",
+            Self::Utf16Be => "UTF-16BE",
+        }
+    }
+    pub(super) fn is_latin(self) -> bool {
+        matches!(self, Self::Windows1252)
+    }
+    pub(super) fn is_utf16(self) -> bool {
+        matches!(self, Self::Utf16Le | Self::Utf16Be)
+    }
+    pub(super) fn detect(bytes: &[u8], requested: Option<&str>) -> Result<Self> {
+        match requested {
+            Some("UTF-16LE") => return Ok(Self::Utf16Le),
+            Some("UTF-16BE") => return Ok(Self::Utf16Be),
+            Some("Windows-1252") => {
+                if bytes.contains(&0) {
+                    return Err(
+                        "El archivo parece binario o UTF-16. Prueba con UTF-16LE o UTF-16BE."
+                            .into(),
+                    );
+                }
+                return Ok(Self::Windows1252);
+            }
+            Some("UTF-8") => {
+                if bytes.contains(&0) {
+                    return Err(
+                        "El archivo parece binario o UTF-16. Prueba con UTF-16LE o UTF-16BE."
+                            .into(),
+                    );
+                }
+                return Ok(Self::Utf8);
+            }
+            _ => {}
+        }
+        if bytes.starts_with(b"\xff\xfe\x00\x00") || bytes.starts_with(b"\x00\x00\xfe\xff") {
+            return Err(
+                "El archivo parece UTF-32 o binario. Usa CSV en UTF-8, UTF-16 o Windows-1252."
+                    .into(),
+            );
+        }
+        if bytes.starts_with(b"\xff\xfe") {
+            return Ok(Self::Utf16Le);
+        }
+        if bytes.starts_with(b"\xfe\xff") {
+            return Ok(Self::Utf16Be);
+        }
+        if bytes.contains(&0) {
+            let len = bytes.len().min(4096) & !1;
+            let pairs = len / 2;
+            if pairs >= 2 {
+                let (mut even_zero, mut odd_zero, mut both_zero) = (0usize, 0usize, 0usize);
+                for pair in bytes[..len].as_chunks::<2>().0 {
+                    match (pair[0] == 0, pair[1] == 0) {
+                        (true, true) => both_zero += 1,
+                        (true, false) => even_zero += 1,
+                        (false, true) => odd_zero += 1,
+                        (false, false) => {}
+                    }
+                }
+                if both_zero == 0 && odd_zero * 4 >= pairs * 3 {
+                    return Ok(Self::Utf16Le);
+                }
+                if both_zero == 0 && even_zero * 4 >= pairs * 3 {
+                    return Ok(Self::Utf16Be);
+                }
+            }
+            return Err(
+                "El archivo parece binario. Usa CSV en UTF-8, UTF-16 o Windows-1252.".into(),
+            );
+        }
+        if std::str::from_utf8(bytes).is_err_and(|e| e.error_len().is_some()) {
+            Ok(Self::Windows1252)
+        } else {
+            Ok(Self::Utf8)
+        }
+    }
+}
+
+pub(super) fn decode_utf16_sample(bytes: &[u8], enc: Encoding, more: bool) -> Vec<u8> {
+    let (raw, decoder_enc) = match enc {
+        Encoding::Utf16Le => (bytes.strip_prefix(b"\xff\xfe").unwrap_or(bytes), UTF_16LE),
+        Encoding::Utf16Be => (bytes.strip_prefix(b"\xfe\xff").unwrap_or(bytes), UTF_16BE),
+        _ => return bytes.to_vec(),
+    };
+    let mut usable = if more { raw.len() & !1 } else { raw.len() };
+    if more && usable >= 2 {
+        let last = match enc {
+            Encoding::Utf16Le => u16::from_le_bytes([raw[usable - 2], raw[usable - 1]]),
+            Encoding::Utf16Be => u16::from_be_bytes([raw[usable - 2], raw[usable - 1]]),
+            _ => 0,
+        };
+        if (0xD800..=0xDBFF).contains(&last) {
+            usable -= 2;
+        }
+    }
+    let (decoded, _) = decoder_enc.decode_without_bom_handling(&raw[..usable]);
+    decoded.into_owned().into_bytes()
+}
+
+pub(super) fn transcode_utf16(
+    mut input: Box<dyn Source>,
+    enc: Encoding,
+) -> Result<(tempfile::NamedTempFile, u64)> {
+    let decoder_enc = match enc {
+        Encoding::Utf16Le => UTF_16LE,
+        Encoding::Utf16Be => UTF_16BE,
+        _ => return Err("Codificación UTF-16 no válida.".into()),
+    };
+    let mut decoder = decoder_enc.new_decoder_with_bom_removal();
+    let mut tmp = tempfile::NamedTempFile::new().map_err(err)?;
+    let mut total = 0u64;
+    {
+        let mut out = BufWriter::with_capacity(128 * 1024, tmp.as_file_mut());
+        let mut in_buf = vec![0u8; 64 * 1024];
+        let mut out_buf = vec![0u8; 256 * 1024];
+        let mut first = true;
+        loop {
+            let n = input.read(&mut in_buf).map_err(err)?;
+            let last = n == 0;
+            let mut slice = &in_buf[..n];
+            if first {
+                first = false;
+                slice = match enc {
+                    Encoding::Utf16Le => slice.strip_prefix(b"\xff\xfe").unwrap_or(slice),
+                    Encoding::Utf16Be => slice.strip_prefix(b"\xfe\xff").unwrap_or(slice),
+                    _ => slice,
+                };
+            }
+            let mut offset = 0usize;
+            loop {
+                let (result, read, written, _) =
+                    decoder.decode_to_utf8(&slice[offset..], &mut out_buf, last);
+                if written > 0 {
+                    out.write_all(&out_buf[..written]).map_err(err)?;
+                    total += written as u64;
+                }
+                offset += read;
+                match result {
+                    encoding_rs::CoderResult::InputEmpty => break,
+                    encoding_rs::CoderResult::OutputFull => continue,
+                }
+            }
+            if last {
+                break;
+            }
+        }
+        out.flush().map_err(err)?;
+    }
+    Ok((tmp, total))
+}
 #[derive(Clone)]
 pub(super) struct Delimiter {
     pub(super) text: String,
@@ -25,17 +190,11 @@ impl Delimiter {
     pub(super) fn simple(&self) -> bool {
         !self.spaces && self.raw.len() == 1
     }
-    pub(super) fn resolve(bytes: &[u8], format: &Format) -> Result<(Self, bool)> {
-        if bytes.contains(&0) {
-            return Err(
-                "El archivo parece binario o UTF-16. Usa CSV en UTF-8 o Windows-1252.".into(),
-            );
-        }
-        let latin = match format.encoding.as_deref() {
-            Some("Windows-1252") => true,
-            Some("UTF-8") => false,
-            _ => std::str::from_utf8(bytes).is_err_and(|e| e.error_len().is_some()),
-        };
+    pub(super) fn resolve(
+        bytes: &[u8],
+        format: &Format,
+        encoding: Encoding,
+    ) -> Result<Self> {
         let (text, spaces) = match format.separator.as_deref() {
             None => detect(bytes),
             Some(s) => (s.to_string(), format.collapse_spaces),
@@ -46,7 +205,7 @@ impl Delimiter {
         if spaces && text != " " {
             return Err("Solo se pueden agrupar espacios con el separador de espacio.".into());
         }
-        let raw = if latin {
+        let raw = if encoding.is_latin() {
             let (encoded, _, failed) = WINDOWS_1252.encode(&text);
             if failed {
                 return Err("El separador no se puede representar en Windows-1252.".into());
@@ -55,14 +214,14 @@ impl Delimiter {
         } else {
             text.as_bytes().to_vec()
         };
-        Ok((Self::from_raw(text, raw, spaces), latin))
+        Ok(Self::from_raw(text, raw, spaces))
     }
 
-    pub(super) fn format(&self, latin: bool, no_header: bool) -> Format {
+    pub(super) fn format(&self, encoding: Encoding, no_header: bool) -> Format {
         Format {
             separator: Some(self.text.clone()),
             collapse_spaces: self.spaces,
-            encoding: Some(if latin { "Windows-1252" } else { "UTF-8" }.into()),
+            encoding: Some(encoding.label().into()),
             no_header,
         }
     }

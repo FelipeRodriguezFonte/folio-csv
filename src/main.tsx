@@ -41,6 +41,7 @@ import {
 } from 'lucide-react'
 import {
   clean,
+  newRule,
   request,
   sizeText,
   n,
@@ -54,11 +55,13 @@ import {
   hasFilters,
   keyFor,
   ops,
+  type ColumnStats,
   type Doc,
   type Format,
   type Info,
   type Status,
   type Sort,
+  type SaveOptions,
   type View,
   type Query,
   type QueryTiming,
@@ -72,6 +75,7 @@ import {
   SaveDialog,
   Shortcuts,
   SortDialog,
+  StatsDialog,
   ColIcon,
 } from './controls'
 import { ImportDialog } from './ImportDialog'
@@ -101,6 +105,7 @@ function App() {
   const [modal, setModal] = useState<Modal | null>(null)
   const [previewPath, setPreviewPath] = useState<string | null>(null)
   const [structure, setStructure] = useState<StructureAction | null>(null)
+  const [columnStats, setColumnStats] = useState<ColumnStats | null>(null)
   const [viewIndex, setViewIndex] = useState(0)
   const [filterColumn, setFilterColumn] = useState<number>()
   const [drag, setDrag] = useState(false)
@@ -136,6 +141,7 @@ function App() {
   function switchTo(d: Doc) {
     setPreviewPath(null)
     setStructure(null)
+    setColumnStats(null)
     setActive(d.id)
     setSearch(d.query.search)
     setPendingSearch(false)
@@ -515,22 +521,41 @@ function App() {
       error(e)
     }
   }
-  async function save(filtered: boolean) {
+  async function save(options: SaveOptions) {
     if (!doc || busy) return
-    const { id, info } = doc
+    const { id, info, hidden } = doc
+    const { filtered, bom, onlyVisible } = options
     const ticket = startTask(id, 'Guardando', filtered ? info.status.count : info.status.total)
     try {
       const name =
         info.name.replace(/\.[^.]*$/, '') +
         (filtered ? '-vista' : '-copia') +
         (info.format.separator === '\t' ? '.tsv' : '.csv')
-      const path = await invoke<string | null>('export', { id, name, filtered })
+      const columns =
+        onlyVisible && hidden.length > 0
+          ? info.columns.map((_, i) => i).filter((i) => !hidden.includes(i))
+          : null
+      const path = await invoke<string | null>('export', { id, name, filtered, bom, columns })
       if (path) {
-        if (!filtered || info.status.total === info.status.count) patch(id, { saved: info.status.revision })
+        if ((!filtered || info.status.total === info.status.count) && !columns)
+          patch(id, { saved: info.status.revision })
         notify({ message: 'Copia guardada en ' + path })
       }
     } catch (e) {
       if (!String(e).includes('cancelada')) error(e)
+    } finally {
+      finishTask(id, ticket)
+    }
+  }
+  async function inspectColumn(column: number) {
+    if (!doc || busy) return
+    const { id, info } = doc
+    const ticket = startTask(id, 'Calculando estadísticas', info.status.total)
+    try {
+      const result = await request<ColumnStats>('stats', { id, column })
+      if (job.current[id] === ticket && activeRef.current === id) setColumnStats(result)
+    } catch (e) {
+      if (job.current[id] === ticket && !String(e).includes('cancelada')) error(e)
     } finally {
       finishTask(id, ticket)
     }
@@ -552,7 +577,7 @@ function App() {
   }
   const keyHandler = useRef<(e: KeyboardEvent) => void>(() => {})
   keyHandler.current = (e: KeyboardEvent) => {
-    if (confirm || modal || structure || previewPath) return
+    if (confirm || modal || structure || previewPath || columnStats) return
     if (e.key === 'Escape') {
       setMenu(null)
       return
@@ -805,7 +830,10 @@ function App() {
                       <SlidersHorizontal />
                       Opciones de lectura
                     </button>
-                    <button disabled={busy} onClick={() => save(true)}>
+                    <button
+                      disabled={busy}
+                      onClick={() => save({ filtered: true, bom: false, onlyVisible: false })}
+                    >
                       <FileDown />
                       Exportar vista en CSV
                     </button>
@@ -1070,6 +1098,7 @@ function App() {
                 setFilterColumn(column)
                 setModal('filters')
               }}
+              stats={(column) => void inspectColumn(column)}
               clear={() => apply(clean(), null)}
             />
             <div className="statusbar">
@@ -1199,8 +1228,26 @@ function App() {
               count={n(status.count)}
               total={n(status.total)}
               hasView={hasView}
+              hiddenCount={doc.hidden.length}
+              totalColumns={info.columns.length}
               close={close}
               apply={save}
+            />
+          )}
+          {columnStats && info.columns[columnStats.column] && (
+            <StatsDialog
+              column={info.columns[columnStats.column]}
+              stats={columnStats}
+              close={() => setColumnStats(null)}
+              filterValue={(value) =>
+                apply({
+                  ...doc.query,
+                  groups: [
+                    ...doc.query.groups,
+                    { mode: 'all', rules: [newRule(columnStats.column, 'eq', value)] },
+                  ],
+                })
+              }
             />
           )}
           {modal === 'format' && (

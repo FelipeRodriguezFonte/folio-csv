@@ -823,3 +823,126 @@ fn parallel_index_resumes_after_stray_quote_and_preserves_crlf_and_multibyte_off
         .unwrap();
     assert_eq!(s.count, 10);
 }
+
+#[test]
+fn save_with_bom_and_visible_columns_subset_and_validation() {
+    use folio_csv::engine::SaveOptions;
+    let (_f, d) = open(b"id;ciudad;importe\n1;Madrid;10,5\n2;Vigo;20\n", Format::default());
+    d.structure(AddColumn {
+        at: 1,
+        name: "extra".into(),
+        initial: "ok".into(),
+    })
+    .unwrap();
+    d.query(
+        q(r#"{"groups":[{"rules":[{"column":2,"op":"eq","value":"Vigo"}]}]}"#),
+        None,
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    // Invalid column subsets must error cleanly.
+    assert!(d
+        .save_with(
+            &dir.path().join("bad1.csv"),
+            SaveOptions {
+                columns: Some(vec![]),
+                ..Default::default()
+            }
+        )
+        .is_err());
+    assert!(d
+        .save_with(
+            &dir.path().join("bad2.csv"),
+            SaveOptions {
+                columns: Some(vec![0, 99]),
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+    let out = dir.path().join("excel.csv");
+    assert_eq!(
+        d.save_with(
+            &out,
+            SaveOptions {
+                filtered: true,
+                bom: true,
+                columns: Some(vec![3, 1]),
+            }
+        )
+        .unwrap(),
+        1
+    );
+    let raw = std::fs::read(&out).unwrap();
+    assert!(raw.starts_with(b"\xef\xbb\xbf"));
+    assert_eq!(&raw[3..], b"importe;extra\n20;ok\n");
+}
+
+#[test]
+fn column_stats_covers_numeric_filtered_edited_projected_and_unique_cap() {
+    let (_f, d) = open(
+        b"city;amount\nMadrid;10,5\nVigo;20\nMadrid;\nBilbao;abc\nVigo;29,5\n",
+        Format::default(),
+    );
+    let st = d.stats(1).unwrap();
+    assert_eq!(st.total, 5);
+    assert!(!st.filtered);
+    assert_eq!(st.non_empty, 4);
+    assert_eq!(st.empty, 1);
+    assert_eq!(st.numeric_count, 3);
+    assert!((st.sum.unwrap() - 60.0).abs() < 1e-9);
+    assert!((st.avg.unwrap() - 20.0).abs() < 1e-9);
+    assert_eq!(st.min, Some(10.5));
+    assert_eq!(st.max, Some(29.5));
+
+    let cities = d.stats(0).unwrap();
+    assert_eq!(cities.unique, 3);
+    assert!(!cities.unique_capped);
+    assert_eq!(
+        cities.top,
+        vec![
+            ("Madrid".into(), 2),
+            ("Vigo".into(), 2),
+            ("Bilbao".into(), 1),
+        ]
+    );
+
+    // Filtered stats reflect active view only.
+    d.query(
+        q(r#"{"groups":[{"rules":[{"column":0,"op":"eq","value":"Vigo"}]}]}"#),
+        None,
+    )
+    .unwrap();
+    let f_st = d.stats(1).unwrap();
+    assert!(f_st.filtered);
+    assert_eq!(f_st.total, 2);
+    assert!((f_st.sum.unwrap() - 49.5).abs() < 1e-9);
+
+    // Added uniform column fast-path and after overriding one cell.
+    d.query(Query::default(), None).unwrap();
+    d.structure(AddColumn {
+        at: 2,
+        name: "flag".into(),
+        initial: "SI".into(),
+    })
+    .unwrap();
+    let uniform = d.stats(2).unwrap();
+    assert_eq!(uniform.unique, 1);
+    assert_eq!(uniform.top, vec![("SI".into(), 5)]);
+    d.edit(0, 2, "NO".into()).unwrap();
+    let mixed = d.stats(2).unwrap();
+    assert_eq!(mixed.unique, 2);
+    assert_eq!(mixed.top, vec![("SI".into(), 4), ("NO".into(), 1)]);
+
+    // Exceeding 100,000 unique values sets unique_capped honestly and omits top.
+    let mut big = String::from("id;val\n");
+    for i in 0..100_005u32 {
+        big.push_str(&format!("ID-{i};{i}\n"));
+    }
+    let (_g, big_doc) = open(big.as_bytes(), Format::default());
+    let capped = big_doc.stats(0).unwrap();
+    assert_eq!(capped.total, 100_005);
+    assert!(capped.unique_capped);
+    assert_eq!(capped.unique, 100_000);
+    assert!(capped.top.is_empty());
+}

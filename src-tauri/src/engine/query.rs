@@ -349,7 +349,7 @@ impl Projection {
 
 impl Scan<'_> {
     fn reader(&self) -> Result<Reader> {
-        let raw = source(&self.doc.path, &self.doc.sample)?;
+        let raw = source(&self.doc.path, &self.doc.sample, &self.doc.backing)?;
         let (input, capacity): (Box<dyn Source>, usize) =
             if self.candidates.is_some_and(|c| c.positions.is_some()) {
                 // When matches are spread a few pages apart, group more

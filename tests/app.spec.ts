@@ -478,3 +478,42 @@ test('la vista previa muestra todos los avisos aplicables a la vez', async ({ pa
   await expect(dialog.locator('.readwarning').nth(1)).toContainText('128 KiB')
   await dialog.getByRole('button', { name: 'Cancelar' }).click()
 })
+
+test('estadísticas de columna, filtro desde top, opciones de guardado y Enter en vista previa', async ({
+  page,
+}) => {
+  await page.getByRole('button', { name: 'Importe', exact: true }).click()
+  await page.getByRole('button', { name: 'Estadísticas de columna' }).click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog).toContainText('24.850 filas')
+  await expect(dialog).toContainText('Suma')
+  await expect(dialog).toContainText('Media')
+  await dialog.getByRole('button', { name: 'Listo', exact: true }).click()
+
+  await page.getByRole('button', { name: 'Ciudad', exact: true }).click()
+  await page.getByRole('button', { name: 'Estadísticas de columna' }).click()
+  await expect(dialog).toContainText('Valores más frecuentes')
+  const firstTop = dialog.locator('.toprow').first()
+  const city = await firstTop.locator('.ellipsis').innerText()
+  await firstTop.click()
+  await expect(page.locator('.resultcount')).toContainText('de 24.850')
+  await expect(page.locator('.tr').first()).toContainText(city)
+
+  await page.getByTitle('Columnas', { exact: true }).click()
+  await page.locator('.columns').getByText('Cliente', { exact: true }).click()
+  await page.getByTitle('Columnas', { exact: true }).click()
+  await page.getByRole('button', { name: 'Guardar como' }).click()
+  await expect(dialog).toContainText('Añadir BOM UTF-8')
+  await expect(dialog).toContainText('Exportar solo las columnas visibles (7 de 8)')
+  await dialog.getByRole('button', { name: 'Cancelar' }).click()
+
+  writeFileSync(delimited, 'a%%b\n1%%2\n3%%4\n')
+  await page.getByRole('button', { name: 'Abrir con vista previa' }).click()
+  await dialog.getByLabel('Separador', { exact: true }).selectOption('custom')
+  const literal = dialog.getByLabel('Separador personalizado')
+  await literal.fill('%%')
+  await expect(dialog.locator('.widthtag')).toHaveText('2 columnas')
+  await literal.press('Enter')
+  await expect(page.locator('.resultcount')).toHaveText('2 filas')
+  await expect(page.locator('.separator-info')).toContainText('Personalizado (%%)')
+})

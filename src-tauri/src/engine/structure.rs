@@ -51,6 +51,9 @@ impl Layout {
             .filter(|s| s.key >= self.base_width)
             .map(|s| s.initial.as_bytes())
     }
+    pub(super) fn has_inserted_override(&self, key: usize) -> bool {
+        self.inserted.values().any(|row| row.contains_key(&key))
+    }
     pub(super) fn metadata(&self) -> Vec<Column> {
         self.columns.iter().map(|s| s.column.clone()).collect()
     }

@@ -1,5 +1,5 @@
 use crate::{
-    engine::{Document, Format, Result, Sort, Structure},
+    engine::{Document, Format, Result, SaveOptions, Sort, Structure},
     filter::Query,
 };
 use serde::Deserialize;
@@ -81,6 +81,10 @@ pub enum Action {
         id: u32,
         column: usize,
     },
+    Stats {
+        id: u32,
+        column: usize,
+    },
     Query {
         id: u32,
         query: Query,
@@ -109,7 +113,7 @@ impl Workspace {
             .values()
             .any(|d| d.status().changes > 0)
     }
-    pub fn save(&self, id: u32, path: &Path, filtered: bool) -> Result<u64> {
+    pub fn save(&self, id: u32, path: &Path, options: SaveOptions) -> Result<u64> {
         if let Ok(p) = path.canonicalize() {
             if self
                 .docs
@@ -121,7 +125,7 @@ impl Workspace {
                 return Err("Selecciona un destino distinto de los archivos abiertos.".into());
             }
         }
-        self.get(id)?.save(path, filtered)
+        self.get(id)?.save_with(path, options)
     }
     pub fn dispatch(&self, request: Action) -> Result<Value> {
         Ok(match request {
@@ -193,6 +197,7 @@ impl Workspace {
                 Value::Null
             }
             Action::Suggestions { id, column } => json!(self.get(id)?.suggestions(column)?),
+            Action::Stats { id, column } => json!(self.get(id)?.stats(column)?),
             Action::Query { id, query, sort } => json!(self.get(id)?.query(query, sort)?),
         })
     }

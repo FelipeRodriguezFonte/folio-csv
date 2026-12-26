@@ -16,11 +16,11 @@ Folio se ejecuta desde una carpeta del usuario sin instalar servicios ni solicit
 ## Primeros pasos
 
 1. Abre el ejemplo de 24.850 pedidos o arrastra uno o varios archivos a la ventana. También puedes pulsar **Abrir archivo**.
-2. En la barra inferior puedes cambiar el separador, la codificación y el uso de la primera fila como cabecera. La detección automática examina el separador y distingue entre UTF-8 y Windows-1252.
-3. Usa el buscador para localizar una cadena en cualquier columna. **Filtros** permite combinar grupos mediante **Y** u **O**. La búsqueda se aplica junto con las reglas. Cada cabecera ofrece ordenación, filtro y ocultación. Arrastra el borde derecho para ajustar el ancho.
+2. En la barra inferior puedes cambiar el separador, la codificación y el uso de la primera fila como cabecera. La detección automática examina el separador y distingue entre UTF-8, Windows-1252, UTF-16LE y UTF-16BE.
+3. Usa el buscador para localizar una cadena en cualquier columna. **Filtros** permite combinar grupos mediante **Y** u **O**. La búsqueda se aplica junto con las reglas. Cada cabecera ofrece ordenación, filtro, **estadísticas rápidas de columna** (conteo, vacías, valores únicos, suma/media/mín/máx y top 5 con filtro en un clic) y ocultación. Arrastra el borde derecho para ajustar el ancho.
 4. Abre **Guardar vista** para recordar la búsqueda, los grupos y el orden en este equipo. Las vistas se asocian a la ruta y las cabeceras. El programa guarda los criterios de esas vistas y las preferencias en el almacenamiento local de la aplicación.
 5. Haz doble clic o pulsa Intro para editar. Confirma con Intro, añade un salto de línea con Mayús + Intro o cancela con Esc. Una esquina ámbar identifica las celdas que han cambiado. Las ediciones se mantienen en memoria hasta guardar una copia.
-6. **Guardar como** permite guardar el archivo completo en su orden original o exportar los resultados en el orden de la vista. Se incluyen las columnas ocultas. La aplicación conserva el separador y escribe en UTF-8. El entrecomillado y los finales de línea pueden cambiar. Elige un destino distinto del original.
+6. **Guardar como** permite guardar el archivo completo en su orden original o exportar los resultados en el orden de la vista, añadir **BOM UTF-8** para abrirlo sin problemas en Excel en Windows y elegir si exportar **solo las columnas visibles**. La aplicación conserva el separador y escribe en UTF-8. El entrecomillado y los finales de línea pueden cambiar. Elige un destino distinto del original.
 7. Si la barra lateral está oculta, usa el icono del panel en la parte superior para acceder a las vistas, al tema oscuro y a los atajos.
 
 ## Separadores y vista previa
@@ -58,7 +58,7 @@ Para encontrar los pedidos de Madrid o Vigo con importe entre 500 y 1200 que sig
 - En el primer grupo selecciona **Todas las condiciones (Y)**. Usa `Ciudad → es uno de → Madrid|Vigo` e `Importe → está entre → 500 y 1200`.
 - En el segundo grupo selecciona **Alguna condición (O)**. Usa `Estado → es igual a → Pendiente` y `Estado → es igual a → En tránsito`.
 
-Los rangos incluyen ambos límites. Los operadores de comparación interpretan números decimales con punto o coma, sin separadores de miles, y fechas en formato ISO (`2026-04-15`) o `DD/MM/AAAA` (`15/04/2026`). Las fechas con hora admiten segundos y zona. La igualdad compara el texto literal. También hay operadores de prefijo, sufijo, vacío, exclusión y expresiones regulares de Rust. En las listas, **Elegir** sugiere hasta 100 valores a partir de las primeras 2048 filas. Puedes escribir otros valores separados por `|`.
+Los rangos incluyen ambos límites. Los operadores de comparación interpretan números decimales con punto o coma, sin separadores de miles, y fechas en formato ISO (`2026-04-15`) o `DD/MM/AAAA` (`15/04/2026`). Las fechas con hora admiten segundos y zona. La igualdad compara el texto literal. También hay operadores de prefijo, sufijo, vacío, exclusión y expresiones regulares de Rust. En las listas (`es uno de` / `no es uno de`), **Elegir** sugiere hasta 100 valores a partir de las primeras 2048 filas; puedes separar valores con `|` (se recortan espacios alrededor del separador y `\|` representa un `|` literal).
 
 ### Tiempo de consulta
 

@@ -42,6 +42,46 @@ export type Mode = 'all' | 'any'
 export type Group = { mode: Mode; rules: Rule[] }
 export type Query = { search: string; caseSensitive: boolean; groups: Group[]; mode: Mode }
 export type Sort = { column: number; desc: boolean }
+export type SaveOptions = { filtered: boolean; bom: boolean; onlyVisible: boolean }
+export type ColumnStats = {
+  column: number
+  total: number
+  filtered: boolean
+  nonEmpty: number
+  empty: number
+  unique: number
+  uniqueCapped: boolean
+  numericCount: number
+  sum: number | null
+  avg: number | null
+  min: number | null
+  max: number | null
+  top: [string, number][]
+}
+export function splitList(input: string): string[] {
+  const items: string[] = []
+  let current = ''
+  let escaped = false
+  for (const c of input) {
+    if (escaped) {
+      current += c === '|' || c === '\\' ? c : '\\' + c
+      escaped = false
+    } else if (c === '\\') {
+      escaped = true
+    } else if (c === '|') {
+      items.push(current.trim())
+      current = ''
+    } else {
+      current += c
+    }
+  }
+  if (escaped) current += '\\'
+  items.push(current.trim())
+  return items.filter(Boolean)
+}
+export function joinList(values: string[]): string {
+  return values.map((v) => v.replaceAll('\\', '\\\\').replaceAll('|', '\\|')).join('|')
+}
 export type View = { name: string; query: Query; sort: Sort | null }
 export type QueryTiming = {
   label: 'Filtro' | 'Filtro y orden' | 'Orden'

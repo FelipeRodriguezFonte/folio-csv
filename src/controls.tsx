@@ -13,19 +13,26 @@ import {
   Bookmark,
   ArrowDownToLine,
   ArrowDownUp,
+  BarChart3,
+  AlertTriangle,
 } from 'lucide-react'
 import {
   type Column,
+  type ColumnStats,
   type Query,
   type Rule,
   type Mode,
   type Sort,
+  type SaveOptions,
   type Prefs,
   request,
   ops,
   newRule,
   clean,
   mod,
+  n,
+  splitList,
+  joinList,
 } from './model'
 
 export function Dialog({
@@ -194,7 +201,7 @@ export function Filters({
                 const groupKey = i + '-' + j,
                   list = ['in', 'notIn'].includes(r.op),
                   suggested = samples[r.column] ?? []
-                const selected = r.value.split('|').filter(Boolean)
+                const selected = splitList(r.value)
                 const noValue = ['empty', 'notEmpty'].includes(r.op),
                   range = r.op === 'between'
                 const placeholder = ['in', 'notIn'].includes(r.op)
@@ -288,10 +295,11 @@ export function Filters({
                               className={'chip' + (selected.includes(value) ? ' picked' : '')}
                               onClick={() =>
                                 patch({
-                                  value: (selected.includes(value)
-                                    ? selected.filter((v) => v !== value)
-                                    : [...selected, value]
-                                  ).join('|'),
+                                  value: joinList(
+                                    selected.includes(value)
+                                      ? selected.filter((v) => v !== value)
+                                      : [...selected, value],
+                                  ),
                                 })
                               }
                             >
@@ -346,8 +354,8 @@ export function Filters({
             </div>
           )}
           <div className="hint">
-            Usa | para separar valores de una lista. Los rangos incluyen ambos límites. Para fechas, usa
-            AAAA-MM-DD o DD/MM/AAAA.
+            Usa | para separar valores de una lista (usa \| para un | literal). Los rangos incluyen ambos
+            límites. Para fechas, usa AAAA-MM-DD o DD/MM/AAAA.
           </div>
         </div>
         <footer>
@@ -574,16 +582,22 @@ export function SaveDialog({
   count,
   total,
   hasView,
+  hiddenCount,
+  totalColumns,
   apply,
   close,
 }: {
   count: string
   total: string
   hasView: boolean
-  apply: (filtered: boolean) => void
+  hiddenCount: number
+  totalColumns: number
+  apply: (options: SaveOptions) => void
   close: () => void
 }) {
   const [filtered, set] = useState(hasView)
+  const [bom, setBom] = useState(false)
+  const [onlyVisible, setOnlyVisible] = useState(false)
   return (
     <Dialog title="Guardar una copia" icon={<ArrowDownToLine />} close={close}>
       <div className="modalcontent formstack">
@@ -595,9 +609,18 @@ export function SaveDialog({
           <input type="radio" name="save" checked={filtered} onChange={() => set(true)} />
           Vista actual · {count} filas en el orden visible
         </label>
+        <label className="check">
+          <input type="checkbox" checked={bom} onChange={(e) => setBom(e.target.checked)} />
+          Añadir BOM UTF-8 (recomendado para abrir en Excel)
+        </label>
+        {hiddenCount > 0 && (
+          <label className="check">
+            <input type="checkbox" checked={onlyVisible} onChange={(e) => setOnlyVisible(e.target.checked)} />
+            Exportar solo las columnas visibles ({totalColumns - hiddenCount} de {totalColumns})
+          </label>
+        )}
         <div className="hint">
-          La copia incluye las ediciones y todas las columnas, también las ocultas. Se conserva el separador y
-          se escribe en UTF-8. El original permanece intacto.
+          La copia incluye las ediciones y conserva el separador en UTF-8. El original permanece intacto.
         </div>
       </div>
       <footer>
@@ -608,10 +631,124 @@ export function SaveDialog({
           className="btn primary"
           onClick={() => {
             close()
-            apply(filtered)
+            apply({ filtered, bom, onlyVisible })
           }}
         >
           Elegir destino…
+        </button>
+      </footer>
+    </Dialog>
+  )
+}
+
+const decimalFmt = new Intl.NumberFormat('es-ES', { maximumFractionDigits: 4 })
+const pctFmt = new Intl.NumberFormat('es-ES', { maximumFractionDigits: 1 })
+const dec = (v: number | null) => (v === null ? '—' : decimalFmt.format(v))
+
+export function StatsDialog({
+  column,
+  stats,
+  filterValue,
+  close,
+}: {
+  column: Column
+  stats: ColumnStats
+  filterValue: (value: string) => void
+  close: () => void
+}) {
+  const filledPct = stats.total ? (stats.nonEmpty / stats.total) * 100 : 0
+  const maxTop = stats.top[0]?.[1] ?? 1
+  return (
+    <Dialog wide title={'Estadísticas · ' + column.name} icon={<BarChart3 />} close={close}>
+      <div className="modalcontent formstack statsbody">
+        <div className="hint">
+          {stats.filtered ? 'Calculado sobre la vista filtrada' : 'Calculado sobre el archivo completo'} ·{' '}
+          {n(stats.total)} {stats.total === 1 ? 'fila' : 'filas'}
+        </div>
+        <div className="statsgrid">
+          <div className="statcard">
+            <span>Con valor</span>
+            <b>{n(stats.nonEmpty)}</b>
+            <small>{pctFmt.format(filledPct)} %</small>
+          </div>
+          <div className="statcard">
+            <span>Vacías</span>
+            <b>{n(stats.empty)}</b>
+            <small>{pctFmt.format(stats.total ? 100 - filledPct : 0)} %</small>
+          </div>
+          <div className="statcard">
+            <span>Valores únicos</span>
+            <b>{(stats.uniqueCapped ? '≥ ' : '') + n(stats.unique)}</b>
+            <small>{stats.uniqueCapped ? 'Límite de conteo alcanzado' : 'Conteo exacto'}</small>
+          </div>
+          {stats.numericCount > 0 && (
+            <div className="statcard">
+              <span>Numéricos</span>
+              <b>{n(stats.numericCount)}</b>
+              <small>
+                {stats.numericCount === stats.nonEmpty
+                  ? 'Todos los valores'
+                  : pctFmt.format((stats.numericCount / Math.max(1, stats.nonEmpty)) * 100) +
+                    ' % de rellenas'}
+              </small>
+            </div>
+          )}
+        </div>
+        {stats.numericCount > 0 && (
+          <div className="statsgrid">
+            <div className="statcard">
+              <span>Suma</span>
+              <b>{dec(stats.sum)}</b>
+            </div>
+            <div className="statcard">
+              <span>Media</span>
+              <b>{dec(stats.avg)}</b>
+            </div>
+            <div className="statcard">
+              <span>Mínimo</span>
+              <b>{dec(stats.min)}</b>
+            </div>
+            <div className="statcard">
+              <span>Máximo</span>
+              <b>{dec(stats.max)}</b>
+            </div>
+          </div>
+        )}
+        {stats.uniqueCapped ? (
+          <div className="readwarning">
+            <AlertTriangle />
+            Hay más de {n(stats.unique)} valores distintos; se omiten los valores más frecuentes para acotar
+            la memoria.
+          </div>
+        ) : (
+          stats.top.length > 0 && (
+            <div className="topvalues">
+              <div className="pophead">Valores más frecuentes</div>
+              {stats.top.map(([value, count]) => (
+                <button
+                  key={value}
+                  type="button"
+                  className="toprow"
+                  title={'Filtrar por «' + value + '»'}
+                  onClick={() => {
+                    close()
+                    filterValue(value)
+                  }}
+                >
+                  <span className="ellipsis">{value}</span>
+                  <span className="topbar">
+                    <i style={{ width: Math.max(4, Math.round((count / maxTop) * 100)) + '%' }} />
+                  </span>
+                  <b>{n(count)}</b>
+                </button>
+              ))}
+            </div>
+          )
+        )}
+      </div>
+      <footer>
+        <button className="btn primary" onClick={close}>
+          Listo
         </button>
       </footer>
     </Dialog>

@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use folio_csv::{
-    engine::Result,
+    engine::{Result, SaveOptions},
     workspace::{Action, Workspace},
 };
 use std::{path::PathBuf, sync::Arc};
@@ -45,6 +45,8 @@ async fn export(
     id: u32,
     name: String,
     filtered: bool,
+    bom: Option<bool>,
+    columns: Option<Vec<usize>>,
     state: State<'_, Arc<Workspace>>,
 ) -> Result<Option<PathBuf>> {
     let ws = state.inner().clone();
@@ -55,8 +57,13 @@ async fn export(
         .await;
     if let Some(file) = dest {
         let path = file.path().to_owned();
+        let options = SaveOptions {
+            filtered,
+            bom: bom.unwrap_or(false),
+            columns,
+        };
         return tauri::async_runtime::spawn_blocking(move || {
-            ws.save(id, &path, filtered)?;
+            ws.save(id, &path, options)?;
             Ok(Some(path))
         })
         .await

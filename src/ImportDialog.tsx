@@ -70,190 +70,195 @@ export function ImportDialog({
       icon={<FileSpreadsheet />}
       close={close}
     >
-      <div className="modalcontent formstack importsettings">
-        <div className={'readoptions' + (custom ? ' custom' : '')}>
-          <label>
-            Separador
-            <select
-              data-initial
-              aria-label="Separador"
-              value={value}
-              onChange={(e) => choose(e.target.value)}
-            >
-              <option value="">Detectar automáticamente</option>
-              {Object.keys(formats).map((v) => (
-                <option key={v} value={v}>
-                  {separatorLabel({ ...f, separator: v, collapseSpaces: false })}
-                </option>
-              ))}
-              <option value="spaces">Uno o más espacios</option>
-              <option value="custom">Personalizado…</option>
-            </select>
-          </label>
-          {custom && (
+      <form
+        onSubmit={(e) => {
+          e.preventDefault()
+          if (!preview || invalid) return
+          apply(preview.format)
+          close()
+        }}
+      >
+        <div className="modalcontent formstack importsettings">
+          <div className={'readoptions' + (custom ? ' custom' : '')}>
             <label>
-              Separador personalizado
-              <input
-                autoFocus
-                value={literal}
-                placeholder="Ej. &lt;|&gt; o %%"
-                spellCheck={false}
-                onChange={(e) => {
-                  setLiteral(e.target.value)
-                  set({ ...f, separator: e.target.value })
-                }}
-              />
+              Separador
+              <select
+                data-initial
+                aria-label="Separador"
+                value={value}
+                onChange={(e) => choose(e.target.value)}
+              >
+                <option value="">Detectar automáticamente</option>
+                {Object.keys(formats).map((v) => (
+                  <option key={v} value={v}>
+                    {separatorLabel({ ...f, separator: v, collapseSpaces: false })}
+                  </option>
+                ))}
+                <option value="spaces">Uno o más espacios</option>
+                <option value="custom">Personalizado…</option>
+              </select>
             </label>
-          )}
-          <label>
-            Codificación
-            <select
-              value={f.encoding ?? ''}
-              onChange={(e) => set({ ...f, encoding: e.target.value || null })}
-            >
-              <option value="">Detectar automáticamente</option>
-              <option>UTF-8</option>
-              <option>Windows-1252</option>
-            </select>
-          </label>
-        </div>
-        <label className="check">
-          <input
-            type="checkbox"
-            checked={!f.noHeader}
-            onChange={(e) => set({ ...f, noHeader: !e.target.checked })}
-          />
-          Usar la primera fila como cabecera
-        </label>
-        <section
-          className="previewarea"
-          aria-label="Vista previa del archivo"
-          aria-busy={!invalid && !error && !preview}
-        >
-          <div className="previewtitle">
-            <Table2 />
-            <b>Vista previa</b>
-            <span className="ellipsis" title={name}>
-              {name}
-            </span>
-            {preview && (
-              <span className="widthtag">
-                {n(preview.width)} {preview.width === 1 ? 'columna' : 'columnas'}
-              </span>
+            {custom && (
+              <label>
+                Separador personalizado
+                <input
+                  autoFocus
+                  value={literal}
+                  placeholder="Ej. &lt;|&gt; o %%"
+                  spellCheck={false}
+                  onChange={(e) => {
+                    setLiteral(e.target.value)
+                    set({ ...f, separator: e.target.value })
+                  }}
+                />
+              </label>
             )}
+            <label>
+              Codificación
+              <select
+                value={f.encoding ?? ''}
+                onChange={(e) => set({ ...f, encoding: e.target.value || null })}
+              >
+                <option value="">Detectar automáticamente</option>
+                <option>UTF-8</option>
+                <option>Windows-1252</option>
+                <option>UTF-16LE</option>
+                <option>UTF-16BE</option>
+              </select>
+            </label>
           </div>
-          {preview ? (
-            <>
-              <div className="previewscroll" tabIndex={0}>
-                {preview.columns.length > 0 && (
-                  <table aria-label="Vista previa">
-                    <thead>
-                      <tr>
-                        <th scope="col">#</th>
-                        {preview.columns.map((c, i) => (
-                          <th scope="col" key={i} title={c}>
-                            {c}
-                          </th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {preview.rows.map((row, i) => (
-                        <tr key={i}>
-                          <th scope="row">{i + 1}</th>
-                          {preview.columns.map((_, j) => (
-                            <td key={j} title={row[j]}>
-                              {row[j] ?? ''}
-                            </td>
-                          ))}
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                )}
-                {!preview.rows.length && (
-                  <div className="previewmessage">
-                    {preview.incomplete
-                      ? 'La primera fila supera el tamaño de la muestra.'
-                      : 'Sin filas de datos en la muestra.'}
-                  </div>
-                )}
-              </div>
-              <div className="previewsummary" role="status">
-                <span className="ellipsis" title={separatorLabel(preview.format)}>
-                  {!f.separator && 'Detectado · '}
-                  {separatorLabel(preview.format)}
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={!f.noHeader}
+              onChange={(e) => set({ ...f, noHeader: !e.target.checked })}
+            />
+            Usar la primera fila como cabecera
+          </label>
+          <section
+            className="previewarea"
+            aria-label="Vista previa del archivo"
+            aria-busy={!invalid && !error && !preview}
+          >
+            <div className="previewtitle">
+              <Table2 />
+              <b>Vista previa</b>
+              <span className="ellipsis" title={name}>
+                {name}
+              </span>
+              {preview && (
+                <span className="widthtag">
+                  {n(preview.width)} {preview.width === 1 ? 'columna' : 'columnas'}
                 </span>
-                <span>{preview.format.encoding}</span>
-                <span>
-                  {preview.width > preview.columns.length
-                    ? 'Primeras ' + preview.columns.length + ' columnas'
-                    : 'Muestra de ' + preview.rows.length + (preview.rows.length === 1 ? ' fila' : ' filas')}
-                </span>
-              </div>
-            </>
-          ) : (
-            <div
-              className="previewmessage"
-              style={{
-                minHeight: 'min(' + (73 + 34 * lastRows) + 'px, clamp(158px, calc(30vh + 38px), 287px))',
-              }}
-              role={error ? 'alert' : 'status'}
-            >
-              {invalid ? (
-                'Escribe uno o varios caracteres para ver el resultado.'
-              ) : error ? (
-                <>
-                  <AlertTriangle />
-                  {error}
-                </>
-              ) : (
-                <>
-                  <LoaderCircle className="spin" />
-                  Leyendo la muestra…
-                </>
               )}
             </div>
-          )}
-        </section>
-        {preview &&
-          [
-            preview.width === 1 &&
-              'Solo se ha encontrado una columna. Prueba otro separador si esperabas varias.',
-            preview.uneven &&
-              'Hay filas con distinto número de campos. Comprueba el separador y las comillas.',
-            preview.incomplete &&
-              'La muestra de 128 KiB termina en un registro incompleto. Puedes abrir el archivo para leerlo entero.',
-          ]
-            .filter((msg): msg is string => Boolean(msg))
-            .map((msg) => (
-              <div className="readwarning" key={msg}>
-                <AlertTriangle />
-                {msg}
+            {preview ? (
+              <>
+                <div className="previewscroll" tabIndex={0}>
+                  {preview.columns.length > 0 && (
+                    <table aria-label="Vista previa">
+                      <thead>
+                        <tr>
+                          <th scope="col">#</th>
+                          {preview.columns.map((c, i) => (
+                            <th scope="col" key={i} title={c}>
+                              {c}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {preview.rows.map((row, i) => (
+                          <tr key={i}>
+                            <th scope="row">{i + 1}</th>
+                            {preview.columns.map((_, j) => (
+                              <td key={j} title={row[j]}>
+                                {row[j] ?? ''}
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                  {!preview.rows.length && (
+                    <div className="previewmessage">
+                      {preview.incomplete
+                        ? 'La primera fila supera el tamaño de la muestra.'
+                        : 'Sin filas de datos en la muestra.'}
+                    </div>
+                  )}
+                </div>
+                <div className="previewsummary" role="status">
+                  <span className="ellipsis" title={separatorLabel(preview.format)}>
+                    {!f.separator && 'Detectado · '}
+                    {separatorLabel(preview.format)}
+                  </span>
+                  <span>{preview.format.encoding}</span>
+                  <span>
+                    {preview.width > preview.columns.length
+                      ? 'Primeras ' + preview.columns.length + ' columnas'
+                      : 'Muestra de ' +
+                        preview.rows.length +
+                        (preview.rows.length === 1 ? ' fila' : ' filas')}
+                  </span>
+                </div>
+              </>
+            ) : (
+              <div
+                className="previewmessage"
+                style={{
+                  minHeight: 'min(' + (73 + 34 * lastRows) + 'px, clamp(158px, calc(30vh + 38px), 287px))',
+                }}
+                role={error ? 'alert' : 'status'}
+              >
+                {invalid ? (
+                  'Escribe uno o varios caracteres para ver el resultado.'
+                ) : error ? (
+                  <>
+                    <AlertTriangle />
+                    {error}
+                  </>
+                ) : (
+                  <>
+                    <LoaderCircle className="spin" />
+                    Leyendo la muestra…
+                  </>
+                )}
               </div>
-            ))}
-        {!opening && (
-          <p className="hint">
-            La vista previa usa el archivo original. Al volver a leer se restablecen los filtros y el orden.
-          </p>
-        )}
-      </div>
-      <footer>
-        <button className="btn" onClick={close}>
-          Cancelar
-        </button>
-        <button
-          className="btn primary"
-          disabled={!preview || invalid}
-          onClick={() => {
-            if (!preview) return
-            apply(preview.format)
-            close()
-          }}
-        >
-          {opening ? 'Abrir archivo' : 'Volver a leer'}
-        </button>
-      </footer>
+            )}
+          </section>
+          {preview &&
+            [
+              preview.width === 1 &&
+                'Solo se ha encontrado una columna. Prueba otro separador si esperabas varias.',
+              preview.uneven &&
+                'Hay filas con distinto número de campos. Comprueba el separador y las comillas.',
+              preview.incomplete &&
+                'La muestra de 128 KiB termina en un registro incompleto. Puedes abrir el archivo para leerlo entero.',
+            ]
+              .filter((msg): msg is string => Boolean(msg))
+              .map((msg) => (
+                <div className="readwarning" key={msg}>
+                  <AlertTriangle />
+                  {msg}
+                </div>
+              ))}
+          {!opening && (
+            <p className="hint">
+              La vista previa usa el archivo original. Al volver a leer se restablecen los filtros y el orden.
+            </p>
+          )}
+        </div>
+        <footer>
+          <button type="button" className="btn" onClick={close}>
+            Cancelar
+          </button>
+          <button type="submit" className="btn primary" disabled={!preview || invalid}>
+            {opening ? 'Abrir archivo' : 'Volver a leer'}
+          </button>
+        </footer>
+      </form>
     </Dialog>
   )
 }
