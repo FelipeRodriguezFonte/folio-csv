@@ -10,6 +10,7 @@ pub(super) const MAX_FLATTEN_DEPTH: usize = 3;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum JsonKind {
     Array,
+    Root,
     Lines,
 }
 
@@ -17,12 +18,14 @@ impl JsonKind {
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Array => "json",
+            Self::Root => "json_root",
             Self::Lines => "jsonl",
         }
     }
     pub(super) fn from_label(s: &str) -> Option<Self> {
         match s {
             "json" => Some(Self::Array),
+            "json_root" => Some(Self::Root),
             "jsonl" | "ndjson" => Some(Self::Lines),
             _ => None,
         }
@@ -33,10 +36,19 @@ pub(super) fn detect_json(
     path: Option<&Path>,
     bytes: &[u8],
     format: &Format,
+    encoding: Encoding,
 ) -> Option<JsonKind> {
     if let Some(kind) = format.kind.as_deref() {
         return JsonKind::from_label(kind);
     }
+    let decoded;
+    let bytes =
+        if encoding.is_latin() && matches!(trim_ascii_start(bytes).first(), Some(b'{' | b'[')) {
+            decoded = WINDOWS_1252.decode_without_bom_handling(bytes).0;
+            decoded.as_bytes()
+        } else {
+            bytes
+        };
     let slice = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     let trimmed = trim_ascii_start(slice);
     let ext = path
@@ -89,7 +101,7 @@ pub(super) fn detect_json(
             if rest.first() == Some(&b'{') {
                 return Some(JsonKind::Lines);
             }
-            if rest.is_empty() {
+            if rest.is_empty() || has_json_ext {
                 return Some(JsonKind::Array);
             }
             None
@@ -161,10 +173,17 @@ fn flatten_into(
                 }
             } else if depth < max_depth {
                 for (k, v) in map {
-                    let key = if prefix.is_empty() {
-                        k.clone()
+                    // Escape path components before joining, even when a literal
+                    // dotted key and its nested counterpart occur in different rows.
+                    let component = if k.is_empty() {
+                        r"\0".to_owned()
                     } else {
-                        format!("{prefix}.{k}")
+                        k.replace('\\', r"\\").replace('.', r"\.")
+                    };
+                    let key = if prefix.is_empty() {
+                        component
+                    } else {
+                        format!("{prefix}.{component}")
                     };
                     flatten_into(v, &key, depth + 1, max_depth, out);
                 }
@@ -183,6 +202,34 @@ fn flatten_into(
             };
             out.insert(key, value_to_cell(value));
         }
+    }
+}
+
+// Keep familiar names (including literal dots) when they identify a single
+// path. If two paths would become identical, retain the escaped schema.
+fn display_columns(columns: &[String]) -> std::borrow::Cow<'_, [String]> {
+    if !columns.iter().any(|name| name.contains('\\')) {
+        return std::borrow::Cow::Borrowed(columns);
+    }
+    let names: Vec<_> = columns
+        .iter()
+        .map(|name| {
+            let mut chars = name.chars().peekable();
+            let mut shown = String::new();
+            while let Some(c) = chars.next() {
+                if c == '\\' && matches!(chars.peek(), Some('.' | '\\')) {
+                    shown.push(chars.next().unwrap());
+                } else {
+                    shown.push(c);
+                }
+            }
+            shown
+        })
+        .collect();
+    if names.iter().collect::<HashSet<_>>().len() == columns.len() {
+        std::borrow::Cow::Owned(names)
+    } else {
+        std::borrow::Cow::Borrowed(columns)
     }
 }
 
@@ -215,6 +262,9 @@ pub(super) fn cell_to_json_value(raw: &str) -> Value {
         }
         if let Ok(n) = raw.parse::<u64>() {
             return Value::Number(n.into());
+        }
+        if !raw.contains(['.', 'e', 'E']) {
+            return Value::String(raw.to_owned());
         }
         if let Ok(f) = raw.parse::<f64>() {
             if let Some(n) = serde_json::Number::from_f64(f) {
@@ -417,7 +467,7 @@ fn stream_root_object_or_wrapper_prefix(
                     buffered.push(item);
                 }
                 count += 1;
-                if count >= limit {
+                if is_object_array && count >= limit {
                     break;
                 }
             }
@@ -448,6 +498,15 @@ fn stream_json_prefix(
 ) -> Result<bool> {
     let slice = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     match kind {
+        JsonKind::Root => match serde_json::from_slice::<Value>(slice) {
+            Ok(v @ Value::Object(_)) => {
+                on_item(v)?;
+                Ok(false)
+            }
+            Ok(_) => Err("Se esperaba un objeto JSON en la raíz.".into()),
+            Err(e) if e.is_eof() => Ok(true),
+            Err(e) => Err(format!("JSON no válido: {e}")),
+        },
         JsonKind::Lines => {
             let mut cursor = std::io::Cursor::new(slice);
             let mut line = String::new();
@@ -670,6 +729,14 @@ fn stream_json<R: BufRead>(
         r.consume(3);
     }
     match kind {
+        JsonKind::Root => {
+            let value: Value =
+                serde_json::from_reader(r).map_err(|e| format!("JSON no válido: {e}"))?;
+            if !value.is_object() {
+                return Err("Se esperaba un objeto JSON en la raíz.".into());
+            }
+            on_item(value)
+        }
         JsonKind::Lines => {
             let mut line = String::new();
             loop {
@@ -694,6 +761,7 @@ fn stream_json<R: BufRead>(
                 on_item: &mut on_item,
             }
             .deserialize(&mut de)
+            .and_then(|_| de.end())
             .map_err(|e| format!("JSON no válido: {e}"))?;
             Ok(())
         }
@@ -714,7 +782,17 @@ pub(super) fn preview_json(
     let mut records = Vec::new();
     let mut col_names = Vec::new();
     let mut seen = HashSet::new();
-    let truncated = stream_json_prefix(bytes, kind, ROWS, |val| {
+    let decoded;
+    let bytes = if encoding.is_latin() {
+        decoded = WINDOWS_1252.decode_without_bom_handling(bytes).0;
+        decoded.as_bytes()
+    } else {
+        bytes
+    };
+    let mut collect = |val| {
+        if records.len() >= ROWS {
+            return Ok(());
+        }
         let flat = flatten_record(&val, flatten);
         for k in flat.keys() {
             if seen.insert(k.clone()) {
@@ -723,8 +801,13 @@ pub(super) fn preview_json(
         }
         records.push(flat);
         Ok(())
-    })?;
-    let incomplete = more && truncated;
+    };
+    let incomplete = if more {
+        stream_json_prefix(bytes, kind, ROWS, collect)?
+    } else {
+        stream_json(&mut std::io::Cursor::new(bytes), kind, &mut collect)?;
+        false
+    };
     if records.is_empty() && !incomplete {
         return Err("El archivo JSON no contiene registros.".into());
     }
@@ -736,7 +819,11 @@ pub(super) fn preview_json(
         }
     };
     let width = col_names.len();
-    let shown_cols: Vec<String> = col_names.iter().take(COLUMNS).map(|c| compact(c)).collect();
+    let shown_cols: Vec<String> = display_columns(&col_names)
+        .iter()
+        .take(COLUMNS)
+        .map(|c| compact(c))
+        .collect();
     let rows = records
         .iter()
         .map(|rec| {
@@ -776,28 +863,19 @@ pub(super) fn transcode_json(
     encoding: Encoding,
     flatten: bool,
 ) -> Result<(tempfile::NamedTempFile, u64)> {
-    // If input is UTF-16, transcode it to UTF-8 first in a temporary file.
-    let utf16_tmp = if encoding.is_utf16() {
-        Some(delimited::transcode_utf16(open_stream()?, encoding)?.0)
+    // Both schema discovery and row conversion need a fresh UTF-8 reader.
+    let converted = if encoding != Encoding::Utf8 {
+        Some(delimited::transcode_to_utf8(open_stream()?, encoding)?.0)
     } else {
         None
     };
-    let mut make_reader = || -> Result<BufReader<Box<dyn Read>>> {
-        if let Some(tmp) = &utf16_tmp {
-            Ok(BufReader::with_capacity(
-                128 * 1024,
-                Box::new(tmp.reopen().map_err(err)?),
-            ))
-        } else if encoding.is_latin() {
-            let mut raw = Vec::new();
-            open_stream()?.read_to_end(&mut raw).map_err(err)?;
-            let (decoded, _) = WINDOWS_1252.decode_without_bom_handling(&raw);
-            Ok(BufReader::new(Box::new(std::io::Cursor::new(
-                decoded.into_owned().into_bytes(),
-            ))))
+    let mut make_reader = || -> Result<BufReader<Box<dyn Source>>> {
+        let input: Box<dyn Source> = if let Some(tmp) = &converted {
+            Box::new(tmp.reopen().map_err(err)?)
         } else {
-            Ok(BufReader::with_capacity(128 * 1024, open_stream()?))
-        }
+            open_stream()?
+        };
+        Ok(BufReader::with_capacity(128 * 1024, input))
     };
 
     // Pass 1: discover complete column schema in deterministic order.
@@ -830,7 +908,7 @@ pub(super) fn transcode_json(
             .buffer_capacity(128 * 1024)
             .from_writer(tmp.as_file_mut());
         let mut row = ByteRecord::with_capacity(256, columns.len());
-        for col in &columns {
+        for col in display_columns(&columns).iter() {
             row.push_field(col.as_bytes());
         }
         w.write_byte_record(&row).map_err(err)?;
@@ -848,6 +926,27 @@ pub(super) fn transcode_json(
     }
     let size = tmp.as_file().metadata().map_err(err)?.len();
     Ok((tmp, size))
+}
+
+// Reserve literal names first so e.g. id,id,id (2) never overwrites a column.
+pub(super) fn disambiguate_headers(headers: &mut [String]) {
+    let mut reserved: HashSet<String> = headers.iter().cloned().collect();
+    let mut next = HashMap::new();
+    for header in headers {
+        let suffix = next.entry(header.clone()).or_insert(1usize);
+        if *suffix == 1 {
+            *suffix = 2;
+            continue;
+        }
+        loop {
+            let name = format!("{header} ({suffix})");
+            *suffix += 1;
+            if reserved.insert(name.clone()) {
+                *header = name;
+                break;
+            }
+        }
+    }
 }
 
 pub(super) fn write_json_row<W: Write>(

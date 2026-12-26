@@ -1421,3 +1421,252 @@ fn diff_by_position_and_key_handles_duplicates_schema_diff_and_case() {
         .unwrap_err();
     assert!(err.contains("columna clave"), "{err}");
 }
+
+#[test]
+fn duplicate_selection_preserves_sort_without_poisoning_refinements() {
+    use folio_csv::engine::DuplicateRequest;
+    let (_f, d) = open(
+        b"key,value\nA,rojo\nA,rojo2\nB,rojounico\nC,azul\n",
+        Format::default(),
+    );
+    let search = |s: &str| Query {
+        search: s.into(),
+        ..Default::default()
+    };
+    let sort = Some(Sort {
+        column: 1,
+        desc: true,
+    });
+    d.query(search("rojo"), sort.clone()).unwrap();
+    let filter = || {
+        d.duplicates(DuplicateRequest {
+            columns: vec![0],
+            filtered_only: true,
+            mode: "filter".into(),
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    filter();
+    assert!(d.status().duplicates_only);
+    assert_eq!(
+        d.page(0, 3, 0, 2)
+            .unwrap()
+            .iter()
+            .map(|r| r.id)
+            .collect::<Vec<_>>(),
+        [1, 0]
+    );
+    assert_eq!(d.stats(0).unwrap().total, 2);
+    assert_eq!(d.query(search("rojounico"), sort.clone()).unwrap().count, 1);
+    assert!(!d.status().duplicates_only);
+    assert_eq!(d.query(Query::default(), None).unwrap().count, 4);
+    assert_eq!(d.query(search("rojounico"), sort.clone()).unwrap().count, 1);
+    d.query(search("rojo"), sort).unwrap();
+    filter();
+    let status = d.edit(1, 1, "azul".into()).unwrap();
+    assert!(!status.duplicates_only);
+    assert_eq!(status.count, 2);
+}
+
+#[test]
+fn bulk_changes_after_column_removal_match_preview_and_history() {
+    use folio_csv::engine::{ReplaceRequest, Structure, TransformRequest};
+    let (_f, d) = open(
+        b"id,city,upper\n1,madrid,MADRID\n2,sevilla,otro\n",
+        Format::default(),
+    );
+    d.structure(Structure::RemoveColumn { at: 0 }).unwrap();
+    let transform = |dry_run| {
+        d.transform_column(TransformRequest {
+            column: 0,
+            op: "upper".into(),
+            dry_run,
+            ..Default::default()
+        })
+        .unwrap()
+        .cells
+    };
+    assert_eq!(transform(true), 2);
+    assert_eq!(transform(false), 2);
+    assert_eq!(d.row_values(0).unwrap(), ["MADRID", "MADRID"]);
+    d.history(false).unwrap();
+    assert_eq!(d.row_values(0).unwrap(), ["madrid", "MADRID"]);
+    let replace = |dry_run| {
+        d.replace_all(ReplaceRequest {
+            column: Some(0),
+            find: "madrid".into(),
+            replace: "MADRID".into(),
+            dry_run,
+            ..Default::default()
+        })
+        .unwrap()
+        .cells
+    };
+    assert_eq!(replace(true), 1);
+    assert_eq!(replace(false), 1);
+    d.history(false).unwrap();
+    assert_eq!(d.cell(0, 0).unwrap(), "madrid");
+    d.history(true).unwrap();
+    assert_eq!(d.cell(0, 0).unwrap(), "MADRID");
+    // A shifted physical index outside the logical row must not swallow a clear.
+    let clear = d
+        .replace_all(ReplaceRequest {
+            column: Some(1),
+            find: "otro".into(),
+            replace: String::new(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(clear.cells, 1);
+    assert_eq!(d.cell(1, 1).unwrap(), "");
+}
+
+#[test]
+fn batch_replacement_preserves_numeric_order_on_edit_undo_redo_and_export() {
+    use folio_csv::engine::ReplaceRequest;
+    let (_f, d) = open(b"n\n1\n11\n12\n21\n", Format::default());
+    d.query(
+        Query::default(),
+        Some(Sort {
+            column: 0,
+            desc: false,
+        }),
+    )
+    .unwrap();
+    let values = || {
+        d.page(0, 8, 0, 1)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.cells[0].clone())
+            .collect::<Vec<_>>()
+    };
+    d.replace_all(ReplaceRequest {
+        find: "^1".into(),
+        replace: "9".into(),
+        regex: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(values(), ["9", "21", "91", "92"]);
+    d.history(false).unwrap();
+    assert_eq!(values(), ["1", "11", "12", "21"]);
+    d.history(true).unwrap();
+    assert_eq!(values(), ["9", "21", "91", "92"]);
+    let out = NamedTempFile::new().unwrap();
+    d.save(out.path(), true).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(out.path()).unwrap(),
+        "n\n9\n21\n91\n92\n"
+    );
+}
+
+#[test]
+fn group_limit_never_underreports_retained_keys() {
+    use folio_csv::engine::GroupRequest;
+    let mut input = String::from("key,n\n");
+    input.push_str(&"FOCO,1\n".repeat(65_536));
+    for n in 0..50_000 {
+        input.push_str(&format!("{n},1\n"));
+    }
+    input.push_str(&"FOCO,1\n".repeat(15_536));
+    let (_f, d) = open(input.as_bytes(), Format::default());
+    let result = d
+        .group_by(GroupRequest {
+            value_column: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(result.capped);
+    assert_eq!(result.groups.len(), 50_000);
+    for group in result.groups {
+        let expected = if group.value == "FOCO" { 81_072 } else { 1 };
+        assert_eq!(group.count, expected);
+        assert_eq!(group.sum, Some(expected as f64));
+    }
+}
+
+#[test]
+fn diff_checks_limit_before_matching_and_pairs_repeated_headers_by_position() {
+    use folio_csv::engine::DiffRequest;
+    let (_fa, a) = open(b"id,id\n1,2\n", Format::default());
+    let (_fb, b) = open(b"id,id\n1,3\n", Format::default());
+    let diff = a.diff(&b, DiffRequest::default()).unwrap();
+    assert_eq!(diff.modified, 1);
+    assert!(diff.only_in_a.is_empty() && diff.only_in_b.is_empty());
+    assert_eq!(diff.samples[0].changes[0].before, "2");
+    let file = "id\n".to_owned() + &"x\n".repeat(200_001);
+    let (_fc, c) = open(file.as_bytes(), Format::default());
+    let by_key = DiffRequest {
+        key_column: Some("id".into()),
+        ..Default::default()
+    };
+    assert!(c.diff(&c, by_key).unwrap_err().contains("200.000"));
+    let diff = c.diff(&c, DiffRequest::default()).unwrap();
+    assert_eq!((diff.unchanged, diff.added, diff.removed), (200_001, 0, 0));
+}
+
+#[test]
+fn range_values_respects_view_revision_columns_and_cell_limit() {
+    let long = "ñ".repeat(3000);
+    let mut input = format!("id,note\n1,{long}\n");
+    for i in 2..=5001 {
+        input.push_str(&format!("{i},nota\n"));
+    }
+    let (_f, d) = open(input.as_bytes(), Format::default());
+    let rev = d.status().revision;
+    assert_eq!(
+        d.range_values(0, 1000, &[1, 0], rev).unwrap()[0],
+        [long, "1".into()]
+    );
+    assert!(d.range_values(0, 5001, &[0], rev).is_err());
+    assert!(d.range_values(5000, 2, &[0], rev).is_err());
+    assert!(d.range_values(0, 1, &[2], rev).is_err());
+    let sorted = d
+        .query(
+            Query::default(),
+            Some(Sort {
+                column: 0,
+                desc: true,
+            }),
+        )
+        .unwrap();
+    assert!(d.range_values(0, 1, &[0], rev).is_err());
+    let rows = d.range_values(0, 5000, &[0], sorted.revision).unwrap();
+    assert_eq!(rows[0], ["5001"]);
+    assert_eq!(rows[4999], ["2"]);
+}
+
+#[test]
+fn exact_group_filter_and_tsv_export_keep_case_tabs_and_newlines() {
+    use folio_csv::engine::SaveOptions;
+    let (_f, d) = open(
+        b"key,note\nALFA,\"a\tb\nc\"\nalfa,y\n",
+        Format {
+            separator: Some(",".into()),
+            ..Default::default()
+        },
+    );
+    let status = d
+        .query(
+            q(r#"{"groups":[{"rules":[{"column":0,"op":"exact","value":"ALFA"}]}]}"#),
+            None,
+        )
+        .unwrap();
+    assert_eq!(status.count, 1);
+    let out = NamedTempFile::new().unwrap();
+    d.save_with(
+        out.path(),
+        SaveOptions {
+            format: Some("tsv".into()),
+            filtered: true,
+            bom: true,
+            columns: Some(vec![1, 0]),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(out.path()).unwrap(),
+        b"\xef\xbb\xbfnote\tkey\n\"a\tb\nc\"\tALFA\n"
+    );
+}

@@ -4,13 +4,13 @@ export type Format = {
   collapseSpaces?: boolean
   encoding: string | null
   noHeader: boolean
-  kind?: 'csv' | 'json' | 'jsonl' | 'xlsx' | 'parquet' | null
+  kind?: 'csv' | 'json' | 'json_root' | 'jsonl' | 'xlsx' | 'parquet' | null
   flatten?: boolean
   sheet?: string | null
   compressed?: boolean
 }
 export function isJsonFormat(f: Format) {
-  return f.kind === 'json' || f.kind === 'jsonl'
+  return f.kind === 'json' || f.kind === 'json_root' || f.kind === 'jsonl'
 }
 export type Column = { name: string; kind: 'text' | 'date' | 'number' | 'status'; width: number }
 export type Execution = {
@@ -29,6 +29,7 @@ export type Status = {
   undo: boolean
   redo: boolean
   changes: number
+  duplicatesOnly: boolean
   work: number
   execution: Execution | null
 }
@@ -94,7 +95,7 @@ export type SaveOptions = {
   filtered: boolean
   bom: boolean
   onlyVisible: boolean
-  format: 'csv' | 'json' | 'jsonl' | 'xlsx'
+  format: 'csv' | 'tsv' | 'json' | 'jsonl' | 'xlsx'
 }
 export type ColumnStats = {
   column: number
@@ -138,12 +139,20 @@ export type DuplicateResult = {
 }
 export type TransformOp =
   'trim' | 'collapse_spaces' | 'upper' | 'lower' | 'title' | 'comma_to_dot' | 'dot_to_comma'
-export type DiffCell = { column: string; before: string; after: string }
-export type DiffRow = { kind: 'added' | 'removed' | 'modified'; key: string; changes: DiffCell[] }
+export type DiffCell = { columnA: number; columnB: number; column: string; before: string; after: string }
+export type DiffRow = {
+  rowA: number | null
+  rowB: number | null
+  kind: 'added' | 'removed' | 'modified'
+  key: string
+  changes: DiffCell[]
+}
 export type DiffResult = {
+  columnPairs: [number, number][]
   commonColumns: string[]
   onlyInA: string[]
   onlyInB: string[]
+  ignoredColumns?: string[]
   rowsA: number
   rowsB: number
   added: number
@@ -169,8 +178,10 @@ function parseExportNumber(raw: string): number | null {
     return null
   }
   if (s.includes('.') && s.includes(',')) return null
+  if (!/^-?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][+-]?\d+)?$/.test(s)) return null
   const n = parseCellNumber(s)
-  return n !== null && Number.isFinite(n) ? n : null
+  if (n === null || (Number.isInteger(n) && !Number.isSafeInteger(n))) return null
+  return n
 }
 
 function toTypedJsonValue(raw: string): unknown {
@@ -183,9 +194,23 @@ function toTypedJsonValue(raw: string): unknown {
 }
 
 export function formatRowsAsJson(headers: string[], rows: string[][]): string {
+  const reserved = new Set(headers)
+  const next = new Map<string, number>()
+  const keys = headers.map((header) => {
+    let n = next.get(header) ?? 1
+    let key = header
+    if (n > 1) {
+      do {
+        key = header + ' (' + n++ + ')'
+      } while (reserved.has(key))
+      reserved.add(key)
+    }
+    next.set(header, Math.max(2, n))
+    return key
+  })
   const items = rows.map((row) => {
-    const obj: Record<string, unknown> = {}
-    headers.forEach((h, i) => {
+    const obj: Record<string, unknown> = Object.create(null)
+    keys.forEach((h, i) => {
       obj[h] = toTypedJsonValue(row[i] ?? '')
     })
     return obj
@@ -193,9 +218,12 @@ export function formatRowsAsJson(headers: string[], rows: string[][]): string {
   return JSON.stringify(items, null, 2)
 }
 
+export const tsvLine = (fields: string[]) =>
+  fields.map((s) => (/[\t\r\n"]/.test(s) ? '"' + s.replaceAll('"', '""') + '"' : s)).join('\t')
+
 function escapeMarkdownCell(raw: string): string {
   // Single-pass escape for pipes and line breaks so no double-escaping can happen.
-  return raw.replace(/\r?\n|\|/g, (m) => (m === '|' ? '\\|' : '<br>'))
+  return raw.replace(/\r\n|[\r\n|\\]/g, (m) => (m === '|' || m === '\\' ? '\\' + m : '<br>'))
 }
 
 export function formatRowsAsMarkdown(headers: string[], rows: string[][]): string {
@@ -220,6 +248,8 @@ function toSqlLiteral(raw: string): string {
 }
 
 export function formatRowsAsSql(tableName: string, headers: string[], rows: string[][]): string {
+  if (new Set(headers).size !== headers.length)
+    throw new Error('Hay columnas repetidas. Selecciona columnas con nombres distintos para copiar SQL.')
   const base = tableName.replace(/\.gz$/i, '').replace(/\.[^.]*$/, '') || 'tabla'
   const tbl = escapeSqlIdent(base)
   const cols = headers.map(escapeSqlIdent).join(', ')
@@ -335,6 +365,20 @@ export const clean = (): Query => ({ search: '', caseSensitive: false, mode: 'al
 export const newRule = (column = 0, op = 'contains', value = ''): Rule => ({ column, op, value, value2: '' })
 export const single = (rule: Rule): Query => ({ ...clean(), groups: [{ mode: 'all', rules: [rule] }] })
 export const hasFilters = (q: Query) => !!(q.search || q.groups.length)
+// A clicked value narrows every existing alternative and keeps its exact case.
+export function restrictToValue(query: Query, column: number, value: string): Query {
+  const match = newRule(column, value === '' ? 'empty' : 'exact', value)
+  if (query.mode === 'all' || query.groups.length < 2)
+    return { ...query, mode: 'all', groups: [...query.groups, { mode: 'all', rules: [match] }] }
+  return {
+    ...query,
+    groups: query.groups.flatMap((group): Group[] =>
+      group.mode === 'all'
+        ? [{ mode: 'all', rules: [...group.rules, { ...match }] }]
+        : group.rules.map((rule) => ({ mode: 'all', rules: [rule, { ...match }] })),
+    ),
+  }
+}
 export const demoViews: View[] = [
   { name: 'Pendientes', query: single(newRule(7, 'eq', 'Pendiente')), sort: null },
   { name: 'En tránsito', query: single(newRule(7, 'eq', 'En tránsito')), sort: null },
@@ -356,6 +400,7 @@ export function separatorLabel(f: Format) {
   const gz = f.compressed ? ' · GZ' : ''
   if (f.kind === 'xlsx') return 'Excel' + (f.sheet ? ' · ' + f.sheet : '')
   if (f.kind === 'parquet') return 'Parquet'
+  if (f.kind === 'json_root') return 'JSON · Objeto completo' + gz
   if (f.kind === 'json') return 'JSON' + (f.flatten === false ? ' · 1 nivel' : ' · Aplanado') + gz
   if (f.kind === 'jsonl') return 'JSON Lines' + (f.flatten === false ? ' · 1 nivel' : ' · Aplanado') + gz
   if (f.collapseSpaces) return 'Uno o más espacios' + gz
@@ -368,6 +413,7 @@ export const ops: Record<string, string> = {
   contains: 'contiene',
   notContains: 'no contiene',
   eq: 'es igual a',
+  exact: 'es idéntico a (Aa)',
   neq: 'es distinto de',
   starts: 'empieza por',
   ends: 'termina en',

@@ -1,0 +1,464 @@
+//! Both engines use the same schema, row projection and cell comparison.
+//! The fast path keeps a bounded key index. The disk path streams sorted runs.
+use super::*;
+use std::collections::VecDeque;
+mod archive;
+mod rules;
+mod runs;
+use archive::ArchiveWriter;
+pub use archive::{DiffArchive, DIFF_PAGE_SIZE};
+pub use rules::{DiffRules, Normalization};
+
+pub(super) const DIFF_KEY_CAP: usize = 200_000;
+pub(super) const DIFF_SAMPLE_CAP: usize = 500;
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DiffRequest {
+    pub key_column: Option<String>,
+    pub case_sensitive: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffCell {
+    pub column: String,
+    pub column_a: usize,
+    pub column_b: usize,
+    pub before: String,
+    pub after: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffRow {
+    pub kind: String,
+    pub key: String,
+    pub row_a: Option<u64>,
+    pub row_b: Option<u64>,
+    pub changes: Vec<DiffCell>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffResult {
+    pub common_columns: Vec<String>,
+    pub column_pairs: Vec<[usize; 2]>,
+    pub only_in_a: Vec<String>,
+    pub only_in_b: Vec<String>,
+    pub ignored_columns: Vec<String>,
+    pub rows_a: u64,
+    pub rows_b: u64,
+    pub added: u64,
+    pub removed: u64,
+    pub modified: u64,
+    pub unchanged: u64,
+    pub samples: Vec<DiffRow>,
+    pub samples_capped: bool,
+    pub key_capped: bool,
+}
+
+fn cell_eq(a: &str, b: &str, case_sensitive: bool) -> bool {
+    if case_sensitive {
+        a == b
+    } else {
+        a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase()
+    }
+}
+
+fn norm_key(s: &str, case_sensitive: bool) -> String {
+    if case_sensitive {
+        s.to_owned()
+    } else {
+        s.to_lowercase()
+    }
+}
+
+// Read logical rows, including unsaved edits, in original document order.
+// Project the common fields into the same order on both sides. Field zero
+// holds the matching key, separately from its original spelling.
+struct Input<'a> {
+    doc: &'a Document,
+    total: u64,
+    names: Vec<String>,
+    columns: Vec<usize>,
+    keys: Vec<usize>,
+    normalization: Normalization,
+    layout: Arc<Layout>,
+    edits: Arc<Edits>,
+    reader: Reader,
+    next: Option<u64>,
+    row: ByteRecord,
+}
+
+impl<'a> Input<'a> {
+    fn open(doc: &'a Document) -> Result<Self> {
+        doc.check_source()?;
+        let (total, names, layout, edits) = {
+            let h = doc.history.lock().unwrap();
+            let (total, width) = doc.ready(&h)?;
+            let columns = if h.layout.live() {
+                h.layout.metadata()
+            } else {
+                doc.base_columns(width)
+            };
+            (
+                total,
+                columns.into_iter().map(|c| c.name).collect(),
+                h.layout.clone(),
+                h.edits.clone(),
+            )
+        };
+        Ok(Self {
+            doc,
+            total,
+            names,
+            layout,
+            edits,
+            columns: Vec::new(),
+            keys: Vec::new(),
+            normalization: Normalization::default(),
+            reader: doc.new_reader()?,
+            next: None,
+            row: ByteRecord::new(),
+        })
+    }
+
+    fn read(&mut self, id: u64, sensitive: bool, out: &mut ByteRecord) -> Result<()> {
+        self.doc.read_logical(
+            &mut self.reader,
+            &mut self.next,
+            id,
+            &mut self.row,
+            &self.layout,
+            &self.edits,
+        )?;
+        out.clear();
+        let k = self.normalization.key(&self.row, &self.keys, sensitive);
+        out.push_field(k.as_bytes());
+        for &i in &self.columns {
+            out.push_field(self.row.get(i).unwrap_or_default());
+        }
+        // Keep the original one-based row number through the external sort.
+        out.push_field(&(id + 1).to_le_bytes());
+        Ok(())
+    }
+}
+
+struct Job<'a> {
+    a: &'a Document,
+    b: &'a Document,
+    token: u64,
+    other_token: u64,
+}
+
+impl Job<'_> {
+    fn check(&self) -> Result<()> {
+        self.a.active(self.token)?;
+        self.b.active(self.other_token)
+    }
+    fn progress(&self, processed: u64) -> Result<()> {
+        self.check()?;
+        self.a.work.store(processed, Relaxed);
+        Ok(())
+    }
+}
+
+struct Comparison {
+    summary: DiffResult,
+    archive: Option<ArchiveWriter>,
+    keys: Vec<usize>,
+    rules: DiffRules,
+    sensitive: bool,
+}
+
+impl Comparison {
+    fn prepare(
+        a: &mut Input,
+        b: &mut Input,
+        req: &DiffRequest,
+        rules: DiffRules,
+        disk: bool,
+    ) -> Result<Self> {
+        let mut summary = DiffResult {
+            rows_a: a.total,
+            rows_b: b.total,
+            ..Default::default()
+        };
+        let keys = rules.configure(a, b, req, &mut summary)?;
+        if !keys.is_empty() && !disk && a.total > DIFF_KEY_CAP as u64 {
+            return Err("El primer archivo supera las 200.000 filas del modo rápido. Elige «En disco» para comparar todas las filas por clave.".into());
+        }
+        let archive = if disk {
+            Some(ArchiveWriter::new()?)
+        } else {
+            None
+        };
+        Ok(Self {
+            summary,
+            archive,
+            keys,
+            rules,
+            sensitive: req.case_sensitive,
+        })
+    }
+
+    fn compare(
+        &mut self,
+        left: Option<&ByteRecord>,
+        right: Option<&ByteRecord>,
+        ordinal: u64,
+    ) -> Result<()> {
+        let mut changes = Vec::new();
+        let mut different = false;
+        let collect = self.archive.is_some() || self.summary.samples.len() < DIFF_SAMPLE_CAP;
+        for (i, column) in self.summary.common_columns.iter().enumerate() {
+            let before = left.map_or("", |r| text(r, i + 1));
+            let after = right.map_or("", |r| text(r, i + 1));
+            let changed = if left.is_none() || right.is_none() {
+                before != after
+            } else {
+                !self
+                    .rules
+                    .equal(before, after, self.sensitive, self.keys.contains(&i))
+            };
+            if changed {
+                different = true;
+                if !collect {
+                    break;
+                }
+                changes.push(DiffCell {
+                    column: column.clone(),
+                    column_a: self.summary.column_pairs[i][0] + 1,
+                    column_b: self.summary.column_pairs[i][1] + 1,
+                    before: before.into(),
+                    after: after.into(),
+                });
+            }
+        }
+        let kind = if left.is_none() {
+            self.summary.added += 1;
+            "added"
+        } else if right.is_none() {
+            self.summary.removed += 1;
+            "removed"
+        } else if different {
+            self.summary.modified += 1;
+            "modified"
+        } else {
+            self.summary.unchanged += 1;
+            return Ok(());
+        };
+        if !collect {
+            self.summary.samples_capped = true;
+            return Ok(());
+        }
+        let key = if self.keys.is_empty() {
+            format!("Fila {ordinal}")
+        } else {
+            let record = right.or(left).unwrap();
+            let raw = if self.keys.len() == 1 {
+                text(record, self.keys[0] + 1).to_owned()
+            } else {
+                serde_json::to_string(
+                    &self
+                        .keys
+                        .iter()
+                        .map(|i| text(record, i + 1))
+                        .collect::<Vec<_>>(),
+                )
+                .map_err(err)?
+            };
+            if ordinal == 1 {
+                raw
+            } else {
+                format!("{raw} (#{ordinal})")
+            }
+        };
+        let row_id = |r: &ByteRecord| -> Result<u64> {
+            let raw = r
+                .get(self.summary.common_columns.len() + 1)
+                .ok_or("Falta la posición de la fila.")?;
+            Ok(u64::from_le_bytes(
+                raw.try_into().map_err(|_| "Posición de fila no válida.")?,
+            ))
+        };
+        let row = DiffRow {
+            kind: kind.into(),
+            key,
+            changes,
+            row_a: left.map(row_id).transpose()?,
+            row_b: right.map(row_id).transpose()?,
+        };
+        if let Some(writer) = &mut self.archive {
+            writer.push(&row)?;
+        } else {
+            self.summary.samples.push(row);
+        }
+        Ok(())
+    }
+
+    fn positional(&mut self, a: &mut Input, b: &mut Input, job: &Job) -> Result<()> {
+        let mut left = ByteRecord::new();
+        let mut right = ByteRecord::new();
+        for i in 0..a.total.max(b.total) {
+            if i.is_multiple_of(2048) {
+                job.progress(i.min(a.total) + i.min(b.total))?;
+            }
+            if i < a.total {
+                a.read(i, self.sensitive, &mut left)?;
+            }
+            if i < b.total {
+                b.read(i, self.sensitive, &mut right)?;
+            }
+            self.compare(
+                (i < a.total).then_some(&left),
+                (i < b.total).then_some(&right),
+                i + 1,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn fast_keyed(&mut self, a: &mut Input, b: &mut Input, job: &Job) -> Result<()> {
+        // Only the left document is indexed. Consume equal keys in arrival order.
+        let mut pending = HashMap::<String, (u64, VecDeque<ByteRecord>)>::new();
+        for i in 0..a.total {
+            if i.is_multiple_of(2048) {
+                job.progress(i)?;
+            }
+            let mut row = ByteRecord::new();
+            a.read(i, self.sensitive, &mut row)?;
+            pending
+                .entry(text(&row, 0).into())
+                .or_default()
+                .1
+                .push_back(row);
+        }
+        let mut row = ByteRecord::new();
+        for i in 0..b.total {
+            if i.is_multiple_of(2048) {
+                job.progress(a.total + i)?;
+            }
+            b.read(i, self.sensitive, &mut row)?;
+            let key = text(&row, 0);
+            let entry = if self.summary.samples.len() < DIFF_SAMPLE_CAP {
+                Some(pending.entry(key.into()).or_default())
+            } else {
+                pending.get_mut(key)
+            };
+            let (before, ordinal) = if let Some((count, queue)) = entry {
+                *count += 1;
+                (queue.pop_front(), *count)
+            } else {
+                (None, 1)
+            };
+            self.compare(before.as_ref(), Some(&row), ordinal)?;
+        }
+        let mut remaining: Vec<_> = pending
+            .into_iter()
+            .filter(|(_, (_, q))| !q.is_empty())
+            .collect();
+        remaining.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (_, (mut ordinal, rows)) in remaining {
+            job.check()?;
+            for row in rows {
+                ordinal += 1;
+                self.compare(Some(&row), None, ordinal)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn disk_keyed(&mut self, a: &mut Input, b: &mut Input, job: &Job) -> Result<()> {
+        let mut left = runs::sorted(a, self.sensitive, job, 0)?;
+        let mut right = runs::sorted(b, self.sensitive, job, a.total)?;
+        let mut previous = Vec::new();
+        let mut ordinal = 0;
+        let mut processed = 0u64;
+        let mut next_check = 0;
+        while left.peek().is_some() || right.peek().is_some() {
+            if processed >= next_check {
+                job.progress(a.total + b.total + processed)?;
+                next_check = processed + 2048;
+            }
+            let (use_a, use_b) = match (left.peek(), right.peek()) {
+                (Some(l), Some(r)) => (l.get(0) <= r.get(0), r.get(0) <= l.get(0)),
+                (a, b) => (a.is_some(), b.is_some()),
+            };
+            let lhs = left.peek().filter(|_| use_a);
+            let rhs = right.peek().filter(|_| use_b);
+            let key = lhs.or(rhs).unwrap().get(0).unwrap();
+            if previous != key {
+                previous.clear();
+                previous.extend_from_slice(key);
+                ordinal = 0;
+            }
+            ordinal += 1;
+            self.compare(lhs, rhs, ordinal)?;
+            if use_a {
+                left.advance()?;
+            }
+            if use_b {
+                right.advance()?;
+            }
+            processed += u64::from(use_a) + u64::from(use_b);
+        }
+        Ok(())
+    }
+}
+
+impl Document {
+    fn compare_files(
+        &self,
+        other: &Document,
+        req: DiffRequest,
+        rules: DiffRules,
+        disk: bool,
+    ) -> Result<Comparison> {
+        let token = self.start();
+        let job = Job {
+            a: self,
+            b: other,
+            token,
+            other_token: other.generation.load(Relaxed),
+        };
+        let mut a = Input::open(self)?;
+        let mut b = Input::open(other)?;
+        let mut cmp = Comparison::prepare(&mut a, &mut b, &req, rules, disk)?;
+        match (cmp.keys.is_empty(), disk) {
+            (true, _) => cmp.positional(&mut a, &mut b, &job)?,
+            (false, true) => cmp.disk_keyed(&mut a, &mut b, &job)?,
+            (false, false) => cmp.fast_keyed(&mut a, &mut b, &job)?,
+        }
+        self.check_source()?;
+        other.check_source()?;
+        let steps = if disk && !cmp.keys.is_empty() { 2 } else { 1 };
+        job.progress((a.total + b.total) * steps)?;
+        Ok(cmp)
+    }
+
+    pub fn diff(&self, other: &Document, req: DiffRequest) -> Result<DiffResult> {
+        self.diff_with(other, req, DiffRules::default())
+    }
+    pub fn diff_with(
+        &self,
+        other: &Document,
+        req: DiffRequest,
+        rules: DiffRules,
+    ) -> Result<DiffResult> {
+        Ok(self.compare_files(other, req, rules, false)?.summary)
+    }
+    pub fn diff_offline(&self, other: &Document, req: DiffRequest) -> Result<DiffArchive> {
+        self.diff_offline_with(other, req, DiffRules::default())
+    }
+    pub fn diff_offline_with(
+        &self,
+        other: &Document,
+        req: DiffRequest,
+        rules: DiffRules,
+    ) -> Result<DiffArchive> {
+        let cmp = self.compare_files(other, req, rules, true)?;
+        cmp.archive.unwrap().finish(cmp.summary)
+    }
+}

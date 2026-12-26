@@ -751,6 +751,7 @@ impl Document {
         } else {
             view.ids = None;
         }
+        view.duplicates = None;
         view.reusable = true;
         view.query = (!empty).then_some(query);
         view.filter = (!empty).then_some(filter);

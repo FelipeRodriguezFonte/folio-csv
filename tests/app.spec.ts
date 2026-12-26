@@ -39,6 +39,10 @@ test.beforeEach(async ({ page }, testInfo) => {
       value: {
         invoke: async (method: string, args: any) => {
           if (method === 'pick') return [picked]
+          if (method === 'export_diff') {
+            ;(window as any).__diffSave = args
+            return 'Diferencias.tsv'
+          }
           const result = await (window as any).engine(args.request)
           if (result.error) throw new Error(result.error)
           return result.data
@@ -717,18 +721,7 @@ test('vista previa y apertura de archivo .gz y opción de exportar a Excel (.xls
 })
 
 test('copiar fila como JSON, Markdown y SQL INSERT escapa correctamente', async ({ page }) => {
-  await page.evaluate(() => {
-    const w = window as unknown as { __copied: string[] }
-    w.__copied = []
-    Object.defineProperty(navigator, 'clipboard', {
-      configurable: true,
-      value: {
-        writeText: async (text: string) => {
-          w.__copied.push(text)
-        },
-      },
-    })
-  })
+  await mockClipboard(page)
   writeFileSync(delimited, 'Codigo;Nota;Precio\n08001;"O\'Brien | A";12,50\n')
   await page.getByRole('button', { name: 'Abrir con vista previa' }).click()
   await page.getByRole('dialog').getByRole('button', { name: 'Abrir archivo', exact: true }).click()
@@ -773,4 +766,280 @@ test('comparar dos archivos abiertos y lista de archivos recientes', async ({ pa
   await expect(dlg.locator('.statsgrid')).toContainText('Añadidas')
   await expect(dlg.locator('.statsgrid')).toContainText('Modificadas')
   await dlg.getByRole('button', { name: 'Listo', exact: true }).click()
+})
+
+async function mockClipboard(page: import('@playwright/test').Page) {
+  await page.evaluate(() => {
+    const w = window as unknown as { __copied: string[] }
+    w.__copied = []
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          w.__copied.push(text)
+        },
+      },
+    })
+  })
+  return () => page.evaluate(() => (window as unknown as { __copied: string[] }).__copied)
+}
+
+async function openTable(page: import('@playwright/test').Page, text: string) {
+  writeFileSync(delimited, text)
+  await page.getByRole('button', { name: 'Abrir con vista previa' }).click()
+  await page.getByRole('dialog').getByRole('button', { name: 'Abrir archivo', exact: true }).click()
+  await expect(page.locator('.recentlist')).toContainText('Separadores.dat')
+}
+
+async function dispatchCopy(page: import('@playwright/test').Page) {
+  return page.getByRole('grid').evaluate((grid) => {
+    const clipboardData = new DataTransfer()
+    grid.dispatchEvent(new ClipboardEvent('copy', { bubbles: true, cancelable: true, clipboardData }))
+    return clipboardData.getData('text/plain')
+  })
+}
+
+test('copia íntegra de celdas largas y de un rango fuera de pantalla', async ({ page }) => {
+  const copied = await mockClipboard(page)
+  // Use Chromium's real ClipboardItem and its deferred Blob, without writing
+  // to the system clipboard. Other tests cover the writeText fallback.
+  await page.evaluate(() => {
+    navigator.clipboard.write = async ([item]) => {
+      const blob = await item.getType('text/plain')
+      await navigator.clipboard.writeText(await blob.text())
+    }
+  })
+  const long = 'a'.repeat(5000) + '\tfin'
+  const table = ['id,texto,valor', '1,"' + long + '",9007199254740993']
+  for (let i = 2; i <= 1000; i++) table.push(i + ',fila,0')
+  await openTable(page, table.join('\n'))
+  await expect(page.locator('.resultcount')).toHaveText('1.000 filas')
+  const row = page.locator('.tr').first()
+  await row.locator('.td').nth(1).click()
+  await page.keyboard.press('Shift+ArrowRight')
+  await dispatchCopy(page)
+  await expect.poll(copied).toEqual(['"' + long + '"\t9007199254740993'])
+  await row.locator('.rowactions').click()
+  await page.getByRole('button', { name: 'Copiar como JSON' }).click()
+  await expect.poll(async () => (await copied()).length).toBe(2)
+  expect(JSON.parse((await copied())[1])).toEqual([{ texto: long, valor: '9007199254740993' }])
+  await row.locator('.rowactions').click()
+  await page.getByRole('button', { name: 'Copiar como SQL INSERT' }).click()
+  await expect.poll(async () => (await copied())[2]).toContain("'9007199254740993'")
+  await row.locator('.td').first().click()
+  await page.keyboard.press('Shift+End')
+  await expect(page.locator('.selsummary')).toContainText('Suma 500.500')
+  await expect(page.locator('.selsummary')).not.toContainText('parcial')
+  await dispatchCopy(page)
+  const ids = Array.from({ length: 1000 }, (_, i) => i + 1)
+  await expect.poll(async () => (await copied())[3]).toBe(ids.join('\n'))
+  await page.locator('.tr').last().locator('.rowactions').click()
+  await page.getByRole('button', { name: 'Copiar como JSON' }).click()
+  await expect.poll(async () => (await copied()).length).toBe(5)
+  expect(JSON.parse((await copied())[4])).toEqual(ids.map((id) => ({ id })))
+})
+
+test('avisa antes de copiar una selección que supera el límite', async ({ page }) => {
+  const copied = await mockClipboard(page)
+  await page.locator('.tr .td').first().click()
+  await page.keyboard.press('Shift+End')
+  await expect(page.locator('.selsummary')).toContainText('parcial')
+  expect(await dispatchCopy(page)).toBe('')
+  await expect(page.getByRole('alert')).toContainText('5.000 celdas')
+  expect(await copied()).toEqual([])
+})
+
+test('copia JSON sin colisiones de cabecera y con identificadores exactos', async ({ page }) => {
+  const copied = await mockClipboard(page)
+  await openTable(page, 'id,id,id (2),__proto__\n1,2,3,9007199254740993\n')
+  await page.locator('.rowactions').first().click()
+  await page.getByRole('button', { name: 'Copiar como JSON' }).click()
+  await expect.poll(async () => (await copied()).length).toBe(1)
+  expect(JSON.parse((await copied())[0])).toEqual([
+    { id: 1, 'id (3)': 2, 'id (2)': 3, ['__proto__']: '9007199254740993' },
+  ])
+})
+
+test('selección del objeto JSON completo y exportación TSV explícita', async ({ page }) => {
+  writeFileSync(delimited, '{"id":1,"productos":[{"x":3}],"moneda":"EUR"}')
+  await page.getByRole('button', { name: 'Abrir con vista previa' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Formato', { exact: true }).selectOption('json_root')
+  await expect(dialog.locator('table')).toContainText('moneda')
+  await dialog.getByRole('button', { name: 'Abrir archivo', exact: true }).click()
+  await expect(page.locator('.tr').first()).toContainText('EUR')
+  await expect(page.locator('.tr').first()).toContainText('[{"x":3}]')
+  await page.getByRole('button', { name: 'Guardar como', exact: true }).click()
+  const format = dialog.getByLabel('Formato', { exact: true })
+  await format.selectOption('tsv')
+  await expect(format).toHaveValue('tsv')
+})
+
+test('al pulsar un grupo se respeta la distinción entre mayúsculas y minúsculas', async ({ page }) => {
+  await openTable(page, 'clave,importe\nALFA,3\nalfa,5\nALFA,9\n')
+  const filters = page.getByRole('dialog')
+  await page.getByRole('button', { name: 'Filtros', exact: true }).click()
+  await filters.getByLabel('Columna', { exact: true }).selectOption({ label: 'importe' })
+  await filters.getByLabel('Valor', { exact: true }).fill('3')
+  await filters.getByText('Añadir grupo').click()
+  await filters.getByLabel('Combinar grupos').selectOption('any')
+  await filters.getByLabel('Columna', { exact: true }).nth(1).selectOption({ label: 'importe' })
+  await filters.getByLabel('Valor', { exact: true }).nth(1).fill('5')
+  await filters.getByText('Aplicar filtros').click()
+  await expect(page.locator('.resultcount')).toHaveText('2 de 3 filas')
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page.getByRole('button', { name: 'Agrupar por…' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Agrupar por', { exact: true }).selectOption({ label: 'clave' })
+  await dialog.getByRole('button', { name: 'Calcular', exact: true }).click()
+  await dialog.locator('.grouptable tbody tr', { hasText: /ALFA/ }).click()
+  await expect(page.locator('.resultcount')).toHaveText('1 de 3 filas')
+  await expect(page.locator('.tr').first()).toContainText('ALFA')
+})
+
+test('el TSV del comparador solo contiene las muestras del tipo elegido', async ({ page }) => {
+  const copied = await mockClipboard(page)
+  await openTable(page, 'Pedido;Ciudad\nPED-1;Vigo\nPED-2;Sevilla\n')
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page.getByRole('button', { name: 'Comparar con otro archivo…' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Comparar con', { exact: true }).selectOption({ label: 'Pedidos.csv' })
+  await dialog.getByRole('button', { name: 'Comparar', exact: true }).click()
+  await dialog.locator('.difffilters').getByText('Modificadas').click()
+  await expect(dialog.locator('tbody tr')).toHaveCount(2)
+  await dialog.getByRole('button', { name: 'Copiar TSV' }).click()
+  await expect.poll(async () => (await copied()).length).toBe(1)
+  const lines = (await copied())[0].split('\n')
+  expect(lines).toHaveLength(3)
+  expect(lines.slice(1).every((line) => line.startsWith('Modificada\t'))).toBe(true)
+})
+
+test('la vista temporal de duplicados permite recuperar la búsqueda y refinarla', async ({ page }) => {
+  await openTable(page, 'clave,color\nA,rojo\nA,rojo2\nB,rojounico\nC,azul\n')
+  const search = page.getByLabel('Buscar en la tabla')
+  await search.fill('rojo')
+  await expect(page.locator('.resultcount')).toHaveText('3 de 4 filas')
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page.getByRole('button', { name: 'Buscar duplicados…' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('button', { name: 'Ninguna', exact: true }).click()
+  await dialog.locator('.dupcols label', { hasText: 'clave' }).click()
+  await dialog.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await dialog.getByRole('button', { name: 'Ver duplicados en tabla' }).click()
+  await expect(page.locator('.resultcount')).toHaveText('2 de 4 filas')
+  await page.getByTitle('Volver a la vista anterior').click()
+  await expect(page.locator('.resultcount')).toHaveText('3 de 4 filas')
+  await search.fill('rojounico')
+  await expect(page.locator('.resultcount')).toHaveText('1 de 4 filas')
+  await expect(page.locator('.tr').first()).toContainText('rojounico')
+})
+
+async function compareOrders(page: import('@playwright/test').Page) {
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page.getByRole('button', { name: 'Comparar con otro archivo…' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Comparar con', { exact: true }).selectOption({ label: 'Pedidos.csv' })
+  await dialog.getByLabel('Emparejar por', { exact: true }).selectOption({ label: 'Pedido' })
+  return dialog
+}
+
+test('el modo en disco pagina, filtra fuera de la muestra y exporta el ámbito seleccionado', async ({
+  page,
+}) => {
+  const copied = await mockClipboard(page)
+  await openTable(page, 'Pedido;Ciudad\nPED-34850;CAMBIADA\nZZZ;Madrid\n')
+  const dialog = await compareOrders(page)
+  const mode = dialog.getByLabel('Modo de comparación')
+  await expect(mode).toHaveValue('quick')
+  await mode.selectOption('disk')
+  await dialog.getByRole('button', { name: 'Comparar', exact: true }).click()
+  const pager = dialog.locator('.diffpager')
+  await expect(pager).toContainText('1–100 de 24.851')
+  await expect(dialog.locator('tbody tr')).toHaveCount(100)
+  await dialog.getByRole('button', { name: 'Página siguiente' }).click()
+  await expect(pager).toContainText('101–200')
+  await dialog.getByLabel('Página de diferencias').fill('249')
+  await dialog.getByRole('button', { name: 'Ir', exact: true }).click()
+  await expect(pager).toContainText('24.801–24.851')
+  await expect(dialog.locator('tbody tr').last()).toContainText('ZZZ')
+  await dialog.getByRole('button', { name: 'Exportar todo a TSV' }).click()
+  await expect(dialog.getByRole('status')).toContainText('24.851 diferencias')
+  await expect.poll(() => page.evaluate(() => (window as any).__diffSave.filter)).toBe('all')
+  await dialog.locator('.difffilters').getByText('Eliminadas').click()
+  await expect(pager).toContainText('1–1 de 1')
+  await dialog.getByRole('button', { name: 'Copiar página TSV' }).click()
+  await expect.poll(async () => (await copied())[0]).toContain('Eliminada\tZZZ')
+  await dialog.getByRole('button', { name: 'Exportar filtro a TSV' }).click()
+  await expect.poll(() => page.evaluate(() => (window as any).__diffSave.filter)).toBe('removed')
+  await dialog.locator('.difffilters').getByText('Modificadas').click()
+  await expect(dialog.locator('tbody')).toContainText('CAMBIADA')
+  await dialog.getByRole('button', { name: 'Listo' }).click()
+  await expect(dialog).toHaveCount(0)
+})
+
+test('elige el modo en disco automáticamente por encima de 200.000 filas', async ({ page }) => {
+  await openTable(page, 'Pedido;Ciudad\n' + 'ZZZ;Vigo\n'.repeat(200001))
+  await expect(page.locator('.resultcount')).toHaveText('200.001 filas')
+  const dialog = await compareOrders(page)
+  await expect(dialog.getByLabel('Modo de comparación')).toHaveValue('disk')
+  await dialog.getByRole('button', { name: 'Comparar', exact: true }).click()
+  await expect(dialog.locator('.statsgrid')).toContainText('200.001', { timeout: 15000 })
+  await dialog.locator('.difffilters').getByText('Eliminadas').click()
+  await expect(dialog.locator('.diffpager')).toContainText('1–100 de 200.001')
+  await dialog.getByLabel('Página de diferencias').fill('2001')
+  await dialog.getByRole('button', { name: 'Ir', exact: true }).click()
+  await expect(dialog.locator('tbody tr')).toHaveCount(1)
+  await expect(dialog.locator('tbody')).toContainText('ZZZ (#200001)')
+  await page.setViewportSize({ width: 840, height: 600 })
+  await expect(dialog.getByRole('button', { name: 'Listo' })).toBeInViewport()
+  await expect(dialog.locator('tbody tr')).toBeInViewport()
+  await page.screenshot({ path: '.build/diff-disk.png' })
+})
+
+test('diff avanzado permite emparejar, excluir y recuperar una configuración local', async ({ page }) => {
+  await openTable(page, 'Pedido;Lugar;Ignorada\nPED-34850;Ficticia;X\n')
+  const dialog = await compareOrders(page)
+  await dialog.getByLabel('Modo de comparación').selectOption('disk')
+  await dialog.locator('summary').click()
+  const option = await dialog
+    .getByLabel('Emparejar Lugar')
+    .locator('option')
+    .filter({ hasText: 'Ciudad' })
+    .getAttribute('value')
+  await dialog.getByLabel('Emparejar Lugar').selectOption(option!)
+  await dialog.getByLabel('Clave Lugar').check()
+  await dialog.getByLabel('Ignorar acentos').check()
+  await dialog.getByLabel('Tolerancia absoluta').fill('0,05')
+  await dialog.getByLabel('Nombre de configuración').fill('Cruce local')
+  await dialog.getByRole('button', { name: 'Guardar', exact: true }).click()
+  await dialog.getByRole('button', { name: 'Excluir todas' }).click()
+  await dialog.getByLabel('Configuraciones de comparación').selectOption({ label: 'Cruce local' })
+  await expect(dialog.getByLabel('Clave Lugar')).toBeChecked()
+  await expect(dialog.getByLabel('Tolerancia absoluta')).toHaveValue('0,05')
+  await dialog.getByLabel('Clave Lugar').uncheck()
+  await dialog.getByRole('button', { name: 'Comparar', exact: true }).click()
+  await dialog.locator('.difffilters').getByText('Modificadas').click()
+  await expect(dialog.locator('.oldvalue')).toContainText('Ficticia')
+  await expect(dialog.locator('.newvalue')).toContainText('Ciudad')
+  await dialog.getByRole('button', { name: 'Ver fila', exact: true }).click()
+  await expect(dialog.locator('.pairline')).toHaveCount(2)
+  await dialog.getByRole('button', { name: /Guardar plan de conciliación/ }).click()
+  await expect.poll(() => page.evaluate(() => (window as any).__diffSave.patch)).toBe(true)
+  await page.screenshot({ path: '.build/compare-advanced.png' })
+})
+
+test('comparación visual resalta tramos, lista columnas excluidas y salta a la fila', async ({ page }) => {
+  await openTable(page, 'Pedido;Ciudad;Importe\nPED-34850;Madriz;100\n')
+  const dialog = await compareOrders(page)
+  await dialog.locator('summary').click()
+  await dialog.getByLabel('Emparejar Importe').selectOption('-1')
+  await dialog.getByRole('button', { name: 'Comparar', exact: true }).click()
+  await expect(dialog).toContainText('Excluidas: Importe.')
+  await dialog.locator('.difffilters').getByText('Modificadas').click()
+  await expect(dialog.locator('del.diffdel')).toHaveText('z')
+  await expect(dialog.locator('ins.diffins')).toHaveText('d')
+  await dialog.getByRole('button', { name: 'B 1', exact: true }).click()
+  await expect(dialog).toHaveCount(0)
+  await expect(page.locator('.filename h1')).toHaveText('Pedidos.csv')
+  await expect(page.locator('.statusbar')).toContainText('Fila 1')
 })

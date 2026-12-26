@@ -43,7 +43,7 @@ impl Document {
                 width,
                 h.layout.clone(),
                 h.edits.clone(),
-                v.ids.clone(),
+                v.visible_ids().cloned(),
                 v.revision,
             )
         };
@@ -115,14 +115,9 @@ impl Document {
                 if !req.dry_run {
                     let key = layout.key(col);
                     let before = edits.get(&source).and_then(|m| m.get(&key)).cloned();
-                    let base = layout.base_value(&row, col, source);
-                    // Wait: row is already materialized; only keep `after` when different from base.
-                    // Check exact base directly from edits when overriding an already-edited cell.
-                    let after = if before.is_none() && replaced.as_bytes() == base {
-                        None
-                    } else {
-                        Some(replaced)
-                    };
+                    // read_logical already applied the layout. Only a previous edit
+                    // needs comparison with the physical source below.
+                    let after = Some(replaced);
                     if before != after {
                         changes.push(Change {
                             id,

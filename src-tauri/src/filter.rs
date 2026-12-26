@@ -82,6 +82,7 @@ enum TextOp {
     Contains,
     NotContains,
     Eq,
+    Exact,
     Neq,
     Starts,
     Ends,
@@ -176,6 +177,7 @@ impl CompiledRule {
                             !hay.to_lowercase().contains(folded)
                         }
                     }
+                    TextOp::Exact => hay == value,
                     TextOp::Eq => {
                         if !case_sensitive && hay.is_ascii() {
                             hay.eq_ignore_ascii_case(value)
@@ -293,6 +295,12 @@ pub fn compile(query: &Query, width: usize) -> Result<Filter, String> {
                 "notContains" => CompiledRule::Text {
                     column: rule.column,
                     op: TextOp::NotContains,
+                    value: rule.value.clone(),
+                    folded,
+                },
+                "exact" => CompiledRule::Text {
+                    column: rule.column,
+                    op: TextOp::Exact,
                     value: rule.value.clone(),
                     folded,
                 },

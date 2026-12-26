@@ -39,6 +39,7 @@ export function ImportDialog({
   const isExcel = kind === 'xlsx'
   const isParquet = kind === 'parquet'
   const sheets = preview?.sheets ?? result?.preview?.sheets ?? []
+  const emptySheet = isExcel && preview?.width === 0
   const invalid = !isJson && !isExcel && !isParquet && custom && !literal
   const value = custom ? 'custom' : f.collapseSpaces ? 'spaces' : (f.separator ?? '')
   useEffect(() => {
@@ -79,7 +80,7 @@ export function ImportDialog({
       <form
         onSubmit={(e) => {
           e.preventDefault()
-          if (!preview || invalid) return
+          if (!preview || invalid || emptySheet) return
           apply(preview.format)
           close()
         }}
@@ -128,12 +129,13 @@ export function ImportDialog({
                       onChange={(e) =>
                         set({
                           ...f,
-                          kind: e.target.value as 'json' | 'jsonl',
+                          kind: e.target.value as 'json' | 'json_root' | 'jsonl',
                           flatten: f.flatten ?? true,
                         })
                       }
                     >
-                      <option value="json">JSON (array u objeto)</option>
+                      <option value="json">JSON (array o respuesta de API)</option>
+                      <option value="json_root">JSON (objeto completo)</option>
                       <option value="jsonl">JSON Lines (.jsonl)</option>
                     </select>
                   </label>
@@ -310,6 +312,7 @@ export function ImportDialog({
           </section>
           {preview &&
             [
+              emptySheet && 'Esta hoja está vacía. Selecciona otra hoja para abrir el libro.',
               preview.width === 1 &&
                 'Solo se ha encontrado una columna. Prueba otro separador si esperabas varias.',
               preview.uneven &&
@@ -334,7 +337,7 @@ export function ImportDialog({
           <button type="button" className="btn" onClick={close}>
             Cancelar
           </button>
-          <button type="submit" className="btn primary" disabled={!preview || invalid}>
+          <button type="submit" className="btn primary" disabled={!preview || invalid || emptySheet}>
             {opening ? 'Abrir archivo' : 'Volver a leer'}
           </button>
         </footer>

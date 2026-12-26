@@ -348,3 +348,61 @@ fn parquet_preview_open_filter_groupby_and_export() {
         .unwrap();
     assert_eq!(n_csv, 3);
 }
+
+#[test]
+fn excel_skips_empty_first_sheet_and_keeps_selector_on_empty_sheet() {
+    let mut wb = Workbook::new();
+    wb.add_worksheet()
+        .set_name("Inicio")
+        .unwrap()
+        .write_blank(0, 0, &rust_xlsxwriter::Format::new().set_bold())
+        .unwrap();
+    let data = wb.add_worksheet();
+    data.set_name("Ventas").unwrap();
+    data.write_string(0, 0, "ID").unwrap();
+    data.write_number(1, 0, 42).unwrap();
+    let file = Builder::new().suffix(".xlsx").tempfile().unwrap();
+    wb.save(file.path()).unwrap();
+    let preview = Document::preview(Some(file.path().into()), Format::default()).unwrap();
+    assert_eq!(preview.sheets, ["Inicio", "Ventas"]);
+    assert_eq!(preview.format.sheet.as_deref(), Some("Ventas"));
+    assert_eq!(
+        open_path(file.path(), Format::default())
+            .cell(0, 0)
+            .unwrap(),
+        "42"
+    );
+    let fmt = Format {
+        sheet: Some("Inicio".into()),
+        ..Default::default()
+    };
+    let empty = Document::preview(Some(file.path().into()), fmt.clone()).unwrap();
+    assert_eq!(empty.width, 0);
+    assert_eq!(empty.sheets, ["Inicio", "Ventas"]);
+    assert!(Document::open(Some(file.path().into()), fmt).is_err());
+}
+
+#[test]
+fn xlsx_preserves_large_identifiers_and_explicit_trailing_empty_rows() {
+    let mut f = Builder::new().suffix(".csv").tempfile().unwrap();
+    f.write_all(b"code,zip\n9007199254740993,08001\n1234567890123456,10000\n,\n,\n")
+        .unwrap();
+    let doc = open_path(f.path(), Format::default());
+    let out = Builder::new().suffix(".xlsx").tempfile().unwrap();
+    assert_eq!(
+        doc.save_with(
+            out.path(),
+            SaveOptions {
+                format: Some("xlsx".into()),
+                ..Default::default()
+            }
+        )
+        .unwrap(),
+        4
+    );
+    let back = open_path(out.path(), Format::default());
+    assert_eq!(back.status().total, 4);
+    assert_eq!(back.row_values(0).unwrap(), ["9007199254740993", "08001"]);
+    assert_eq!(back.row_values(1).unwrap(), ["1234567890123456", "10000"]);
+    assert_eq!(back.row_values(3).unwrap(), ["", ""]);
+}

@@ -110,22 +110,64 @@ fn cell_to_string(cell: &Data) -> String {
     }
 }
 
-pub(super) fn preview_excel(path: &Path, format: &Format) -> Result<Preview> {
+fn excel_sheet(
+    path: &Path,
+    requested: Option<&str>,
+) -> Result<(Vec<String>, String, calamine::Range<Data>)> {
     let mut wb = open_workbook_auto(path)
         .map_err(|e| format!("No se pudo abrir el archivo de Excel: {e}"))?;
     let sheets = wb.sheet_names().to_vec();
     if sheets.is_empty() {
         return Err("El libro de Excel no contiene hojas.".into());
     }
-    let sheet = format
-        .sheet
-        .as_deref()
-        .filter(|s| sheets.iter().any(|x| x == s))
-        .unwrap_or(&sheets[0])
-        .to_owned();
-    let range = wb
-        .worksheet_range(&sheet)
-        .map_err(|e| format!("No se pudo leer la hoja «{sheet}»: {e}"))?;
+    for name in &sheets {
+        if requested.is_some_and(|s| s != name) {
+            continue;
+        }
+        let range = if let calamine::Sheets::Xlsx(book) = &mut wb {
+            // worksheet_range discards every blank, even explicitly written
+            // trailing records. Keep row markers in column A without extending
+            // the sheet to include formatting on unused columns.
+            let mut reader = match book.worksheet_cells_reader(name) {
+                Ok(reader) => reader,
+                Err(calamine::XlsxError::NotAWorksheet(_)) => continue,
+                Err(e) => return Err(format!("No se pudo leer la hoja «{name}»: {e}")),
+            };
+            let mut cells = Vec::new();
+            while let Some(cell) = reader.next_cell().map_err(err)? {
+                let pos = cell.get_position();
+                if pos.1 == 0 || !matches!(cell.get_value(), calamine::DataRef::Empty) {
+                    cells.push(calamine::Cell::new(
+                        pos,
+                        Data::from(cell.get_value().clone()),
+                    ));
+                }
+            }
+            // A sheet with only cell formatting has no records to open.
+            if cells
+                .iter()
+                .all(|cell| matches!(cell.get_value(), Data::Empty))
+            {
+                cells.clear();
+            }
+            calamine::Range::from_sparse(cells).map_err(err)?
+        } else {
+            wb.worksheet_range(name)
+                .map_err(|e| format!("No se pudo leer la hoja «{name}»: {e}"))?
+        };
+        if requested.is_some() || !range.is_empty() {
+            return Ok((sheets.clone(), name.clone(), range));
+        }
+    }
+    Err(if requested.is_some() {
+        "La hoja seleccionada no está disponible.".into()
+    } else {
+        "El libro no contiene hojas con datos.".into()
+    })
+}
+
+pub(super) fn preview_excel(path: &Path, format: &Format) -> Result<Preview> {
+    let (sheets, sheet, range) = excel_sheet(path, format.sheet.as_deref())?;
     let mut columns = Vec::new();
     let mut rows = Vec::new();
     let mut width = 0usize;
@@ -171,9 +213,6 @@ pub(super) fn preview_excel(path: &Path, format: &Format) -> Result<Preview> {
             columns.push(format!("Columna {}", i + 1));
         }
     }
-    if width == 0 {
-        return Err("La hoja seleccionada está vacía.".into());
-    }
     Ok(Preview {
         format: Format {
             separator: Some(",".into()),
@@ -198,19 +237,7 @@ pub(super) fn transcode_excel(
     path: &Path,
     sheet: Option<&str>,
 ) -> Result<(tempfile::NamedTempFile, u64, String)> {
-    let mut wb = open_workbook_auto(path)
-        .map_err(|e| format!("No se pudo abrir el archivo de Excel: {e}"))?;
-    let sheets = wb.sheet_names().to_vec();
-    if sheets.is_empty() {
-        return Err("El libro de Excel no contiene hojas.".into());
-    }
-    let chosen = sheet
-        .filter(|s| sheets.iter().any(|x| x == s))
-        .unwrap_or(&sheets[0])
-        .to_owned();
-    let range = wb
-        .worksheet_range(&chosen)
-        .map_err(|e| format!("No se pudo leer la hoja «{chosen}»: {e}"))?;
+    let (_, chosen, range) = excel_sheet(path, sheet)?;
     if range.is_empty() {
         return Err("La hoja seleccionada está vacía.".into());
     }
@@ -253,6 +280,18 @@ fn parse_exportable_number(raw: &str) -> Option<f64> {
     if s.contains('.') && s.contains(',') {
         return None;
     }
+    // Excel retains at most 15 significant decimal digits. Long codes
+    // must reach the writer as strings, before a lossy floating point parse.
+    let mantissa = unsigned.split(['e', 'E']).next().unwrap_or_default();
+    if mantissa
+        .chars()
+        .filter(char::is_ascii_digit)
+        .skip_while(|c| *c == '0')
+        .count()
+        > 15
+    {
+        return None;
+    }
     let n = filter::decimal(s)?;
     n.is_finite().then_some(n)
 }
@@ -265,6 +304,7 @@ pub(super) fn export_xlsx(
     let mut wb = Workbook::new();
     let ws = wb.add_worksheet_with_constant_memory().map_err(err)?;
     let bold = XlsxFormat::new().set_bold();
+    let blank = XlsxFormat::new().set_num_format("@");
     let mut excel_row: u32 = 0;
 
     if let Some(cols) = header {
@@ -294,6 +334,9 @@ pub(super) fn export_xlsx(
                 "Excel admite un máximo de {EXCEL_MAX_COLS} columnas; la fila tiene {}.",
                 cells.len()
             ));
+        }
+        if cells.iter().all(String::is_empty) {
+            ws.write_blank(excel_row, 0, &blank).map_err(err)?;
         }
         for (c, val) in cells.iter().enumerate() {
             if let Some(num) = parse_exportable_number(val) {

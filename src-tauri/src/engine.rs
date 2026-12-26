@@ -1,6 +1,7 @@
 use crate::filter::{self, Query};
 mod analytics;
 mod delimited;
+mod diff;
 mod formats;
 mod indexing;
 mod json;
@@ -10,9 +11,9 @@ mod replace;
 mod stats;
 mod structure;
 pub use analytics::{
-    DiffCell, DiffRequest, DiffResult, DiffRow, DuplicateRequest, DuplicateResult, GroupRequest,
-    GroupResult, GroupRow, TransformRequest,
+    DuplicateRequest, DuplicateResult, GroupRequest, GroupResult, GroupRow, TransformRequest,
 };
+pub use diff::{DiffRules, Normalization, DiffArchive, DiffCell, DiffRequest, DiffResult, DiffRow, DIFF_PAGE_SIZE};
 use csv::{ByteRecord, ReaderBuilder};
 use delimited::{DataReader, Delimiter, Encoding, RecordWriter, SAMPLE_BYTES};
 use encoding_rs::WINDOWS_1252;
@@ -113,6 +114,7 @@ pub struct Status {
     pub undo: bool,
     pub redo: bool,
     pub changes: usize,
+    pub duplicates_only: bool,
 }
 #[derive(Serialize, Debug)]
 pub struct Row {
@@ -191,7 +193,14 @@ struct View {
     filter: Option<filter::Filter>,
     sorts: Vec<Sort>,
     ids: Option<Arc<Vec<u64>>>,
+    // A temporary duplicate selection is never a candidate set for query refinement.
+    duplicates: Option<Arc<Vec<u64>>>,
     revision: u64,
+}
+impl View {
+    fn visible_ids(&self) -> Option<&Arc<Vec<u64>>> {
+        self.duplicates.as_ref().or(self.ids.as_ref())
+    }
 }
 pub struct Document {
     path: Option<PathBuf>,
@@ -474,7 +483,7 @@ impl Document {
                     logical_bytes.as_slice()
                 };
                 let detected_json =
-                    json::detect_json(logical_path.as_deref(), probe_bytes, &format);
+                    json::detect_json(logical_path.as_deref(), probe_bytes, &format, encoding);
                 if let Some(jkind) = detected_json {
                     let flatten = format.flatten.unwrap_or(true);
                     let gz_arc = gz_tmp.map(Arc::new);
@@ -509,7 +518,7 @@ impl Document {
                     } else {
                         source(&path, &sample, &None)?
                     };
-                    let (tmp, utf8_size) = delimited::transcode_utf16(reader, encoding)?;
+                    let (tmp, utf8_size) = delimited::transcode_to_utf8(reader, encoding)?;
                     let mut probe = vec![0; utf8_size.min(SAMPLE_BYTES as u64) as usize];
                     let mut reopened = tmp.reopen().map_err(err)?;
                     reopened.read_exact(&mut probe).map_err(err)?;
@@ -798,7 +807,8 @@ impl Document {
         let total = h.layout.count(ix.total);
         Status {
             total,
-            count: v.ids.as_ref().map_or(total, |m| m.len() as u64),
+            count: v.visible_ids().map_or(total, |m| m.len() as u64),
+            duplicates_only: v.duplicates.is_some(),
             ready: ix.ready,
             progress: if ix.ready {
                 1.0
@@ -898,7 +908,7 @@ impl Document {
             (
                 h.layout.clone(),
                 h.edits.clone(),
-                v.ids.clone(),
+                v.visible_ids().cloned(),
                 h.layout.count(ix.total),
                 h.layout.width(ix.width),
             )
@@ -938,6 +948,57 @@ impl Document {
         }
         Ok(rows)
     }
+    // Resolve the selection against one view revision, independently of the
+    // virtualized viewport. Return complete cells in the requested visual order.
+    pub fn range_values(
+        &self,
+        start: u64,
+        count: usize,
+        columns: &[usize],
+        revision: u64,
+    ) -> Result<Vec<Vec<String>>> {
+        if count == 0 || columns.is_empty() || count.saturating_mul(columns.len()) > 5_000 {
+            return Err("Selecciona entre 1 y 5.000 celdas.".into());
+        }
+        let (layout, edits, ids) = {
+            let h = self.history.lock().unwrap();
+            let (total, width) = self.ready(&h)?;
+            let v = self.view.read().unwrap();
+            let ids = v.visible_ids();
+            let len = ids.map_or(total, |rows| rows.len() as u64);
+            if revision != v.revision
+                || start.saturating_add(count as u64) > len
+                || columns.iter().any(|&col| col >= width)
+            {
+                return Err("La selección ha cambiado. Vuelve a seleccionarla.".into());
+            }
+            (h.layout.clone(), h.edits.clone(), ids.cloned())
+        };
+        let mut reader = self.new_reader()?;
+        let mut next = None;
+        let mut row = ByteRecord::new();
+        let mut result = Vec::with_capacity(count);
+        let mut remaining = 32 * 1024 * 1024usize;
+        for pos in start..start + count as u64 {
+            let id = ids.as_ref().map_or(pos, |rows| rows[pos as usize]);
+            self.read_logical(&mut reader, &mut next, id, &mut row, &layout, &edits)?;
+            let mut values = Vec::with_capacity(columns.len());
+            for &column in columns {
+                let s = text(&row, column);
+                remaining = remaining
+                    .checked_sub(s.len())
+                    .ok_or("La selección supera 32 MiB. Selecciona menos celdas.")?;
+                values.push(s.to_owned());
+            }
+            result.push(values);
+        }
+        self.check_source()?;
+        if self.view.read().unwrap().revision != revision {
+            return Err("La vista cambió durante la lectura. Vuelve a copiar.".into());
+        }
+        Ok(result)
+    }
+
     fn raw(&self, h: &History, id: u64, column: usize) -> Result<ByteRecord> {
         let ix = self.index.read().unwrap();
         if id >= h.layout.count(ix.total) || column >= h.layout.width(ix.width) {
@@ -1141,7 +1202,7 @@ impl Document {
             }
         }
         let export_format = options.format.as_deref().unwrap_or("csv");
-        if !matches!(export_format, "csv" | "json" | "jsonl" | "xlsx") {
+        if !matches!(export_format, "csv" | "tsv" | "json" | "jsonl" | "xlsx") {
             return Err("Formato de exportación no válido.".into());
         }
         // Row numbers and column keys must refer to the same revision as the view.
@@ -1150,7 +1211,7 @@ impl Document {
             let (total, width) = self.ready(&h)?;
             let view = self.view.read().unwrap();
             let ids = if options.filtered {
-                view.ids.clone()
+                view.visible_ids().cloned()
             } else {
                 None
             };
@@ -1212,7 +1273,7 @@ impl Document {
                 // Write Excel workbook directly into temp file path, then persist atomically.
                 formats::export_xlsx(tmp.path(), header_vec.as_deref(), iter)?;
             } else if export_format == "json" || export_format == "jsonl" {
-                let headers: Vec<String> = if layout.live() {
+                let mut headers: Vec<String> = if layout.live() {
                     layout.metadata()
                 } else {
                     self.base_columns(width)
@@ -1220,6 +1281,7 @@ impl Document {
                 .into_iter()
                 .map(|c| c.name)
                 .collect();
+                json::disambiguate_headers(&mut headers);
                 let mut w = BufWriter::with_capacity(128 * 1024, tmp.as_file_mut());
                 let is_array = export_format == "json";
                 if is_array {
@@ -1251,7 +1313,13 @@ impl Document {
                 if options.bom {
                     tmp.as_file_mut().write_all(b"\xef\xbb\xbf").map_err(err)?;
                 }
-                let mut w = RecordWriter::new(tmp.as_file_mut(), &self.delimiter);
+                let tab = Delimiter::from_raw("\t".into(), vec![b'\t'], false);
+                let delimiter = if export_format == "tsv" {
+                    &tab
+                } else {
+                    &self.delimiter
+                };
+                let mut w = RecordWriter::new(tmp.as_file_mut(), delimiter);
                 let mut projected = ByteRecord::new();
                 let select = |src: &ByteRecord, dst: &mut ByteRecord, cols: &[usize]| {
                     dst.clear();

@@ -2278,3 +2278,217 @@ select.mode {
     max-height: 120px;
   }
 }
+
+/* Large comparison reports are paged by the engine. */
+.formstack.diffbody {
+  gap: 12px;
+}
+.diffbody > * {
+  flex-shrink: 0;
+}
+.readoptions.diffoptions {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.18fr);
+}
+.diffoptions label,
+.diffoptions select {
+  min-width: 0;
+}
+.diffactions,
+.diffpager,
+.diffprogress,
+.formstack .diffpager label:not(.check) {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+.diffactions label,
+.diffpager > span:first-child {
+  margin-right: auto;
+}
+.diffpager,
+.diffprogress {
+  font-size: 12px;
+  color: var(--sub);
+  font-variant-numeric: tabular-nums;
+  flex-wrap: wrap;
+}
+.diffpager input {
+  width: 82px;
+}
+.diffprogress progress {
+  accent-color: var(--brand);
+  flex: 1;
+}
+.diffbody .grouptablewrap {
+  max-height: min(32vh, 300px);
+}
+.diffbody td.diffkey,
+.diffbody td.diffchanges {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap !important;
+  user-select: text;
+}
+@media (max-width: 690px) {
+  .readoptions.diffoptions {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.dialogbody:has(.diffbody) h2 {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (max-height: 700px) {
+  .dialogbody:has(.diffbody) header,
+  .dialogbody:has(.diffbody) footer {
+    padding-block: 9px;
+  }
+  .formstack.diffbody {
+    padding-block: 12px;
+    gap: 7px;
+    max-height: calc(94vh - 114px);
+  }
+  .diffbody .statcard {
+    padding-block: 5px;
+  }
+}
+
+.advancedpanel {
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  background: var(--header);
+  font-size: 12px;
+}
+.advancedpanel summary {
+  padding: 8px 11px;
+  color: var(--brand);
+  cursor: pointer;
+  font-weight: 560;
+}
+.advancedpanel fieldset {
+  border: 0;
+  min-width: 0;
+  margin: 0;
+  padding: 0 12px 12px;
+}
+.advancedsettings {
+  display: grid;
+  gap: 10px;
+}
+.profiletools {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.profiletools input,
+.profiletools select {
+  flex: 1;
+  min-width: 130px;
+  max-width: 100%;
+}
+.pairmatrix {
+  max-height: 210px;
+  overflow: auto;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+}
+.pairmatrix > div {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr) minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--faint);
+}
+.pairmatrix .pairhead {
+  position: sticky;
+  top: 0;
+  background: var(--header);
+  font-weight: 600;
+  z-index: 1;
+}
+.pairmatrix select {
+  min-width: 0;
+}
+.pairmatrix input {
+  justify-self: center;
+}
+.planlink {
+  align-self: flex-start;
+  text-align: left;
+}
+.comparedtable {
+  table-layout: fixed;
+}
+.comparedtable th {
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.comparedtable td {
+  vertical-align: top;
+}
+.comparedtable tr {
+  cursor: default !important;
+}
+.comparedtable td.diffpair {
+  padding: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.pairline {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.pairline > div {
+  padding: 6px 10px;
+  border-left: 1px solid var(--faint);
+}
+.pairline small {
+  color: var(--sub);
+  display: block;
+  font-weight: 540;
+}
+.oldvalue {
+  background: #f43f5e18;
+}
+.newvalue {
+  background: #10b9811a;
+}
+.diffdel,
+.diffins {
+  text-decoration: none;
+  border-radius: 3px;
+  padding: 0 2px;
+}
+.diffdel {
+  background: #f43f5e3d;
+}
+.diffins {
+  background: #10b98142;
+}
+.diffpos {
+  font-size: 11px;
+  color: var(--sub);
+  font-variant-numeric: tabular-nums;
+}
+.rowjump {
+  font-size: 11px;
+  padding: 0;
+  font-variant-numeric: tabular-nums;
+}
+@media (max-height: 700px) {
+  .diffbody .planlink {
+    font-size: 11px;
+  }
+  .diffbody .advancedpanel summary {
+    padding-block: 4px;
+  }
+  .formstack.diffbody {
+    gap: 5px;
+  }
+}

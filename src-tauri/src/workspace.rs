@@ -1,7 +1,7 @@
 use crate::{
     engine::{
-        DiffRequest, Document, DuplicateRequest, Format, GroupRequest, ReplaceRequest, Result,
-        SaveOptions, Sort, Structure, TransformRequest,
+        DiffArchive, DiffRequest, DiffRules, Document, DuplicateRequest, Format, GroupRequest,
+        ReplaceRequest, Result, SaveOptions, Sort, Structure, TransformRequest, DIFF_PAGE_SIZE,
     },
     filter::Query,
 };
@@ -47,6 +47,13 @@ pub enum Action {
         limit: usize,
         from: usize,
         to: usize,
+    },
+    RangeValues {
+        id: u32,
+        start: u64,
+        count: usize,
+        columns: Vec<usize>,
+        revision: u64,
     },
     Cell {
         id: u32,
@@ -109,6 +116,26 @@ pub enum Action {
         other: u32,
         options: DiffRequest,
     },
+    DiffOffline {
+        id: u32,
+        other: u32,
+        options: DiffRequest,
+    },
+    Compare {
+        id: u32,
+        other: u32,
+        options: DiffRequest,
+        rules: DiffRules,
+        disk: bool,
+    },
+    DiffPage {
+        report: u32,
+        filter: String,
+        start: u64,
+    },
+    CloseDiff {
+        report: u32,
+    },
     Query {
         id: u32,
         query: Query,
@@ -118,8 +145,16 @@ pub enum Action {
         sorts: Vec<Sort>,
     },
 }
+struct Report {
+    number: u32,
+    owner: u32,
+    other: u32,
+    data: Arc<DiffArchive>,
+}
+
 #[derive(Default)]
 pub struct Workspace {
+    report: Mutex<Option<Report>>,
     docs: Mutex<HashMap<u32, Arc<Document>>>,
     next: AtomicU32,
     pub pending: Mutex<Vec<PathBuf>>,
@@ -140,7 +175,16 @@ impl Workspace {
             .values()
             .any(|d| d.status().changes > 0)
     }
-    pub fn save(&self, id: u32, path: &Path, options: SaveOptions) -> Result<u64> {
+    fn validate_destination(&self, path: &Path) -> Result<()> {
+        if path.parent().is_none_or(|p| p.as_os_str().is_empty()) {
+            return Err("Ruta de destino no válida.".into());
+        }
+        if path
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err("El destino no puede ser un enlace simbólico.".into());
+        }
         if let Ok(p) = path.canonicalize() {
             if self
                 .docs
@@ -152,7 +196,54 @@ impl Workspace {
                 return Err("Selecciona un destino distinto de los archivos abiertos.".into());
             }
         }
+        Ok(())
+    }
+    pub fn save(&self, id: u32, path: &Path, options: SaveOptions) -> Result<u64> {
+        self.validate_destination(path)?;
         self.get(id)?.save_with(path, options)
+    }
+    fn report(&self, number: u32) -> Result<(u32, Arc<DiffArchive>)> {
+        self.report
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|r| r.number == number)
+            .map(|r| (r.owner, r.data.clone()))
+            .ok_or_else(|| "El informe de diferencias ya está cerrado.".into())
+    }
+    pub fn export_patch(&self, number: u32, path: &Path) -> Result<u64> {
+        self.validate_destination(path)?;
+        let (owner, data) = self.report(number)?;
+        data.patch(path, self.get(owner)?.as_ref())
+    }
+    pub fn export_diff(&self, number: u32, filter: &str, path: &Path) -> Result<u64> {
+        self.validate_destination(path)?;
+        let (owner, data) = self.report(number)?;
+        data.export(path, filter, self.get(owner)?.as_ref())
+    }
+    fn run_disk_diff(
+        &self,
+        id: u32,
+        other: u32,
+        options: DiffRequest,
+        rules: DiffRules,
+    ) -> Result<Value> {
+        let owner = self.get(id)?;
+        let b = self.get(other)?;
+        let data = Arc::new(owner.diff_offline_with(&b, options, rules)?);
+        let number = self.next.fetch_add(1, Relaxed) + 1;
+        let rows = data.page("all", 0)?;
+        let response = json!({"summary":data.summary, "report": number, "rows":rows, "pageSize": DIFF_PAGE_SIZE});
+        let mut current = self.report.lock().unwrap();
+        self.get(id)?;
+        self.get(other)?;
+        *current = Some(Report {
+            number,
+            owner: id,
+            other,
+            data,
+        });
+        Ok(response)
     }
     pub fn dispatch(&self, request: Action) -> Result<Value> {
         Ok(match request {
@@ -195,6 +286,10 @@ impl Workspace {
                 if let Some(d) = self.docs.lock().unwrap().remove(&id) {
                     d.close();
                 }
+                self.report
+                    .lock()
+                    .unwrap()
+                    .take_if(|r| r.owner == id || r.other == id);
                 Value::Null
             }
             Action::Page {
@@ -204,6 +299,17 @@ impl Workspace {
                 from,
                 to,
             } => json!(self.get(id)?.page(start, limit, from, to)?),
+            Action::RangeValues {
+                id,
+                start,
+                count,
+                columns,
+                revision,
+            } => {
+                json!(self
+                    .get(id)?
+                    .range_values(start, count, &columns, revision)?)
+            }
             Action::Cell { id, row, column } => json!(self.get(id)?.cell(row, column)?),
             Action::Edit {
                 id,
@@ -234,6 +340,35 @@ impl Workspace {
             Action::Diff { id, other, options } => {
                 let b = self.get(other)?;
                 json!(self.get(id)?.diff(&b, options)?)
+            }
+            Action::DiffOffline { id, other, options } => {
+                self.run_disk_diff(id, other, options, DiffRules::default())?
+            }
+            Action::Compare {
+                id,
+                other,
+                options,
+                rules,
+                disk,
+            } => {
+                if disk {
+                    self.run_disk_diff(id, other, options, rules)?
+                } else {
+                    let b = self.get(other)?;
+                    json!(self.get(id)?.diff_with(&b, options, rules)?)
+                }
+            }
+            Action::DiffPage {
+                report,
+                filter,
+                start,
+            } => {
+                let (_, data) = self.report(report)?;
+                json!(data.page(&filter, start)?)
+            }
+            Action::CloseDiff { report } => {
+                self.report.lock().unwrap().take_if(|r| r.number == report);
+                Value::Null
             }
             Action::Query {
                 id,

@@ -304,3 +304,119 @@ fn jsonl_supports_filter_stats_edit_add_column_undo_and_csv_bom_export() {
     assert!(text.contains("Madrid,1,100,api"));
     assert!(text.contains("Madrid,3,300,api"));
 }
+
+#[test]
+fn literal_paths_and_duplicate_headers_are_never_overwritten() {
+    let f = temp_with_ext(
+        ".json",
+        br#"[{"a":{"b":"nested"},"a.b":"literal"},{"a.b":"later"}]"#,
+    );
+    let doc = load(f.path(), Format::default());
+    let preview = Document::preview(Some(f.path().into()), Format::default()).unwrap();
+    assert_eq!(preview.columns, ["a.b", r"a\.b"]);
+    assert_eq!(doc.row_values(0).unwrap(), ["nested", "literal"]);
+    assert_eq!(doc.row_values(1).unwrap(), ["", "later"]);
+    let csv = temp_with_ext(".csv", b"id,id,id (2),id\n1,2,3,4\n");
+    let doc = load(csv.path(), Format::default());
+    let dir = tempfile::tempdir().unwrap();
+    for format in ["json", "jsonl"] {
+        let path = dir.path().join(format);
+        doc.save_with(
+            &path,
+            SaveOptions {
+                format: Some(format.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let exported: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let value = if format == "json" {
+            &exported[0]
+        } else {
+            &exported
+        };
+        assert_eq!(
+            value,
+            &serde_json::json!({"id":1, "id (3)":2, "id (2)":3, "id (4)":4})
+        );
+    }
+}
+
+#[test]
+fn rejects_content_after_json_root_in_preview_and_on_open() {
+    for s in [
+        r#"[{"id":1}] basura"#,
+        r#"[{"id":1}][{"id":2}]"#,
+        r#"{"id":1} basura"#,
+    ] {
+        let f = temp_with_ext(".json", s.as_bytes());
+        assert!(Document::preview(Some(f.path().into()), Format::default()).is_err());
+        assert!(Document::open(Some(f.path().into()), Format::default()).is_err());
+    }
+}
+
+#[test]
+fn json_root_mode_preserves_nested_object_arrays_and_long_scalar_lists() {
+    let raw = br#"{"id":1,"tags":[1,2,3,4,5,6,7],"productos":[{"x":3}]}"#;
+    let f = temp_with_ext(".json", raw);
+    let fmt = Format {
+        kind: Some("json_root".into()),
+        ..Default::default()
+    };
+    let preview = Document::preview(Some(f.path().into()), fmt.clone()).unwrap();
+    assert_eq!(preview.rows[0], ["1", r#"[{"x":3}]"#, "[1,2,3,4,5,6,7]"]);
+    let doc = load(f.path(), fmt);
+    assert_eq!(doc.row_values(0).unwrap(), preview.rows[0]);
+    assert_eq!(doc.info().format.kind.as_deref(), Some("json_root"));
+    let large = format!(
+        r#"{{"tags":[1,2,3,4,5,6,7],"data":[{{"id":1}},{{"id":2,"blob":"{}"}}]}}"#,
+        "x".repeat(150_000)
+    );
+    let large = temp_with_ext(".json", large.as_bytes());
+    let sample = Document::preview(Some(large.path().into()), Format::default()).unwrap();
+    assert_eq!(sample.rows[0], ["1"]);
+    assert!(sample.incomplete);
+}
+
+#[test]
+fn windows1252_json_preview_and_stream_match_across_buffers() {
+    let a = temp_with_ext(".dat", b"[{\"city\":\"M\xe1laga\"}]");
+    let preview = Document::preview(Some(a.path().into()), Format::default()).unwrap();
+    assert_eq!(preview.rows[0][0], "Málaga");
+    assert_eq!(
+        load(a.path(), Format::default()).cell(0, 0).unwrap(),
+        "Málaga"
+    );
+    for ext in [".json", ".jsonl"] {
+        let mut raw = b"{\"ciudad\":\"M\xe1laga\",\"texto\":\"".to_vec();
+        raw.extend_from_slice(&[0x80; 70_000]);
+        raw.extend_from_slice(b"\"}\n");
+        let f = temp_with_ext(ext, &raw);
+        let preview = Document::preview(Some(f.path().into()), Format::default()).unwrap();
+        assert_eq!(preview.rows[0][0], "Málaga");
+        assert_eq!(preview.format.encoding.as_deref(), Some("Windows-1252"));
+        let doc = load(f.path(), preview.format);
+        assert_eq!(doc.cell(0, 0).unwrap(), "Málaga");
+        assert_eq!(doc.cell(0, 1).unwrap(), "€".repeat(70_000));
+    }
+}
+
+#[test]
+fn literal_dots_and_backslashes_keep_their_names_when_unambiguous() {
+    let f = temp_with_ext(
+        ".json",
+        br#"[{"cliente.id":1,"ruta\\archivo":"x","libre\\.y":3}]"#,
+    );
+    for flatten in [true, false] {
+        let fmt = Format {
+            flatten: Some(flatten),
+            ..Default::default()
+        };
+        let p = Document::preview(Some(f.path().into()), fmt.clone()).unwrap();
+        assert_eq!(p.columns, ["cliente.id", r"libre\.y", r"ruta\archivo"]);
+        let doc = load(f.path(), fmt);
+        let names: Vec<_> = doc.info().columns.into_iter().map(|c| c.name).collect();
+        assert_eq!(names, p.columns);
+        assert_eq!(doc.row_values(0).unwrap(), ["1", "3", "x"]);
+    }
+}

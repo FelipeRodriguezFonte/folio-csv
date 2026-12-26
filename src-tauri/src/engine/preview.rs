@@ -63,7 +63,7 @@ impl Document {
         } else {
             bytes.as_slice()
         };
-        if let Some(jkind) = json::detect_json(logical_path.as_deref(), bytes, &format) {
+        if let Some(jkind) = json::detect_json(logical_path.as_deref(), bytes, &format, encoding) {
             let mut p = json::preview_json(bytes, jkind, encoding, &format, more)?;
             p.format.compressed = compressed;
             return Ok(p);

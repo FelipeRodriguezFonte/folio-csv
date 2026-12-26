@@ -119,14 +119,15 @@ pub(super) fn decode_utf16_sample(bytes: &[u8], enc: Encoding, more: bool) -> Ve
     decoded.into_owned().into_bytes()
 }
 
-pub(super) fn transcode_utf16(
+pub(super) fn transcode_to_utf8(
     mut input: Box<dyn Source>,
     enc: Encoding,
 ) -> Result<(tempfile::NamedTempFile, u64)> {
     let decoder_enc = match enc {
         Encoding::Utf16Le => UTF_16LE,
         Encoding::Utf16Be => UTF_16BE,
-        _ => return Err("Codificación UTF-16 no válida.".into()),
+        Encoding::Windows1252 => WINDOWS_1252,
+        Encoding::Utf8 => return Err("El archivo ya está en UTF-8.".into()),
     };
     let mut decoder = decoder_enc.new_decoder_with_bom_removal();
     let mut tmp = tempfile::NamedTempFile::new().map_err(err)?;

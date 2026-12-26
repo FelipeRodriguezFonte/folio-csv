@@ -26,7 +26,7 @@ async fn pick(preview: Option<bool>) -> Vec<PathBuf> {
             "Datos (CSV, JSON, Excel, Parquet, GZ)",
             &[
                 "csv", "tsv", "txt", "psv", "dat", "json", "jsonl", "ndjson", "gz", "xlsx", "xlsm",
-                "xls", "ods", "parquet",
+                "xlsb", "xls", "ods", "parquet",
             ],
         )
         .add_filter("Todos los archivos", &["*"]);
@@ -80,6 +80,44 @@ async fn export(
     Ok(None)
 }
 #[tauri::command]
+async fn export_diff(
+    report: u32,
+    filter: String,
+    patch: Option<bool>,
+    state: State<'_, Arc<Workspace>>,
+) -> Result<Option<PathBuf>> {
+    let ws = state.inner().clone();
+    let patch = patch.unwrap_or(false);
+    let picker = rfd::AsyncFileDialog::new();
+    let dest = if patch {
+        picker
+            .set_title("Guardar plan de conciliación")
+            .set_file_name("Cambios.jsonl")
+            .add_filter("JSON Lines", &["jsonl"])
+    } else {
+        picker
+            .set_title("Exportar diferencias")
+            .set_file_name("Diferencias.tsv")
+            .add_filter("TSV", &["tsv"])
+    }
+    .save_file()
+    .await;
+    let Some(file) = dest else {
+        return Ok(None);
+    };
+    let path = file.path().to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        if patch {
+            ws.export_patch(report, &path)?;
+        } else {
+            ws.export_diff(report, &filter, &path)?;
+        }
+        Ok(Some(path))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
 fn quit(app: tauri::AppHandle) {
     app.exit(0);
 }
@@ -94,7 +132,12 @@ fn main() {
     let app = tauri::Builder::default()
         .manage(ws.clone())
         .invoke_handler(tauri::generate_handler![
-            dispatch, pending, pick, export, quit
+            dispatch,
+            pending,
+            pick,
+            export,
+            export_diff,
+            quit
         ])
         .build(tauri::generate_context!())
         .expect("No se pudo iniciar Folio CSV");

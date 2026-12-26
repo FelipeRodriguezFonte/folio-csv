@@ -1,3 +1,4 @@
+import { CompareDialog } from './CompareDialog'
 import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { invoke, isTauri } from '@tauri-apps/api/core'
@@ -47,7 +48,7 @@ import {
 } from 'lucide-react'
 import {
   clean,
-  newRule,
+  restrictToValue,
   getSorts,
   request,
   sizeText,
@@ -78,7 +79,6 @@ import {
   type RecentFile,
 } from './model'
 import {
-  CompareDialog,
   Dialog,
   DuplicatesDialog,
   Filters,
@@ -156,6 +156,7 @@ function App() {
   const [pendingSearch, setPendingSearch] = useState(false)
   const searchRef = useRef<HTMLInputElement>(null)
   const grid = useRef<GridApi>(null)
+  const pendingJump = useRef<{ id: number; row: number } | null>(null)
   const latest = useRef(docs)
   latest.current = docs
   const activeRef = useRef(active)
@@ -165,7 +166,7 @@ function App() {
   const task = active ? tasks[active] : undefined
   const busy = !!task || !status?.ready || !!status.error
   const rules = doc?.query.groups.flatMap((g) => g.rules) ?? []
-  const hasView = !!doc && (hasFilters(doc.query) || !!doc.sort)
+  const hasView = !!doc && (hasFilters(doc.query) || !!doc.sort || doc.info.status.duplicatesOnly)
   const close = () => setModal(null)
   const error = (message: unknown) => notify({ message: String(message), error: true })
   const patch = (id: number, p: Partial<Doc> | ((d: Doc) => Partial<Doc>)) =>
@@ -345,6 +346,13 @@ function App() {
       off.forEach((p) => p.then((f) => f()))
     }
   }, [])
+  useEffect(() => {
+    const jump = pendingJump.current
+    if (!jump || jump.id !== active) return
+    pendingJump.current = null
+    const id = requestAnimationFrame(() => grid.current?.go(jump.row))
+    return () => cancelAnimationFrame(id)
+  }, [active])
   useEffect(() => {
     if (native) void getCurrentWindow().setTitle(info ? info.name + ' — Folio CSV' : 'Folio CSV')
   }, [info?.name])
@@ -611,7 +619,7 @@ function App() {
             ? '.json'
             : format === 'jsonl'
               ? '.jsonl'
-              : info.format.separator === '\t'
+              : format === 'tsv' || info.format.separator === '\t'
                 ? '.tsv'
                 : '.csv'
       const name =
@@ -1185,8 +1193,17 @@ function App() {
                 </div>
               )}
             </div>
-            {(rules.length > 0 || getSorts(doc).length > 0) && (
+            {(status.duplicatesOnly || rules.length > 0 || getSorts(doc).length > 0) && (
               <div className="activebar">
+                {status.duplicatesOnly && (
+                  <button
+                    className="chip"
+                    onClick={() => apply(doc.query)}
+                    title="Volver a la vista anterior"
+                  >
+                    Solo duplicados <X />
+                  </button>
+                )}
                 {rules.length > 0 && (
                   <button className="chip" onClick={() => show('filters')}>
                     <ListFilter />
@@ -1281,7 +1298,8 @@ function App() {
             <div className="statusbar">
               <span className="resultcount">
                 <i className={'dot' + (status.error ? ' alert' : '')} />
-                {n(status.count)} {hasFilters(doc.query) ? 'de ' + n(status.total) + ' ' : ''}filas
+                {n(status.count)}{' '}
+                {hasFilters(doc.query) || status.duplicatesOnly ? 'de ' + n(status.total) + ' ' : ''}filas
               </span>
               {selectionSummary && (
                 <>
@@ -1421,7 +1439,7 @@ function App() {
             <ReplaceDialog
               id={doc.id}
               cols={info.columns}
-              hasFilter={hasFilters(doc.query)}
+              hasFilter={hasFilters(doc.query) || status.duplicatesOnly}
               close={close}
               onApplied={(res) => {
                 if (res.status) updateStatus(doc.id, res.status)
@@ -1435,19 +1453,10 @@ function App() {
             <GroupDialog
               id={doc.id}
               cols={info.columns}
-              hasFilter={hasFilters(doc.query) || status.count !== status.total}
+              hasFilter={hasFilters(doc.query) || status.duplicatesOnly}
               close={close}
-              filterValue={(col, value) =>
-                apply({
-                  ...doc.query,
-                  groups: [
-                    ...doc.query.groups,
-                    {
-                      mode: 'all',
-                      rules: [value === '' ? newRule(col, 'empty') : newRule(col, 'eq', value)],
-                    },
-                  ],
-                })
+              filterValue={(col, value, filtered) =>
+                apply(restrictToValue(filtered ? doc.query : clean(), col, value))
               }
             />
           )}
@@ -1455,7 +1464,7 @@ function App() {
             <DuplicatesDialog
               id={doc.id}
               cols={info.columns}
-              hasFilter={hasFilters(doc.query) || status.count !== status.total}
+              hasFilter={hasView}
               close={close}
               onApplied={(mode, res) => {
                 if (res.status) updateStatus(doc.id, res.status)
@@ -1473,7 +1482,7 @@ function App() {
               id={doc.id}
               cols={info.columns}
               initialColumn={Math.min(transformCol, Math.max(0, info.columns.length - 1))}
-              hasFilter={hasFilters(doc.query) || status.count !== status.total}
+              hasFilter={hasFilters(doc.query) || status.duplicatesOnly}
               close={close}
               onApplied={(_, columnName, res) => {
                 if (res.status) updateStatus(doc.id, res.status)
@@ -1484,7 +1493,37 @@ function App() {
             />
           )}
           {modal === 'compare' && (
-            <CompareDialog doc={doc} docs={docs} onPickOther={() => void pick()} close={close} />
+            <CompareDialog
+              doc={doc}
+              docs={docs}
+              onPickOther={() => void pick()}
+              onJump={(docId, rowZeroBased) => {
+                const target = latest.current.find((d) => d.id === docId)
+                close()
+                if (!target) return
+                const filtered =
+                  hasFilters(target.query) ||
+                  getSorts(target).length > 0 ||
+                  target.info.status.duplicatesOnly
+                if (filtered) {
+                  if (target.id !== activeRef.current) switchTo(target)
+                  notify({
+                    message:
+                      'Quita los filtros o la ordenación para ir a la fila exacta #' +
+                      n(rowZeroBased + 1) +
+                      '.',
+                  })
+                  return
+                }
+                if (target.id === activeRef.current) {
+                  grid.current?.go(rowZeroBased)
+                } else {
+                  pendingJump.current = { id: target.id, row: rowZeroBased }
+                  switchTo(target)
+                }
+              }}
+              close={close}
+            />
           )}
           {modal === 'name' && (
             <NameDialog
@@ -1510,7 +1549,13 @@ function App() {
               hiddenCount={doc.hidden.length}
               totalColumns={info.columns.length}
               defaultFormat={
-                info.format.kind === 'json' || info.format.kind === 'jsonl' ? info.format.kind : 'csv'
+                info.format.kind === 'json_root'
+                  ? 'json'
+                  : info.format.kind === 'json' || info.format.kind === 'jsonl'
+                    ? info.format.kind
+                    : info.format.separator === '\t'
+                      ? 'tsv'
+                      : 'csv'
               }
               close={close}
               apply={save}
@@ -1521,15 +1566,7 @@ function App() {
               column={info.columns[columnStats.column]}
               stats={columnStats}
               close={() => setColumnStats(null)}
-              filterValue={(value) =>
-                apply({
-                  ...doc.query,
-                  groups: [
-                    ...doc.query.groups,
-                    { mode: 'all', rules: [newRule(columnStats.column, 'eq', value)] },
-                  ],
-                })
-              }
+              filterValue={(value) => apply(restrictToValue(doc.query, columnStats.column, value))}
             />
           )}
           {modal === 'format' && (

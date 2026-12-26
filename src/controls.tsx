@@ -19,13 +19,10 @@ import {
   Layers,
   Copy,
   Wand2,
-  GitCompareArrows,
 } from 'lucide-react'
 import {
   type Column,
   type ColumnStats,
-  type DiffResult,
-  type Doc,
   type DuplicateResult,
   type GroupResult,
   type Query,
@@ -43,6 +40,7 @@ import {
   clean,
   mod,
   n,
+  tsvLine,
   splitList,
   joinList,
 } from './model'
@@ -891,7 +889,8 @@ export function SaveDialog({
             value={format}
             onChange={(e) => setFormat(e.target.value as SaveOptions['format'])}
           >
-            <option value="csv">CSV (valores delimitados)</option>
+            <option value="csv">CSV (separador original)</option>
+            <option value="tsv">TSV (tabuladores)</option>
             <option value="xlsx">Excel (.xlsx)</option>
             <option value="json">JSON (array de objetos)</option>
             <option value="jsonl">JSON Lines (.jsonl)</option>
@@ -905,7 +904,7 @@ export function SaveDialog({
           <input type="radio" name="save" checked={filtered} onChange={() => set(true)} />
           Vista actual · {count} filas en el orden visible
         </label>
-        {format === 'csv' && (
+        {(format === 'csv' || format === 'tsv') && (
           <label className="check">
             <input type="checkbox" checked={bom} onChange={(e) => setBom(e.target.checked)} />
             Añadir BOM UTF-8 (recomendado para abrir en Excel)
@@ -920,9 +919,11 @@ export function SaveDialog({
         <div className="hint">
           {format === 'xlsx'
             ? 'Genera un libro de Excel (.xlsx) con cabecera en negrita y números tipados. El original permanece intacto.'
-            : format === 'csv'
-              ? 'La copia incluye las ediciones y conserva el separador en UTF-8. El original permanece intacto.'
-              : 'Los números, booleanos, vacíos y objetos/arrays se exportan con su tipo JSON. El original permanece intacto.'}
+            : format === 'tsv'
+              ? 'La copia se guarda en UTF-8 con tabuladores entre columnas.'
+              : format === 'csv'
+                ? 'La copia incluye las ediciones y conserva el separador en UTF-8. El original permanece intacto.'
+                : 'Los números, booleanos, vacíos y objetos/arrays se exportan con su tipo JSON. El original permanece intacto.'}
         </div>
       </div>
       <footer>
@@ -933,7 +934,7 @@ export function SaveDialog({
           className="btn primary"
           onClick={() => {
             close()
-            apply({ filtered, bom: format === 'csv' && bom, onlyVisible, format })
+            apply({ filtered, bom: (format === 'csv' || format === 'tsv') && bom, onlyVisible, format })
           }}
         >
           Elegir destino…
@@ -1077,7 +1078,7 @@ export function GroupDialog({
   id: number
   cols: Column[]
   hasFilter: boolean
-  filterValue: (column: number, value: string) => void
+  filterValue: (column: number, value: string, filtered: boolean) => void
   close: () => void
 }) {
   const [column, setColumn] = useState(0)
@@ -1125,9 +1126,9 @@ export function GroupDialog({
     const header = hasVal
       ? [cols[result.column]?.name ?? 'Valor', 'Filas', 'Numéricos', 'Suma', 'Promedio', 'Mínimo', 'Máximo']
       : [cols[result.column]?.name ?? 'Valor', 'Filas']
-    const lines = [header.join('\t')]
+    const lines = [tsvLine(header)]
     for (const g of result.groups) {
-      const base = [g.value === '' ? '(Vacío)' : g.value, String(g.count)]
+      const base = [g.value, String(g.count)]
       if (hasVal) {
         base.push(
           String(g.numericCount),
@@ -1137,7 +1138,7 @@ export function GroupDialog({
           g.max === null ? '' : String(g.max),
         )
       }
-      lines.push(base.join('\t'))
+      lines.push(tsvLine(base))
     }
     void navigator.clipboard.writeText(lines.join('\n')).then(() => {
       setCopied(true)
@@ -1212,7 +1213,8 @@ export function GroupDialog({
         {result?.capped && (
           <div className="readwarning" role="alert">
             <AlertTriangle />
-            Se alcanzó el límite de 50.000 grupos distintos; algunos grupos adicionales no se muestran.
+            Se alcanzó el límite de 50.000 grupos. Los grupos mostrados tienen totales completos. La copia TSV
+            solo incluye estos 50.000 grupos.
           </div>
         )}
         {result && (
@@ -1244,13 +1246,13 @@ export function GroupDialog({
                       tabIndex={0}
                       title={g.value === '' ? 'Filtrar filas vacías' : `Filtrar por «${g.value}»`}
                       onClick={() => {
-                        filterValue(result.column, g.value)
+                        filterValue(result.column, g.value, result.filtered)
                         close()
                       }}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' || e.key === ' ') {
                           e.preventDefault()
-                          filterValue(result.column, g.value)
+                          filterValue(result.column, g.value, result.filtered)
                           close()
                         }
                       }}
@@ -1439,8 +1441,9 @@ export function DuplicatesDialog({
           </div>
         )}
         <div className="hint">
-          Al eliminar duplicados se conserva siempre la primera aparición en el orden actual y toda la
-          operación puede revertirse con un solo Deshacer.
+          Se conserva la primera aparición{' '}
+          {hasFilter && filteredOnly ? 'en la vista actual' : 'en el archivo'}. Puedes revertir la eliminación
+          con un solo Deshacer.
         </div>
       </div>
       <footer>
@@ -1450,7 +1453,7 @@ export function DuplicatesDialog({
         <button
           type="button"
           className="btn"
-          disabled={running || !preview || preview.redundantRows === 0}
+          disabled={running || !preview || preview.capped || preview.redundantRows === 0}
           onClick={() => void run('filter')}
         >
           Ver duplicados en tabla
@@ -1636,276 +1639,6 @@ export function TransformDialog({
           </button>
         </footer>
       </form>
-    </Dialog>
-  )
-}
-
-export function CompareDialog({
-  doc,
-  docs,
-  onPickOther,
-  close,
-}: {
-  doc: Doc
-  docs: Doc[]
-  onPickOther: () => void
-  close: () => void
-}) {
-  const others = docs.filter((d) => d.id !== doc.id)
-  const [otherId, setOtherId] = useState<number>(others[0]?.id ?? 0)
-  const [keyColumn, setKeyColumn] = useState('')
-  const [caseSensitive, setCaseSensitive] = useState(true)
-  const [filterKind, setFilterKind] = useState<'all' | 'modified' | 'added' | 'removed'>('all')
-  const [result, setResult] = useState<DiffResult | null>(null)
-  const [loading, setLoading] = useState(false)
-  const [copied, setCopied] = useState(false)
-  const [error, setError] = useState('')
-
-  const otherDoc = others.find((d) => d.id === otherId) ?? others[0]
-  const commonCols = otherDoc
-    ? doc.info.columns
-        .map((c) => c.name)
-        .filter((name) =>
-          otherDoc.info.columns.some((o) =>
-            caseSensitive ? o.name === name : o.name.toLowerCase() === name.toLowerCase(),
-          ),
-        )
-    : []
-
-  async function runDiff() {
-    if (!otherDoc || loading) return
-    setLoading(true)
-    setError('')
-    setCopied(false)
-    try {
-      const res = await request<DiffResult>('diff', {
-        id: doc.id,
-        other: otherDoc.id,
-        options: {
-          keyColumn: keyColumn || null,
-          caseSensitive,
-        },
-      })
-      setResult(res)
-      setFilterKind('all')
-    } catch (e) {
-      setError(String(e))
-      setResult(null)
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  function copyTsv() {
-    if (!result) return
-    const lines = ['Tipo\tClave\tCambios']
-    for (const s of result.samples) {
-      const label = s.kind === 'added' ? 'Añadida' : s.kind === 'removed' ? 'Eliminada' : 'Modificada'
-      const detail = s.changes.map((c) => `${c.column}: ${c.before} -> ${c.after}`).join('; ')
-      lines.push(`${label}\t${s.key}\t${detail}`)
-    }
-    void navigator.clipboard.writeText(lines.join('\n')).then(() => {
-      setCopied(true)
-      window.setTimeout(() => setCopied(false), 1800)
-    })
-  }
-
-  const shown = result ? result.samples.filter((s) => filterKind === 'all' || s.kind === filterKind) : []
-
-  return (
-    <Dialog wide title="Comparar archivos" icon={<GitCompareArrows />} close={close}>
-      <div className="modalcontent formstack">
-        {others.length === 0 ? (
-          <>
-            <div className="hint">Abre un segundo archivo para compararlo con «{doc.info.name}».</div>
-            <div>
-              <button
-                type="button"
-                className="btn primary"
-                onClick={() => {
-                  close()
-                  onPickOther()
-                }}
-              >
-                Abrir archivo…
-              </button>
-            </div>
-          </>
-        ) : (
-          <>
-            <div className="readoptions">
-              <label>
-                Comparar con
-                <select
-                  aria-label="Comparar con"
-                  value={String(otherDoc?.id ?? '')}
-                  onChange={(e) => {
-                    setOtherId(Number(e.target.value))
-                    setKeyColumn('')
-                    setResult(null)
-                  }}
-                >
-                  {others.map((d) => (
-                    <option key={d.id} value={String(d.id)}>
-                      {d.info.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                Emparejar por
-                <select
-                  aria-label="Emparejar por"
-                  value={keyColumn}
-                  onChange={(e) => {
-                    setKeyColumn(e.target.value)
-                    setResult(null)
-                  }}
-                >
-                  <option value="">Por posición de fila</option>
-                  {commonCols.map((c) => (
-                    <option key={c} value={c}>
-                      {c}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-            <div className="replacechecks">
-              <label className="check">
-                <input
-                  type="checkbox"
-                  checked={caseSensitive}
-                  onChange={(e) => {
-                    setCaseSensitive(e.target.checked)
-                    setResult(null)
-                  }}
-                />
-                Distinguir mayúsculas
-              </label>
-              <button type="button" className="btn primary" disabled={loading} onClick={() => void runDiff()}>
-                {loading ? 'Comparando…' : 'Comparar'}
-              </button>
-              {result && result.samples.length > 0 && (
-                <button type="button" className="btn" onClick={copyTsv}>
-                  {copied ? 'Copiado' : 'Copiar TSV'}
-                </button>
-              )}
-            </div>
-            {error && (
-              <div role="alert" className="validation">
-                {error}
-              </div>
-            )}
-            {result && (
-              <>
-                <div className="statsgrid">
-                  <div className="statcard">
-                    <span>Añadidas</span>
-                    <b>{n(result.added)}</b>
-                  </div>
-                  <div className="statcard">
-                    <span>Eliminadas</span>
-                    <b>{n(result.removed)}</b>
-                  </div>
-                  <div className="statcard">
-                    <span>Modificadas</span>
-                    <b>{n(result.modified)}</b>
-                  </div>
-                  <div className="statcard">
-                    <span>Sin cambios</span>
-                    <b>{n(result.unchanged)}</b>
-                  </div>
-                </div>
-                {(result.onlyInA.length > 0 || result.onlyInB.length > 0) && (
-                  <div className="hint">
-                    {result.onlyInA.length > 0 && `Solo en ${doc.info.name}: ${result.onlyInA.join(', ')}. `}
-                    {otherDoc &&
-                      result.onlyInB.length > 0 &&
-                      `Solo en ${otherDoc.info.name}: ${result.onlyInB.join(', ')}.`}
-                  </div>
-                )}
-                {result.keyCapped && (
-                  <div className="readwarning" role="alert">
-                    <AlertTriangle />
-                    El primer archivo supera el límite de 200.000 claves indexadas en memoria para el diff por
-                    clave. Usa el modo por posición o filtra primero.
-                  </div>
-                )}
-                {result.samplesCapped && (
-                  <div className="readwarning" role="alert">
-                    <AlertTriangle />
-                    Se muestran las primeras 500 diferencias; los contadores superiores reflejan el total
-                    comparado.
-                  </div>
-                )}
-                {result.samples.length > 0 && (
-                  <>
-                    <div className="difffilters">
-                      {(
-                        [
-                          ['all', 'Todas'],
-                          ['modified', 'Modificadas'],
-                          ['added', 'Añadidas'],
-                          ['removed', 'Eliminadas'],
-                        ] as const
-                      ).map(([k, label]) => (
-                        <button
-                          key={k}
-                          type="button"
-                          className={'btn' + (filterKind === k ? ' on' : '')}
-                          onClick={() => setFilterKind(k)}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
-                    <div className="grouptablewrap">
-                      <table className="grouptable">
-                        <thead>
-                          <tr>
-                            <th>Tipo</th>
-                            <th>Clave</th>
-                            <th>Cambios</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {shown.map((s, i) => (
-                            <tr key={i} style={{ cursor: 'default' }}>
-                              <td>
-                                <span className={'diffbadge ' + s.kind}>
-                                  {s.kind === 'added'
-                                    ? 'Añadida'
-                                    : s.kind === 'removed'
-                                      ? 'Eliminada'
-                                      : 'Modificada'}
-                                </span>
-                              </td>
-                              <td>{s.key}</td>
-                              <td className="diffchanges">
-                                {s.changes
-                                  .slice(0, 6)
-                                  .map((c) => `${c.column}: ${c.before || '∅'} → ${c.after || '∅'}`)
-                                  .join(' · ')}
-                                {s.changes.length > 6 ? ` (+${s.changes.length - 6})` : ''}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </>
-                )}
-              </>
-            )}
-          </>
-        )}
-      </div>
-      <footer>
-        <button className="btn primary" onClick={close}>
-          Listo
-        </button>
-      </footer>
     </Dialog>
   )
 }

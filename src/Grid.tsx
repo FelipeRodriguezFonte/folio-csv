@@ -34,6 +34,7 @@ import {
   formatRowsAsSql,
   getSorts,
   parseCellNumber,
+  tsvLine,
   request,
   n,
 } from './model'
@@ -43,6 +44,36 @@ import { ColIcon } from './controls'
 const HEAD = 39,
   CAP = 5_000_000,
   STEP = 32
+const MAX_COPY_CELLS = 5000
+
+// WebKit needs the clipboard operation to start in the original user gesture.
+async function writeClipboard(load: Promise<string>) {
+  if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+    const blob = load.then((text) => new Blob([text], { type: 'text/plain' }))
+    await navigator.clipboard.write([new ClipboardItem({ 'text/plain': blob })])
+  } else {
+    await navigator.clipboard.writeText(await load)
+  }
+}
+
+function summarize(rows: string[][], cells: number, partial: boolean): SelectionSummary {
+  let nonEmpty = 0,
+    numericCount = 0,
+    sum = 0
+  for (const row of rows) {
+    for (const value of row) {
+      if (!value) continue
+      nonEmpty++
+      const num = parseCellNumber(value)
+      if (num !== null) {
+        numericCount++
+        sum += num
+      }
+    }
+  }
+  return { cells, nonEmpty, numericCount, sum, avg: numericCount ? sum / numericCount : 0, partial }
+}
+
 const stateColor: Record<string, string> = {
   entregado: 'green',
   activo: 'green',
@@ -288,51 +319,57 @@ export function Grid({
       c1: Math.max(ciA, ciB),
     }
   }, [selected, anchor, cols])
-  const selectionSummary = useMemo<SelectionSummary | null>(() => {
-    if (!range || !data || data.rev !== revision) return null
-    const totalCells = (range.r1 - range.r0 + 1) * (range.c1 - range.c0 + 1)
-    if (totalCells < 2) return null
-    let nonEmpty = 0
-    let numericCount = 0
-    let sum = 0
+  const selection = useMemo(() => {
+    if (!range) return null
+    const columns = cols.slice(range.c0, range.c1 + 1).map((c) => c.i)
+    const rows = range.r1 - range.r0 + 1
+    const cells = rows * columns.length
+    if (cells < 2) return null
+    const params = { id, revision, start: range.r0, count: rows, columns }
+    const local: string[][] = []
     let partial = false
-    const rowLimit = Math.min(range.r1, range.r0 + 499)
-    if (rowLimit < range.r1) partial = true
-    for (let r = range.r0; r <= rowLimit; r++) {
-      const row = data.rows[r - data.base]
-      if (!row) {
-        partial = true
-        continue
-      }
-      for (let cj = range.c0; cj <= range.c1; cj++) {
-        const colIdx = cols[cj].i
-        if (colIdx < data.from || colIdx >= data.to) {
-          partial = true
-          continue
-        }
-        const val = row.cells[colIdx - data.from] ?? ''
-        if (val.length > 0) {
-          nonEmpty++
-          const num = parseCellNumber(val)
-          if (num !== null) {
-            numericCount++
-            sum += num
+    if (data && data.rev === revision) {
+      const firstRow = Math.max(range.r0, data.base)
+      const lastRow = Math.min(range.r1, data.base + data.rows.length - 1)
+      for (let r = firstRow; r <= lastRow; r++) {
+        const row = data.rows[r - data.base]
+        const values: string[] = []
+        for (const col of columns) {
+          if (col < data.from || col >= data.to || row.truncated.includes(col)) {
+            partial = true
+            continue
           }
+          values.push(row.cells[col - data.from] ?? '')
         }
+        local.push(values)
       }
     }
-    return {
-      cells: totalCells,
-      nonEmpty,
-      numericCount,
-      sum,
-      avg: numericCount ? sum / numericCount : 0,
-      partial,
-    }
-  }, [range, data, revision, cols])
+    partial ||= local.length !== rows
+    return { params, cells, local, partial }
+  }, [range, cols, data, id, revision])
   useEffect(() => {
-    onSummary(selectionSummary)
-  }, [selectionSummary])
+    if (!selection) {
+      onSummary(null)
+      return
+    }
+    const { local, cells, partial, params } = selection
+    onSummary(summarize(local, cells, partial))
+    if (!partial || cells > MAX_COPY_CELLS) return
+    let stale = false
+    const timer = window.setTimeout(() => {
+      request<string[][]>('range_values', params)
+        .then((rows) => {
+          if (!stale) onSummary(summarize(rows, cells, false))
+        })
+        .catch(() => {
+          /* Keep the explicitly partial summary. */
+        })
+    }, 100)
+    return () => {
+      stale = true
+      window.clearTimeout(timer)
+    }
+  }, [selection, onSummary])
   // Filtering or sorting can move a row after the user edits a cell.
   // Never leave destructive keyboard actions pointing at its replacement.
   useLayoutEffect(() => {
@@ -407,44 +444,36 @@ export function Grid({
     row.truncated.includes(col)
       ? request<string>('cell', { id, row: row.id, column: col })
       : Promise.resolve(row.cells[col - data!.from] ?? '')
+  function selectionRows(s: NonNullable<typeof selection>) {
+    return s.partial ? request<string[][]>('range_values', s.params) : Promise.resolve(s.local)
+  }
   async function copyFormatted(kind: 'json' | 'markdown' | 'sql', fallbackRowId: number) {
+    if (selection && selection.cells > MAX_COPY_CELLS) {
+      report('La selección supera las 5.000 celdas para copiar.')
+      return
+    }
     try {
-      let headers: string[]
-      let outRows: string[][]
-      const rangeSize = range ? (range.r1 - range.r0 + 1) * (range.c1 - range.c0 + 1) : 0
-      if (range && rangeSize >= 2 && data && data.rev === revision) {
-        const selCols = cols.slice(range.c0, range.c1 + 1)
-        headers = selCols.map((c) => c.name)
-        outRows = []
-        const endRow = Math.min(range.r1, range.r0 + 499)
-        for (let r = range.r0; r <= endRow; r++) {
-          const row = getRow(r)
-          if (!row) continue
-          const vals: string[] = []
-          for (const c of selCols) {
-            if (row.truncated.includes(c.i) || c.i < data.from || c.i >= data.to) {
-              vals.push(await request<string>('cell', { id, row: row.id, column: c.i }))
-            } else {
-              vals.push(row.cells[c.i - data.from] ?? '')
-            }
-          }
-          outRows.push(vals)
-        }
-      } else {
-        const raw = await request<string[]>('row_values', { id, row: fallbackRowId })
-        headers = cols.map((c) => c.name)
-        outRows = [cols.map((c) => raw[c.i] ?? '')]
-      }
-      const text =
-        kind === 'json'
-          ? formatRowsAsJson(headers, outRows)
-          : kind === 'markdown'
-            ? formatRowsAsMarkdown(headers, outRows)
-            : formatRowsAsSql(info.name, headers, outRows)
-      await navigator.clipboard.writeText(text)
+      const headers = selection
+        ? selection.params.columns.map((i) => info.columns[i].name)
+        : cols.map((c) => c.name)
+      const rows = selection
+        ? selectionRows(selection)
+        : request<string[]>('row_values', { id, row: fallbackRowId }).then((raw) => [
+            cols.map((c) => raw[c.i] ?? ''),
+          ])
+      await writeClipboard(
+        rows.then((values) =>
+          kind === 'json'
+            ? formatRowsAsJson(headers, values)
+            : kind === 'markdown'
+              ? formatRowsAsMarkdown(headers, values)
+              : formatRowsAsSql(info.name, headers, values),
+        ),
+      )
+      const count = selection?.params.count ?? 1
       const label = kind === 'json' ? 'JSON' : kind === 'markdown' ? 'Markdown' : 'SQL INSERT'
-      const countLabel = outRows.length === 1 ? 'Fila copiada' : `${n(outRows.length)} filas copiadas`
-      onCopied?.(`${countLabel} como ${label}.`)
+      const countLabel = count === 1 ? 'Fila copiada' : n(count) + ' filas copiadas'
+      onCopied?.(countLabel + ' como ' + label + '.')
     } catch (e) {
       report(String(e))
     }
@@ -632,57 +661,39 @@ export function Grid({
         }
       }}
       onCopy={(e) => {
-        if (!editor && selected && data) {
-          if (range && (range.r1 > range.r0 || range.c1 > range.c0)) {
-            const totalCells = (range.r1 - range.r0 + 1) * (range.c1 - range.c0 + 1)
-            if (totalCells > 5000) {
-              report('La selección supera las 5.000 celdas para copiar.')
-              return
-            }
-            const lines: string[] = []
-            for (let r = range.r0; r <= range.r1; r++) {
-              const row = data.rows[r - data.base]
-              if (!row) {
-                report('Desplázate para cargar el rango completo antes de copiar.')
-                return
-              }
-              const vals: string[] = []
-              for (let cj = range.c0; cj <= range.c1; cj++) {
-                const colIdx = cols[cj].i
-                vals.push(
-                  colIdx >= data.from && colIdx < data.to ? (row.cells[colIdx - data.from] ?? '') : '',
-                )
-              }
-              lines.push(vals.join('\t'))
-            }
-            e.preventDefault()
-            e.clipboardData.setData('text/plain', lines.join('\n'))
+        if (editor || !selected) return
+        e.preventDefault()
+        if (selection) {
+          if (selection.cells > MAX_COPY_CELLS) {
+            report('La selección supera las 5.000 celdas para copiar.')
             return
           }
-          const row = getRow(selected.index)
-          if (row && selected.col >= data.from && selected.col < data.to) {
-            e.preventDefault()
-            if (row.truncated.includes(selected.col)) {
-              const load = full(row, selected.col)
-              if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
-                navigator.clipboard
-                  .write([
-                    new ClipboardItem({
-                      'text/plain': load.then((v) => new Blob([v], { type: 'text/plain' })),
-                    }),
-                  ])
-                  .catch(() =>
-                    load
-                      .then((v) => navigator.clipboard.writeText(v))
-                      .catch(() => report('Abre la celda para copiar el texto completo.')),
-                  )
-              } else {
-                load
-                  .then((v) => navigator.clipboard.writeText(v))
-                  .catch(() => report('Abre la celda para copiar el texto completo.'))
-              }
-            } else e.clipboardData.setData('text/plain', row.cells[selected.col - data.from])
+          const tsv = (rows: string[][]) => rows.map(tsvLine).join('\n')
+          if (selection.partial) {
+            void writeClipboard(selectionRows(selection).then(tsv)).catch((e) => report(String(e)))
+          } else {
+            e.clipboardData.setData('text/plain', tsv(selection.local))
           }
+          return
+        }
+        const row = getRow(selected.index)
+        if (
+          row &&
+          data &&
+          selected.col >= data.from &&
+          selected.col < data.to &&
+          !row.truncated.includes(selected.col)
+        ) {
+          e.clipboardData.setData('text/plain', row.cells[selected.col - data.from])
+        } else {
+          const values = request<string[][]>('range_values', {
+            id,
+            revision,
+            start: selected.index,
+            count: 1,
+            columns: [selected.col],
+          })
+          void writeClipboard(values.then((rows) => rows[0][0])).catch((e) => report(String(e)))
         }
       }}
       onKeyDown={(e) => {

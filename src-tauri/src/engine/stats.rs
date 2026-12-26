@@ -98,7 +98,13 @@ impl Document {
             let h = self.history.lock().unwrap();
             let (total, width) = self.ready(&h)?;
             let v = self.view.read().unwrap();
-            (total, width, h.layout.clone(), h.edits.clone(), v.ids.clone())
+            (
+                total,
+                width,
+                h.layout.clone(),
+                h.edits.clone(),
+                v.visible_ids().cloned(),
+            )
         };
         if column >= width {
             return Err("Columna no válida.".into());

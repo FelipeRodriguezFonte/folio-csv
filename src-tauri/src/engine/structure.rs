@@ -336,14 +336,26 @@ impl Document {
                 }
                 let unique_ids: std::collections::BTreeSet<u64> =
                     changes.iter().map(|c| c.id).collect();
-                let res = if v.ids.is_some() && unique_ids.len() > 256 {
+                // All new keys are already visible. Binary search is valid only after
+                // removing the whole batch from the previously sorted sequence.
+                let batch = v.ids.is_some() && unique_ids.len() > 1;
+                let before = if batch { v.ids.clone() } else { None };
+                let res = if batch && unique_ids.len() > 256 {
                     self.rebuild_view(&mut v, h)
                 } else {
+                    if batch && !v.sorts.is_empty() {
+                        if let Some(ids) = &mut v.ids {
+                            Arc::make_mut(ids).retain(|id| !unique_ids.contains(id));
+                        }
+                    }
                     unique_ids
                         .into_iter()
                         .try_for_each(|id| self.reposition(&mut v, h, id))
                 };
                 if let Err(e) = res {
+                    if batch {
+                        v.ids = before;
+                    }
                     for c in changes {
                         h.apply(c, !forward);
                     }
@@ -445,6 +457,7 @@ impl Document {
                 h.structural -= 1;
             }
         }
+        v.duplicates = None;
         v.revision += 1;
         Ok(())
     }
