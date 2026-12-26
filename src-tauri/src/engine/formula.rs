@@ -639,6 +639,10 @@ impl<'a> Parser<'a> {
     }
 }
 
+pub(super) fn validate_formula_syntax(expr: &str, names: &[String]) -> Result<()> {
+    compile_formula(expr, names).map(|_| ())
+}
+
 fn compile_formula(expr: &str, names: &[String]) -> Result<Expr> {
     if expr.trim().is_empty() {
         return Err("Escribe una fórmula.".into());

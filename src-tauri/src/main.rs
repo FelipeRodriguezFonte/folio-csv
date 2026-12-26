@@ -2,8 +2,8 @@
 
 use folio_csv::{
     engine::{
-        AuditRequest, ConcatRequest, JoinRequest, Result, SaveOptions, SplitRequest,
-        ValidationRequest,
+        AuditRequest, BatchOptions, ConcatRequest, JoinRequest, Recipe, Result, SaveOptions,
+        SplitRequest, ValidationRequest,
     },
     workspace::{Action, Workspace},
 };
@@ -254,6 +254,75 @@ async fn export_validation(
     .map_err(|e| e.to_string())?
 }
 #[tauri::command]
+async fn save_recipe_file(
+    recipe: Recipe,
+    state: State<'_, Arc<Workspace>>,
+) -> Result<Option<PathBuf>> {
+    let ws = state.inner().clone();
+    let default_name = if recipe.name.trim().is_empty() {
+        "Receta.json".to_owned()
+    } else {
+        format!("{}.json", recipe.name.trim().replace(['/', '\\'], "_"))
+    };
+    let dest = rfd::AsyncFileDialog::new()
+        .set_title("Exportar receta")
+        .set_file_name(default_name)
+        .add_filter("JSON", &["json"])
+        .save_file()
+        .await;
+    let Some(file) = dest else {
+        return Ok(None);
+    };
+    let path = file.path().to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        ws.save_recipe(&recipe, &path)?;
+        Ok(Some(path))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+async fn load_recipe_file(state: State<'_, Arc<Workspace>>) -> Result<Option<Recipe>> {
+    let ws = state.inner().clone();
+    let dest = rfd::AsyncFileDialog::new()
+        .set_title("Importar receta")
+        .add_filter("JSON", &["json"])
+        .pick_file()
+        .await;
+    let Some(file) = dest else {
+        return Ok(None);
+    };
+    let path = file.path().to_owned();
+    tauri::async_runtime::spawn_blocking(move || Ok(Some(ws.load_recipe(&path)?)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+async fn run_recipe_batch(
+    inputs: Vec<PathBuf>,
+    recipe: Recipe,
+    options: BatchOptions,
+    state: State<'_, Arc<Workspace>>,
+) -> Result<Option<serde_json::Value>> {
+    let ws = state.inner().clone();
+    let dest = rfd::AsyncFileDialog::new()
+        .set_title("Elegir carpeta de salida para el lote")
+        .pick_folder()
+        .await;
+    let Some(folder) = dest else {
+        return Ok(None);
+    };
+    let directory = folder.path().to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = ws.run_recipe_batch(&inputs, &directory, &recipe, &options)?;
+        Ok(Some(
+            serde_json::json!({ "directory": directory, "result": result }),
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
 fn quit(app: tauri::AppHandle) {
     app.exit(0);
 }
@@ -278,6 +347,9 @@ fn main() {
             export_split,
             export_audit,
             export_validation,
+            save_recipe_file,
+            load_recipe_file,
+            run_recipe_batch,
             quit
         ])
         .build(tauri::generate_context!())

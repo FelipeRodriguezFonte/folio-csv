@@ -2635,6 +2635,41 @@ select.mode {
   flex-wrap: wrap;
   gap: 5px;
 }
+.recipelist {
+  display: grid;
+  gap: 8px;
+  max-height: 220px;
+  overflow: auto;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--bg);
+}
+.recipestep {
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  padding: 7px 9px;
+  background: var(--header);
+  display: grid;
+  gap: 6px;
+}
+.stephead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+}
+.stepfields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.stepfields input:not([type='checkbox']),
+.stepfields select {
+  flex: 1;
+  min-width: 110px;
+}
 @media (max-width: 690px) {
   .readoptions.joinoptions {
     grid-template-columns: minmax(0, 1fr);

@@ -1,4 +1,4 @@
-# Funcionalidades implementadas — Folio CSV 1.5.0
+# Funcionalidades implementadas — Folio CSV 1.6.0
 
 ## 1. Motor de lectura, formatos y codificaciones
 
@@ -39,6 +39,7 @@
 - **Dividir archivo** genera archivos CSV o TSV **por número de filas**, **en N partes iguales** (hasta 1.000 archivos) o **por valor de columna** (hasta 500 valores distintos, máximo 64 descriptores abiertos), con sanitización segura en una sola pasada, desambiguación insensible a mayúsculas y escritura transaccional que rechaza enlaces simbólicos y sobrescrituras no autorizadas.
 - **Auditoría y calidad de datos** perfila cada columna (tipo inferido, posibles claves únicas, vacíos, únicos acotados, espacios extremos, caracteres de control/invisibles, tipos mixtos, mayúsculas inconsistentes y atípicos numéricos mediante Welford) con índice de salud 0–100, ejemplos clicables con salto a fila y exportación atómica CSV/TSV/JSON. Incluye un motor de **reglas de validación** (`no vacío`, `único` hasta 500.000 claves, `tipo`, `rango`, `longitud`, `regex` y `valores permitidos` en una sola pasada) con perfiles locales, vista previa de 500 incidencias y exportación completa sin tope.
 - **Fórmulas y transformaciones avanzadas** incluye un parser propio con referencias `[Columna]`, operadores, `IF` perezoso, `IFERROR`, funciones matemáticas, de texto, lógicas, fechas y `REGEX_EXTRACT` (profundidad máxima 64, errores explícitos `#ERROR`). Añade **dividir columna** (literal o regex hasta 20 partes conservando el resto), **combinar columnas**, **rellenar huecos** (hacia abajo, arriba o valor fijo) y **extraer regex** en una nueva columna, todo con vista previa y **Deshacer atómico en un solo paso** (límite de 200.000 celdas).
+- **Automatización y recetas** permite encadenar hasta 50 pasos portables en JSON (máx. 1 MiB) o en biblioteca local con 11 operaciones (transformar, reemplazar, deduplicar, fórmula, dividir, combinar, rellenar, extraer regex, filtrar, añadir/eliminar columna), validación previa de esquema, rollback atómico ante fallo, **Deshacer en un único paso** y ejecución por lotes de hasta 200 archivos con protección contra colisiones y enlaces simbólicos.
 - Historial completo de **Deshacer y Rehacer** (incluye ediciones, reemplazos, transformaciones, eliminaciones masivas y cambios de estructura) sin modificar nunca el archivo original.
 
 ## 4. Exportación, portapapeles y utilidades de escritorio
@@ -50,4 +51,4 @@
 - Copia de fila o selección como **JSON**, **Markdown** o `SQL INSERT` desde el menú de fila. JSON y SQL conservan los enteros fuera del rango seguro como texto. La copia de rangos admite hasta 5.000 celdas y la recuperación de valores completos desde el motor tiene un límite de 32 MiB. Si se supera un límite, se avisa sin copiar datos parciales.
 - **Archivos recientes** con hasta 10 entradas en la barra lateral y 5 en la pantalla de inicio. La barra lateral permite borrar una entrada o vaciar la lista.
 - **8 temas visuales** (Claro, Papel, Glaciar, Alto contraste, Oscuro, Noche nórdica, Grafito cálido y Medianoche, más automático del sistema) y atajos de teclado.
-- Aplicación de escritorio local para **macOS** (universal Intel y Apple Silicon) y **Windows x64** portable. La suite habitual incluye 134 pruebas, 93 de Rust y 41 de Playwright. La prueba adicional de 5 GB se activa con `FOLIO_5GB`. El repositorio incluye flujos de integración y publicación en GitHub Actions.
+- Aplicación de escritorio local para **macOS** (universal Intel y Apple Silicon) y **Windows x64** portable. La suite habitual incluye 138 pruebas, 95 de Rust y 43 de Playwright. La prueba adicional de 5 GB se activa con `FOLIO_5GB`. El repositorio incluye flujos de integración y publicación en GitHub Actions.

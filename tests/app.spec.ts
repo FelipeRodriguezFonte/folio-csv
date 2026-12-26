@@ -79,6 +79,40 @@ test.beforeEach(async ({ page }, testInfo) => {
             ;(window as any).__validationSave = args
             return { path: 'Incidencias_Validacion.json', count: 1 }
           }
+          if (method === 'save_recipe_file') {
+            ;(window as any).__recipeSave = args
+            return '/tmp/receta.json'
+          }
+          if (method === 'load_recipe_file') {
+            return {
+              version: 1,
+              name: 'Importada',
+              description: '',
+              steps: [{ kind: 'transform_column', column: 'Nombre', op: 'upper' }],
+            }
+          }
+          if (method === 'run_recipe_batch') {
+            ;(window as any).__batchSave = args
+            return {
+              directory: '/tmp/lote',
+              result: {
+                totalFiles: 1,
+                succeeded: 1,
+                failed: 0,
+                files: [
+                  {
+                    inputName: 'Separadores.dat',
+                    outputName: 'Separadores_procesado.csv',
+                    ok: true,
+                    rowsIn: 2,
+                    rowsOut: 2,
+                    stepsApplied: 1,
+                    error: null,
+                  },
+                ],
+              },
+            }
+          }
           const result = await (window as any).engine(args.request)
           if (result.error) throw new Error(result.error)
           return result.data
@@ -1215,4 +1249,43 @@ test('dividir columna y rellenar huecos funcionan desde Fórmulas y columnas', a
   await dialog.getByRole('button', { name: 'Rellenar huecos', exact: true }).click()
   await expect(dialog).toHaveCount(0)
   await expect(page.locator('.tr').nth(1)).toContainText('A')
+})
+
+test('receta multi-paso valida, ejecuta y se deshace en un solo clic', async ({ page }) => {
+  await openTable(page, 'Nombre;Precio\n"  ana  ";10\nluis;20\n')
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page.getByRole('button', { name: 'Automatización y recetas…' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Nombre de la receta').fill('Mi receta')
+  await dialog.getByRole('button', { name: 'Añadir paso' }).click()
+  await dialog.getByLabel('Tipo de paso a añadir').selectOption('formula')
+  await dialog.getByRole('button', { name: 'Añadir paso' }).click()
+  await dialog.getByLabel('Expresión paso 2').fill('[Precio] * 2')
+  await dialog.getByLabel('Nueva columna paso 2').fill('Doble')
+  await dialog.getByRole('button', { name: 'Guardar', exact: true }).click()
+  await expect(dialog).toContainText('Receta guardada')
+  await dialog.getByRole('button', { name: 'Validar receta' }).click()
+  await expect(dialog).toContainText('Receta válida (2 pasos)')
+  await dialog.getByRole('button', { name: 'Ejecutar en archivo actual' }).click()
+  await expect(dialog).toContainText('Transformadas')
+  await dialog.getByRole('button', { name: 'Cerrar', exact: true }).last().click()
+  await expect(page.locator('.thead')).toContainText('Doble')
+  await expect(page.locator('.tr').first()).toContainText('20')
+  await page.getByTitle(/Deshacer/).click()
+  await expect(page.locator('.thead')).not.toContainText('Doble')
+})
+
+test('receta exporta JSON y ejecuta lote sobre archivos abiertos', async ({ page }) => {
+  await openTable(page, 'Nombre;Precio\nana;10\n')
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page.getByRole('button', { name: 'Automatización y recetas…' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('button', { name: 'Añadir paso' }).click()
+  await dialog.getByRole('button', { name: 'Exportar JSON…' }).click()
+  await expect(dialog).toContainText('/tmp/receta.json')
+  await dialog.getByRole('tab', { name: 'Ejecutar en lote' }).click()
+  await dialog.getByRole('button', { name: /Usar archivos abiertos/ }).click()
+  await dialog.getByRole('button', { name: 'Elegir carpeta y ejecutar lote…' }).click()
+  await expect(dialog).toContainText('Separadores_procesado.csv')
+  await expect(dialog).toContainText('1 OK, 0 con error')
 })

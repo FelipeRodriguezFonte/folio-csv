@@ -10,6 +10,7 @@ mod indexing;
 mod json;
 mod preview;
 mod query;
+mod recipe;
 mod replace;
 mod stats;
 mod structure;
@@ -36,6 +37,10 @@ use delimited::{DataReader, Delimiter, Encoding, RecordWriter, SAMPLE_BYTES};
 use encoding_rs::WINDOWS_1252;
 use json::JsonKind;
 pub use preview::Preview;
+pub use recipe::{
+    load_recipe, run_recipe_batch, save_recipe, BatchFileReport, BatchOptions, BatchRunResult,
+    Recipe, RecipeRunResult, RecipeStep, StepReport, RECIPE_VERSION,
+};
 use query::Cache;
 pub use query::Execution;
 pub use replace::{ReplaceRequest, ReplaceResult};

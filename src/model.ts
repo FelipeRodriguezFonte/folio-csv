@@ -377,6 +377,100 @@ export type AdvancedTransformResult = {
   capped: boolean
   info: Info | null
 }
+export type RecipeStep =
+  | { kind: 'transform_column'; column: string; op: TransformOp }
+  | {
+      kind: 'replace'
+      column: string | null
+      find: string
+      replace: string
+      caseSensitive: boolean
+      regex: boolean
+    }
+  | { kind: 'deduplicate'; columns: string[] }
+  | {
+      kind: 'formula'
+      expression: string
+      targetColumn: string | null
+      newColumnName: string | null
+    }
+  | {
+      kind: 'split_column'
+      column: string
+      delimiter: string
+      regex: boolean
+      maxParts: number
+      prefix: string
+      trimParts: boolean
+      keepOriginal: boolean
+    }
+  | {
+      kind: 'merge_columns'
+      columns: string[]
+      separator: string
+      newName: string
+      skipEmpty: boolean
+      removeOriginals: boolean
+    }
+  | { kind: 'fill_blanks'; column: string; mode: 'down' | 'up' | 'constant'; value: string }
+  | {
+      kind: 'regex_extract'
+      column: string
+      pattern: string
+      group: number
+      newName: string
+      fallback: string
+    }
+  | {
+      kind: 'filter_keep'
+      column: string
+      op: string
+      value: string
+      value2: string
+      caseSensitive: boolean
+    }
+  | { kind: 'add_column'; name: string; initial: string }
+  | { kind: 'remove_column'; column: string }
+export type Recipe = {
+  version: number
+  name: string
+  description: string
+  steps: RecipeStep[]
+}
+export type StepReport = {
+  index: number
+  kind: string
+  summary: string
+  rowsAfter: number
+  columnsAfter: number
+}
+export type RecipeRunResult = {
+  steps: StepReport[]
+  finalColumns: string[]
+  finalRows: number
+  info: Info | null
+}
+export type BatchOptions = {
+  format: 'csv' | 'tsv' | 'json' | 'jsonl' | 'xlsx'
+  bom: boolean
+  suffix: string
+  overwrite: boolean
+}
+export type BatchFileReport = {
+  inputName: string
+  outputName: string | null
+  ok: boolean
+  rowsIn: number
+  rowsOut: number
+  stepsApplied: number
+  error: string | null
+}
+export type BatchRunResult = {
+  totalFiles: number
+  succeeded: number
+  failed: number
+  files: BatchFileReport[]
+}
 
 function parseExportNumber(raw: string): number | null {
   const s = raw.trim()

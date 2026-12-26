@@ -2,6 +2,7 @@ import { CompareDialog } from './CompareDialog'
 import { ConcatDialog, JoinDialog, SplitDialog } from './CombineDialogs'
 import { AuditDialog } from './AuditDialog'
 import { FormulaDialog } from './FormulaDialog'
+import { RecipeDialog } from './RecipeDialog'
 import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { invoke, isTauri } from '@tauri-apps/api/core'
@@ -52,6 +53,7 @@ import {
   Scissors,
   ShieldCheck,
   Calculator,
+  Workflow,
   Clock,
 } from 'lucide-react'
 import {
@@ -121,6 +123,7 @@ type Modal =
   | 'split'
   | 'audit'
   | 'formula'
+  | 'recipe'
   | 'settings'
   | 'shortcuts'
   | 'save'
@@ -1116,6 +1119,10 @@ function App() {
                       <Calculator />
                       Fórmulas y columnas…
                     </button>
+                    <button onClick={() => show('recipe')}>
+                      <Workflow />
+                      Automatización y recetas…
+                    </button>
                   </div>
                 )}
               </div>
@@ -1612,6 +1619,17 @@ function App() {
             <FormulaDialog
               doc={doc}
               hasView={hasView}
+              onApplied={(info, message) => {
+                changedInfo(doc, info)
+                notify({ message })
+              }}
+              close={close}
+            />
+          )}
+          {modal === 'recipe' && (
+            <RecipeDialog
+              doc={doc}
+              docs={docs}
               onApplied={(info, message) => {
                 changedInfo(doc, info)
                 notify({ message })

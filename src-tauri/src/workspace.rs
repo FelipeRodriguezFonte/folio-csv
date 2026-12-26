@@ -1,11 +1,12 @@
 use crate::{
     engine::{
         audit_document, concat_export, concat_preview, export_audit, export_validation,
-        join_export, join_preview, split_export, split_preview, validate_data,
-        AdvancedTransformRequest, AuditRequest, ConcatRequest, ConcatResult, DiffArchive,
-        DiffRequest, DiffRules, Document, DuplicateRequest, Format, FormulaRequest, GroupRequest,
-        JoinRequest, JoinResult, ReplaceRequest, Result, SaveOptions, Sort, SplitRequest,
-        SplitResult, Structure, TransformRequest, ValidationRequest, DIFF_PAGE_SIZE,
+        join_export, join_preview, load_recipe, run_recipe_batch, save_recipe, split_export,
+        split_preview, validate_data, AdvancedTransformRequest, AuditRequest, BatchOptions,
+        BatchRunResult, ConcatRequest, ConcatResult, DiffArchive, DiffRequest, DiffRules, Document,
+        DuplicateRequest, Format, FormulaRequest, GroupRequest, JoinRequest, JoinResult, Recipe,
+        ReplaceRequest, Result, SaveOptions, Sort, SplitRequest, SplitResult, Structure,
+        TransformRequest, ValidationRequest, DIFF_PAGE_SIZE,
     },
     filter::Query,
 };
@@ -169,6 +170,14 @@ pub enum Action {
         id: u32,
         options: AdvancedTransformRequest,
     },
+    ValidateRecipe {
+        id: u32,
+        recipe: Recipe,
+    },
+    RunRecipe {
+        id: u32,
+        recipe: Recipe,
+    },
     Query {
         id: u32,
         query: Query,
@@ -315,6 +324,24 @@ impl Workspace {
         self.validate_destination(path)?;
         let doc = self.get(id)?;
         export_validation(&doc, &options, format, path)
+    }
+    pub fn save_recipe(&self, recipe: &Recipe, path: &Path) -> Result<()> {
+        self.validate_destination(path)?;
+        save_recipe(recipe, path)
+    }
+    pub fn load_recipe(&self, path: &Path) -> Result<Recipe> {
+        load_recipe(path)
+    }
+    pub fn run_recipe_batch(
+        &self,
+        inputs: &[PathBuf],
+        out_dir: &Path,
+        recipe: &Recipe,
+        options: &BatchOptions,
+    ) -> Result<BatchRunResult> {
+        run_recipe_batch(inputs, out_dir, recipe, options, |dest| {
+            self.validate_destination(dest)
+        })
     }
     fn run_disk_diff(
         &self,
@@ -502,6 +529,14 @@ impl Workspace {
             Action::AdvancedTransform { id, options } => {
                 let doc = self.get(id)?;
                 json!(doc.advanced_transform(options)?)
+            }
+            Action::ValidateRecipe { id, recipe } => {
+                let doc = self.get(id)?;
+                json!(doc.validate_recipe(&recipe)?)
+            }
+            Action::RunRecipe { id, recipe } => {
+                let doc = self.get(id)?;
+                json!(doc.run_recipe(recipe)?)
             }
             Action::Query {
                 id,

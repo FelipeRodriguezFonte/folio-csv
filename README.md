@@ -111,6 +111,15 @@ Desde **Analizar → Fórmulas y columnas…** puedes crear columnas calculadas 
 - **Rellenar huecos**: hacia abajo (`forward-fill`), hacia arriba (`backward-fill`) o con un valor fijo, opcionalmente sobre la vista filtrada actual.
 - **Extraer regex**: crea una columna nueva con un grupo de captura validado y un valor alternativo para las filas sin coincidencia.
 
+## Automatización y recetas (1.6.0)
+
+Desde **Analizar → Automatización y recetas…** puedes encadenar hasta 50 pasos reutilizables, guardarlos localmente o en archivos `.json` portables (máximo 1 MiB) y ejecutarlos sobre el documento activo o por lotes:
+
+- **11 tipos de paso**: transformar columna, buscar y reemplazar, eliminar duplicados, fórmula, dividir columna, combinar columnas, rellenar huecos, extraer regex, conservar filas por filtro (límite 200.000 eliminaciones), añadir columna y eliminar columna.
+- **Validación de esquema previa**: simula la evolución de las columnas paso a paso antes de tocar los datos.
+- **Ejecución atómica con un único Deshacer**: si algún paso falla, revierte automáticamente todos los pasos previos; si termina bien, colapsa el flujo completo en una sola entrada de Deshacer/Rehacer.
+- **Ejecución por lotes**: procesa hasta 200 archivos en una carpeta de salida (CSV, TSV, Excel `.xlsx`, JSON o JSON Lines, con sufijo y BOM opcional), desambiguando nombres sin distinguir mayúsculas, rechazando enlaces simbólicos y respetando archivos existentes si no se activa «Sobrescribir».
+
 ## Editar filas, columnas y celdas
 
 - **Añadir → Añadir fila** permite elegir la posición en el archivo, rellenar los campos o dejarlos en blanco. En tablas anchas puedes buscar un campo por nombre. Si una fila nueva queda fuera del filtro, Folio te avisa.
