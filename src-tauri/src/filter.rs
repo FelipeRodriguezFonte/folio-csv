@@ -120,13 +120,13 @@ impl Filter {
     // comparison logic is used for fully decoded and projected records.
     pub(crate) fn matches_fields<'a>(
         &self,
-        get: impl Fn(usize) -> Option<&'a [u8]> + Copy,
+        mut get: impl FnMut(usize) -> Option<&'a [u8]>,
     ) -> bool {
         if self.groups.is_empty() {
             return true;
         }
         let group = |g: &CompiledGroup| {
-            let rule = |r: &CompiledRule| r.matches(get, self.case_sensitive);
+            let rule = |r: &CompiledRule| r.matches(&mut get, self.case_sensitive);
             match g.mode {
                 MatchMode::All => g.rules.iter().all(rule),
                 MatchMode::Any => g.rules.iter().any(rule),
@@ -140,7 +140,11 @@ impl Filter {
 }
 
 impl CompiledRule {
-    fn matches<'a>(&self, get: impl Fn(usize) -> Option<&'a [u8]>, case_sensitive: bool) -> bool {
+    fn matches<'a>(
+        &self,
+        mut get: impl FnMut(usize) -> Option<&'a [u8]>,
+        case_sensitive: bool,
+    ) -> bool {
         let field = match self {
             Self::Text { column, .. }
             | Self::Empty { column, .. }

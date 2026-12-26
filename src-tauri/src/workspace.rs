@@ -20,6 +20,10 @@ pub enum Action {
         path: Option<PathBuf>,
         format: Format,
     },
+    Preview {
+        path: Option<PathBuf>,
+        format: Format,
+    },
     Info {
         id: u32,
     },
@@ -126,6 +130,7 @@ impl Workspace {
                 self.docs.lock().unwrap().insert(id, d);
                 json!({"id":id,"info":info})
             }
+            Action::Preview { path, format } => json!(Document::preview(path, format)?),
             Action::Info { id } => json!(self.get(id)?.info()),
             Action::Status { id } => json!(self.get(id)?.status()),
             Action::Cancel { id } => {

@@ -10,6 +10,7 @@ struct Block {
     bytes: Vec<u8>,
 }
 struct Parsed {
+    bytes: Vec<u8>,
     start: u64,
     ends: Vec<u32>,
     width: usize,
@@ -17,21 +18,21 @@ struct Parsed {
 
 // An unusual quote or a record longer than the block asks the caller to resume
 // with the streaming reader. Embedded line breaks never become split points.
-fn boundary(data: &[u8], sep: u8) -> Option<usize> {
+fn boundary(data: &[u8], sep: &[u8]) -> Option<usize> {
     let mut quoted = false;
     let mut outside = 0;
     let mut cut = None;
     let newline =
         |start: usize, end: usize| memrchr2(b'\r', b'\n', &data[start..end]).map(|k| start + k + 1);
-    let valid = |b: u8| b == sep || matches!(b, b'\r' | b'\n' | b'"');
+    let valid = |b: u8| matches!(b, b'\r' | b'\n' | b'"');
     for at in memchr_iter(b'"', data) {
         if quoted {
-            if data.get(at + 1).is_some_and(|&b| !valid(b)) {
+            if data.get(at + 1).is_some_and(|&b| !valid(b)) && !data[at + 1..].starts_with(sep) {
                 return None;
             }
             outside = at + 1;
         } else {
-            if at > 0 && !valid(data[at - 1]) {
+            if at > 0 && !valid(data[at - 1]) && !data[..at].ends_with(sep) {
                 return None;
             }
             cut = newline(outside, at).or(cut);
@@ -46,31 +47,37 @@ fn boundary(data: &[u8], sep: u8) -> Option<usize> {
 impl Document {
     fn parse_block(&self, block: Block) -> Result<Parsed> {
         // The extra LF guards against csv-core stripping an in-field U+FEFF.
-        let mut reader = ReaderBuilder::new()
-            .delimiter(self.sep)
-            .has_headers(false)
-            .flexible(true)
-            .buffer_capacity(65536)
-            .from_reader(&block.bytes[..]);
+        // A block ends between complete records. Validate the entire byte slice
+        // once, before parsing, instead of rechecking every decoded field.
+        if !self.latin && std::str::from_utf8(&block.bytes).is_err() {
+            return Err("Hay texto que no es UTF-8. Reabre el archivo con Windows-1252.".into());
+        }
         let mut row = ByteRecord::new();
         let mut ends = Vec::with_capacity(block.bytes.len() / 100);
         let mut width = 0;
-        while reader.read_byte_record(&mut row).map_err(err)? {
-            if !self.latin && std::str::from_utf8(row.as_slice()).is_err() {
-                return Err(
-                    "Hay texto que no es UTF-8. Reabre el archivo con Windows-1252.".into(),
-                );
+        // Select the parser once per block, outside the per-record hot loop.
+        match DataReader::new(&block.bytes[..], &self.delimiter, 65536) {
+            DataReader::Csv(mut reader) => {
+                while reader.read_byte_record(&mut row).map_err(err)? {
+                    width = width.max(row.len());
+                    ends.push((reader.position().byte() - 1) as u32);
+                }
             }
-            width = width.max(row.len());
-            ends.push((reader.position().byte() - 1) as u32);
+            mut reader => {
+                while reader.read_byte_record(&mut row).map_err(err)? {
+                    width = width.max(row.len());
+                    ends.push((reader.position().byte() - 1) as u32);
+                }
+            }
         }
         Ok(Parsed {
+            bytes: block.bytes,
             start: block.start,
             ends,
             width,
         })
     }
-    fn publish_block(&self, rx: &Receiver<Result<Parsed>>) -> Result<()> {
+    fn publish_block(&self, rx: &Receiver<Result<Parsed>>) -> Result<Vec<u8>> {
         let block = rx.recv().map_err(err)??;
         let mut ix = self.index.write().unwrap();
         ix.width = ix.width.max(block.width);
@@ -89,7 +96,7 @@ impl Document {
         }
         ix.bytes = previous;
         ix.total = total;
-        Ok(())
+        Ok(block.bytes)
     }
 
     pub(super) fn parallel_index(&self, reader: &mut Reader) -> Result<bool> {
@@ -122,17 +129,22 @@ impl Document {
             let mut sent = 0;
             let mut received = 0;
             while pos < self.size && !self.closed.load(Relaxed) {
-                if sent - received == workers * 2 {
-                    self.publish_block(&work[received % workers].1)?;
+                // Reuse a completed worker's block. Only the small tail cut off
+                // at the preceding record boundary needs to be initialized again.
+                let mut bytes = if sent - received == workers * 2 {
+                    let bytes = self.publish_block(&work[received % workers].1)?;
                     received += 1;
-                }
+                    bytes
+                } else {
+                    Vec::new()
+                };
                 let length = (self.size - pos).min(BLOCK as u64) as usize;
-                let mut bytes = vec![b'\n'; length + 1];
+                bytes.resize(length + 1, b'\n');
                 reader.get_mut().seek(SeekFrom::Start(pos)).map_err(err)?;
                 reader.get_mut().read_exact(&mut bytes[1..]).map_err(err)?;
                 let length = if pos + length as u64 == self.size {
                     length
-                } else if let Some(n) = boundary(&bytes[1..], self.sep) {
+                } else if let Some(n) = boundary(&bytes[1..], &self.delimiter.raw) {
                     n
                 } else {
                     break;
@@ -173,9 +185,9 @@ mod tests {
     use super::*;
     #[test]
     fn only_cut_after_complete_unquoted_records() {
-        assert_eq!(boundary(b"a,b\n1,\"foo\nline", b','), Some(4));
-        assert_eq!(boundary(b"a,\"foo\"\"x\ny\"\r\n1,2", b','), Some(14));
-        assert_eq!(boundary(b"a,b\n1,un\"usual\n", b','), None);
-        assert_eq!(boundary(b"\"multi\nline\"", b','), None);
+        assert_eq!(boundary(b"a,b\n1,\"foo\nline", b","), Some(4));
+        assert_eq!(boundary(b"a,\"foo\"\"x\ny\"\r\n1,2", b","), Some(14));
+        assert_eq!(boundary(b"a,b\n1,un\"usual\n", b","), None);
+        assert_eq!(boundary(b"\"multi\nline\"", b","), None);
     }
 }

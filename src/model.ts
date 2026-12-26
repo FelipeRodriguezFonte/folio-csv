@@ -1,5 +1,10 @@
 import { invoke } from '@tauri-apps/api/core'
-export type Format = { separator: string | null; encoding: string | null; noHeader: boolean }
+export type Format = {
+  separator: string | null
+  collapseSpaces?: boolean
+  encoding: string | null
+  noHeader: boolean
+}
 export type Column = { name: string; kind: 'text' | 'date' | 'number' | 'status'; width: number }
 export type Execution = {
   mode: 'parallel' | 'sequential' | 'incremental' | 'cache'
@@ -74,6 +79,19 @@ export const formats: Record<string, string> = {
   ';': 'Punto y coma',
   '\t': 'Tabulador',
   '|': 'Barra vertical',
+  ':': 'Dos puntos',
+  '#': 'Almohadilla',
+  '~': 'Virgulilla',
+  ' ': 'Espacio simple',
+  '||': 'Doble barra vertical',
+  '::': 'Doble dos puntos',
+}
+export function separatorLabel(f: Format) {
+  if (f.collapseSpaces) return 'Uno o más espacios'
+  const sep = f.separator
+  if (sep === null) return 'Automático'
+  const name = Object.hasOwn(formats, sep) ? formats[sep] : 'Personalizado'
+  return sep === '\t' || sep === ' ' ? name : name + ' (' + sep.replaceAll(' ', '␣') + ')'
 }
 export const ops: Record<string, string> = {
   contains: 'contiene',

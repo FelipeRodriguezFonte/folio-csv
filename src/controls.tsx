@@ -10,7 +10,6 @@ import {
   ListFilter,
   Settings2,
   Keyboard,
-  FolderOpen,
   Bookmark,
   ArrowDownToLine,
   ArrowDownUp,
@@ -21,14 +20,12 @@ import {
   type Rule,
   type Mode,
   type Sort,
-  type Format,
   type Prefs,
   request,
   ops,
   newRule,
   clean,
   mod,
-  formats,
 } from './model'
 
 export function Dialog({
@@ -495,74 +492,13 @@ export function Preferences({
     </Dialog>
   )
 }
-export function ImportDialog({
-  format,
-  apply,
-  close,
-}: {
-  format: Format
-  apply: (f: Format) => void
-  close: () => void
-}) {
-  const [f, set] = useState(format)
-  return (
-    <Dialog title="Opciones de lectura" icon={<FolderOpen />} close={close}>
-      <div className="modalcontent formstack">
-        <label>
-          Separador
-          <select
-            value={f.separator ?? ''}
-            onChange={(e) => set({ ...f, separator: e.target.value || null })}
-          >
-            <option value="">Detectar automáticamente</option>
-            {Object.entries(formats).map(([v, name]) => (
-              <option key={v} value={v}>
-                {name}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          Codificación
-          <select value={f.encoding ?? ''} onChange={(e) => set({ ...f, encoding: e.target.value || null })}>
-            <option value="">Detectar automáticamente</option>
-            <option>UTF-8</option>
-            <option>Windows-1252</option>
-          </select>
-        </label>
-        <label className="check">
-          <input
-            type="checkbox"
-            checked={!f.noHeader}
-            onChange={(e) => set({ ...f, noHeader: !e.target.checked })}
-          />
-          Usar la primera fila como cabecera
-        </label>
-        <div className="hint">Al volver a leer el archivo se restablecen los filtros y la ordenación.</div>
-      </div>
-      <footer>
-        <button className="btn" onClick={close}>
-          Cancelar
-        </button>
-        <button
-          className="btn primary"
-          onClick={() => {
-            apply(f)
-            close()
-          }}
-        >
-          Volver a leer
-        </button>
-      </footer>
-    </Dialog>
-  )
-}
 export function Shortcuts({ close }: { close: () => void }) {
   return (
     <Dialog title="Atajos de teclado" icon={<Keyboard />} close={close}>
       <div className="modalcontent shortcuts">
         {[
           ['Abrir archivo', mod + ' O'],
+          ['Abrir con vista previa', mod + ' ⇧ O'],
           ['Buscar', mod + ' F'],
           ['Filtros avanzados', mod + ' ⇧ F'],
           ['Ir a una fila', mod + ' G'],

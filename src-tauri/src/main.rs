@@ -19,11 +19,20 @@ fn pending(state: State<'_, Arc<Workspace>>) -> Vec<PathBuf> {
     std::mem::take(&mut *state.pending.lock().unwrap())
 }
 #[tauri::command]
-async fn pick() -> Vec<PathBuf> {
-    rfd::AsyncFileDialog::new()
+async fn pick(preview: Option<bool>) -> Vec<PathBuf> {
+    let picker = rfd::AsyncFileDialog::new()
         .set_title("Abrir archivos de datos")
-        .add_filter("Datos delimitados", &["csv", "tsv", "txt", "psv"])
-        .add_filter("Todos los archivos", &["*"])
+        .add_filter("Datos delimitados", &["csv", "tsv", "txt", "psv", "dat"])
+        .add_filter("Todos los archivos", &["*"]);
+    if preview.unwrap_or_default() {
+        return picker
+            .pick_file()
+            .await
+            .into_iter()
+            .map(|f| f.path().to_owned())
+            .collect();
+    }
+    picker
         .pick_files()
         .await
         .unwrap_or_default()

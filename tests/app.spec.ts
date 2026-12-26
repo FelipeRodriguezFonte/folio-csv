@@ -6,6 +6,7 @@ import { mkdirSync, writeFileSync, appendFileSync, rmSync } from 'node:fs'
 let child: ChildProcessWithoutNullStreams
 const large = process.cwd() + '/.build/large-test.csv'
 const orders = process.env.FOLIO_5GB
+const delimited = process.cwd() + '/.build/Separadores.dat'
 test.beforeEach(async ({ page }, testInfo) => {
   const big = testInfo.title.includes('archivo grande')
   const file = big ? large : testInfo.title.includes('5 GB') ? orders : undefined
@@ -33,17 +34,18 @@ test.beforeEach(async ({ page }, testInfo) => {
         child.stdin.write(JSON.stringify(request) + '\n')
       }),
   )
-  await page.addInitScript(() => {
+  await page.addInitScript((picked) => {
     Object.defineProperty(window, '__TAURI_INTERNALS__', {
       value: {
-        invoke: async (_: string, args: any) => {
+        invoke: async (method: string, args: any) => {
+          if (method === 'pick') return [picked]
           const result = await (window as any).engine(args.request)
           if (result.error) throw new Error(result.error)
           return result.data
         },
       },
     })
-  })
+  }, delimited)
   page.on('pageerror', (e) => console.error('UI', e))
   await page.goto('/')
   if (!file) await expect(page.getByText('PED-34850', { exact: true })).toBeVisible()
@@ -51,6 +53,7 @@ test.beforeEach(async ({ page }, testInfo) => {
 test.afterEach(() => {
   child.kill()
   rmSync(large, { force: true })
+  rmSync(delimited, { force: true })
 })
 test('tabla, filtros combinados y vistas', async ({ page }) => {
   await page.screenshot({ path: '.build/main.png' })
@@ -230,6 +233,17 @@ if (orders) {
     await expect(page.locator('.tr').first()).toContainText('PED-00000077')
     console.log('Filtro sin caché', await clock.locator('b').innerText())
     await page.screenshot({ path: '.build/tiempo-pedidos.png' })
+    await page.getByTitle('Cambiar opciones de lectura').click()
+    await expect(dialog.locator('.widthtag')).toHaveText('17 columnas')
+    await expect(dialog.getByRole('table')).toContainText('PED-00000001')
+    await dialog.getByLabel('Separador', { exact: true }).selectOption(':')
+    await expect(dialog.locator('.widthtag')).toHaveText('1 columna')
+    await dialog.getByLabel('Separador', { exact: true }).selectOption('')
+    await expect(dialog.locator('.previewsummary')).toContainText('Detectado · Punto y coma')
+    await page.screenshot({ path: '.build/preview-pedidos.png' })
+    await dialog.getByRole('button', { name: 'Cancelar' }).click()
+    await expect(result).toHaveText('152.897 de 34.379.765 filas')
+    await expect(clock).toHaveAttribute('data-mode', 'parallel')
     await page.setViewportSize({ width: 800, height: 540 })
     await expect(clock.locator('b')).toBeInViewport()
     await expect(page.getByTitle('Cambiar opciones de lectura')).toBeInViewport({ ratio: 1 })
@@ -380,4 +394,76 @@ test('añade columnas, valida los nombres y mantiene los datos al deshacer', asy
   await dlg.getByRole('button', { name: 'Añadir fila' }).click()
   await expect(page.locator('.tr').last()).toContainText('Sin revisar')
   await expect(page.locator('.newrow')).toBeInViewport()
+})
+
+test('vista previa de un archivo nuevo con separador personalizado y cabecera', async ({ page }) => {
+  writeFileSync(
+    delimited,
+    'Pedido<|>Ciudad<|>Nota\r\n1001<|>Madrid<|>"Entrega <|> mañana"\r\n1002<|>Vigo<|>"Dos\nlíneas"\r\n1003<|>Sevilla<|>En ruta\r\n',
+  )
+  await page.getByRole('button', { name: 'Abrir con vista previa' }).click()
+  const dialog = page.getByRole('dialog')
+  const sep = dialog.getByLabel('Separador', { exact: true })
+  const apply = dialog.getByRole('button', { name: 'Abrir archivo' })
+  await expect(dialog.locator('.previewsummary')).toContainText('Detectado')
+  await sep.selectOption('custom')
+  await expect(apply).toBeDisabled()
+  const literal = dialog.getByLabel('Separador personalizado')
+  await literal.fill('"')
+  await expect(dialog.getByRole('alert')).toContainText('comillas')
+  await expect(apply).toBeDisabled()
+  await literal.fill('<')
+  await literal.fill('<|>')
+  await expect(dialog.locator('.widthtag')).toHaveText('3 columnas')
+  await expect(dialog.getByRole('cell', { name: 'Entrega <|> mañana' })).toBeVisible()
+  await expect(dialog.getByRole('columnheader', { name: 'Ciudad' })).toBeVisible()
+  await page.screenshot({ path: '.build/preview-custom.png' })
+  await dialog.getByLabel('Usar la primera fila como cabecera').uncheck()
+  await expect(dialog.getByRole('columnheader', { name: 'Columna 2' })).toBeVisible()
+  await expect(dialog.getByRole('cell', { name: 'Pedido' })).toBeVisible()
+  await dialog.getByLabel('Usar la primera fila como cabecera').check()
+  await expect(dialog.getByRole('columnheader', { name: 'Ciudad' })).toBeVisible()
+  await apply.click()
+  await expect(page.locator('.resultcount')).toHaveText('3 filas')
+  await expect(page.locator('.tr').first()).toContainText('Entrega <|> mañana')
+  await expect(page.locator('.separator-info')).toContainText('Personalizado (<|>)')
+  await page.getByTitle('Cambiar opciones de lectura').click()
+  await expect(literal).toHaveValue('<|>')
+  await expect(dialog.locator('.widthtag')).toHaveText('3 columnas')
+  await page.setViewportSize({ width: 800, height: 530 })
+  await expect(dialog.getByRole('button', { name: 'Volver a leer' })).toBeInViewport()
+  await page.screenshot({ path: '.build/preview-small.png' })
+  await sep.selectOption('#')
+  await expect(dialog.locator('.widthtag')).toHaveText('1 columna')
+  await dialog.getByRole('button', { name: 'Cancelar' }).click()
+  await expect(page.locator('.tr').first()).toContainText('Entrega <|> mañana')
+})
+
+test('vista previa de espacios, validación de cambios y relectura', async ({ page }) => {
+  writeFileSync(delimited, 'id    ciudad    coste\n1   "Nueva York"  20\n2   Madrid 30\n')
+  await page.getByRole('button', { name: 'Abrir con vista previa' }).click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog.locator('.previewsummary')).toContainText('Uno o más espacios')
+  await expect(dialog.locator('.widthtag')).toHaveText('3 columnas')
+  await dialog.getByRole('button', { name: 'Abrir archivo' }).click()
+  await expect(page.locator('.resultcount')).toHaveText('2 filas')
+  await page.getByText('Nueva York', { exact: true }).dblclick()
+  await page.getByLabel('Editar celda').fill('A Coruña')
+  await page.getByLabel('Editar celda').press('Enter')
+  await expect(page.locator('.tr').first()).toContainText('A Coruña')
+  await page.getByTitle('Cambiar opciones de lectura').click()
+  await dialog.getByLabel('Separador', { exact: true }).selectOption(' ')
+  await expect(dialog.locator('.readwarning')).toContainText('distinto número')
+  await dialog.getByRole('button', { name: 'Volver a leer' }).click()
+  await expect(dialog).toContainText('Descartar los cambios')
+  await dialog.getByRole('button', { name: 'Cancelar' }).click()
+  await expect(page.locator('.tr').first()).toContainText('A Coruña')
+  await page.getByTitle(/Deshacer/).click()
+  await expect(page.locator('.tr').first()).toContainText('Nueva York')
+  await page.getByTitle('Cambiar opciones de lectura').click()
+  await dialog.getByLabel('Separador', { exact: true }).selectOption(' ')
+  await expect(dialog.locator('.widthtag')).toHaveText('9 columnas')
+  await dialog.getByRole('button', { name: 'Volver a leer' }).click()
+  await expect(page.locator('.separator-info')).toContainText('Espacio simple')
+  await expect(page.locator('.titleblock')).toContainText('9 columnas')
 })

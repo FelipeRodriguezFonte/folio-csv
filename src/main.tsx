@@ -6,6 +6,7 @@ import { listen } from '@tauri-apps/api/event'
 import {
   PanelLeft,
   FolderOpen,
+  FileSearch,
   Plus,
   ChevronDown,
   FileSpreadsheet,
@@ -47,7 +48,7 @@ import {
   mac,
   persist,
   persisted,
-  formats,
+  separatorLabel,
   defaultFormat,
   demoViews,
   hasFilters,
@@ -66,7 +67,6 @@ import {
 import {
   Dialog,
   Filters,
-  ImportDialog,
   NameDialog,
   Preferences,
   SaveDialog,
@@ -74,6 +74,7 @@ import {
   SortDialog,
   ColIcon,
 } from './controls'
+import { ImportDialog } from './ImportDialog'
 import { Grid, type GridApi } from './Grid'
 import { StructureDialog, type StructureAction } from './Structure'
 import { QueryTime } from './QueryTime'
@@ -98,6 +99,7 @@ function App() {
   const [collapsed, setCollapsed] = useState(() => persisted('collapsed', false))
   const [menu, setMenu] = useState<Menu | null>(null)
   const [modal, setModal] = useState<Modal | null>(null)
+  const [previewPath, setPreviewPath] = useState<string | null>(null)
   const [structure, setStructure] = useState<StructureAction | null>(null)
   const [viewIndex, setViewIndex] = useState(0)
   const [filterColumn, setFilterColumn] = useState<number>()
@@ -132,6 +134,7 @@ function App() {
   }
   const updateStatus = (id: number, status: Status) => patch(id, (d) => ({ info: { ...d.info, status } }))
   function switchTo(d: Doc) {
+    setPreviewPath(null)
     setStructure(null)
     setActive(d.id)
     setSearch(d.query.search)
@@ -187,13 +190,22 @@ function App() {
       loading.current.delete(key)
     }
   }
-  async function pick() {
-    if (!native) {
+  async function pick(preview = false) {
+    if (!native && !('__TAURI_INTERNALS__' in window)) {
       error('Abre Folio CSV en la aplicación de escritorio para seleccionar archivos.')
       return
     }
     try {
-      for (const path of await invoke<string[]>('pick')) await open(path)
+      for (const path of await invoke<string[]>('pick', { preview })) {
+        if (!preview) await open(path)
+        else {
+          const existing = latest.current.find((d) => d.info.path === path)
+          if (existing) {
+            switchTo(existing)
+            show('format')
+          } else setPreviewPath(path)
+        }
+      }
     } catch (e) {
       error(e)
     }
@@ -515,7 +527,7 @@ function App() {
   }
   useEffect(() => {
     function key(e: KeyboardEvent) {
-      if (confirm || modal || structure) return
+      if (confirm || modal || structure || previewPath) return
       if (e.key === 'Escape') {
         setMenu(null)
         return
@@ -525,7 +537,7 @@ function App() {
         text = (e.target as Element)?.matches('input, textarea')
       if (k === 'o') {
         e.preventDefault()
-        void pick()
+        void pick(e.shiftKey)
       } else if (k === 'f' && doc) {
         e.preventDefault()
         if (e.shiftKey && !busy) show('filters')
@@ -553,7 +565,6 @@ function App() {
   })
   const color = active ? viewColors[viewIndex % viewColors.length] : ''
   const progress = task ? Math.min(1, (status?.work ?? 0) / Math.max(1, task.total)) : (status?.progress ?? 0)
-  const separator = info?.format.separator ?? ','
   const isMac = mac && native
   const menuView = doc?.views[viewIndex]
   return (
@@ -568,10 +579,20 @@ function App() {
           <img src="/folio.svg" alt="" />
           Folio<span>CSV</span>
         </div>
-        <button className="open btn primary" onClick={pick}>
-          <FolderOpen />
-          Abrir archivo<kbd>{mod} O</kbd>
-        </button>
+        <div className="openactions">
+          <button className="open btn primary" onClick={() => pick()}>
+            <FolderOpen />
+            Abrir archivo<kbd>{mod} O</kbd>
+          </button>
+          <button
+            className="btn primary previewopen"
+            title={'Abrir con vista previa (' + mod + ' ⇧ O)'}
+            aria-label="Abrir con vista previa"
+            onClick={() => pick(true)}
+          >
+            <FileSearch />
+          </button>
+        </div>
         <div className="sidescroll">
           <section>
             <div className="sidehead">
@@ -691,7 +712,7 @@ function App() {
             <button title="Mostrar panel lateral" className="icon" onClick={() => setCollapsed(false)}>
               <PanelLeft />
             </button>
-            <button className="link" onClick={pick}>
+            <button className="link" onClick={() => pick()}>
               <FolderOpen />
               Abrir archivo
             </button>
@@ -1048,8 +1069,9 @@ function App() {
                 {info.format.encoding}
                 <span className="separator-info">
                   <em />
-                  {formats[separator]}
-                  {separator !== '\t' ? ' (' + separator + ')' : ''}
+                  <span className="ellipsis" title={separatorLabel(info.format)}>
+                    {separatorLabel(info.format)}
+                  </span>
                 </span>
                 <ChevronDown />
               </button>
@@ -1062,7 +1084,7 @@ function App() {
             </div>
             <h1>{opening ? 'Abriendo archivo…' : 'Abre un archivo CSV'}</h1>
             <p>Arrastra aquí un CSV o TSV para explorar y editar sus datos.</p>
-            <button className="btn primary" onClick={pick}>
+            <button className="btn primary" onClick={() => pick()}>
               <FolderOpen />
               Seleccionar archivo
             </button>
@@ -1093,6 +1115,15 @@ function App() {
             <X />
           </button>
         </div>
+      )}
+      {previewPath && (
+        <ImportDialog
+          path={previewPath}
+          format={defaultFormat}
+          opening
+          close={() => setPreviewPath(null)}
+          apply={(format) => open(previewPath, format)}
+        />
       )}
       {doc && info && status && (
         <>
@@ -1147,6 +1178,7 @@ function App() {
           )}
           {modal === 'format' && (
             <ImportDialog
+              path={info.path}
               format={info.format}
               close={close}
               apply={(format) => confirmClose(doc, () => open(info.path, format, doc.id))}

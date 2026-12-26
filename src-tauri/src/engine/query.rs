@@ -246,6 +246,7 @@ impl Projection {
         if start == 0 && self.bytes.starts_with(b"\xef\xbb\xbf") {
             return Ok(false);
         }
+        let delimiter = doc.delimiter.raw[0];
         let mut pos = 0;
         for (i, &length) in lengths.iter().enumerate() {
             let offset = pos;
@@ -258,23 +259,44 @@ impl Projection {
             while matches!(record.last(), Some(b'\r' | b'\n')) {
                 record = &record[..record.len() - 1];
             }
-            let mut fields = [&[][..]; 16];
-            for (dst, field) in fields[..self.columns]
-                .iter_mut()
-                .zip(record.split(|&v| v == doc.sep))
-            {
-                if field.first() == Some(&b'"') {
-                    part.ids.clear();
-                    part.positions.clear();
-                    return Ok(false);
+            // Resolve fields on demand. A rejected rule can short-circuit the
+            // remaining comparisons before we even locate their delimiters.
+            // The one-byte length index guarantees all offsets fit in u8.
+            let mut ends = [0u8; 16];
+            let mut split = memchr::memchr_iter(delimiter, record);
+            let start_of = |index: usize, ends: &[u8; 16]| {
+                if index == 0 {
+                    0
+                } else {
+                    usize::from(ends[index - 1]) + 1
                 }
-                *dst = field;
+            };
+            let mut parsed = 0;
+            let mut quoted = false;
+            let matches = filter.matches_fields(|col| {
+                if let Some(value) = scan.layout.default_at(col) {
+                    return Some(value);
+                }
+                let index = scan.layout.key(col);
+                if index >= self.columns {
+                    return None;
+                }
+                while parsed <= index {
+                    if record.get(start_of(parsed, &ends)) == Some(&b'"') {
+                        quoted = true;
+                        return None;
+                    }
+                    ends[parsed] = split.next().unwrap_or(record.len()) as u8;
+                    parsed += 1;
+                }
+                record.get(start_of(index, &ends)..usize::from(ends[index]))
+            });
+            if quoted {
+                part.ids.clear();
+                part.positions.clear();
+                return Ok(false);
             }
-            if filter.matches_fields(|col| {
-                scan.layout
-                    .default_at(col)
-                    .or_else(|| fields.get(scan.layout.key(col)).copied())
-            }) {
+            if matches {
                 part.ids.push(part.start + i as u64);
                 if keep_offsets {
                     part.positions.push(start + offset as u64);
@@ -290,9 +312,17 @@ impl Scan<'_> {
         let raw = source(&self.doc.path, &self.doc.sample)?;
         let (input, capacity): (Box<dyn Source>, usize) =
             if self.candidates.is_some_and(|c| c.positions.is_some()) {
+                // When matches are spread a few pages apart, group more
+                // neighbouring seeks into the same buffered read.
+                let spacing = self.doc.size / self.len.max(1);
+                let window = if (16 * 1024..128 * 1024).contains(&spacing) {
+                    512 * 1024
+                } else {
+                    128 * 1024
+                };
                 (
                     Box::new(Window {
-                        inner: BufReader::with_capacity(128 * 1024, raw),
+                        inner: BufReader::with_capacity(window, raw),
                         pos: 0,
                     }),
                     512,
@@ -300,12 +330,7 @@ impl Scan<'_> {
             } else {
                 (raw, 128 * 1024)
             };
-        Ok(ReaderBuilder::new()
-            .delimiter(self.doc.sep)
-            .has_headers(false)
-            .flexible(true)
-            .buffer_capacity(capacity)
-            .from_reader(input))
+        Ok(Reader::new(input, &self.doc.delimiter, capacity))
     }
 
     fn progress(&self, n: u64) -> Result<()> {
@@ -586,6 +611,7 @@ impl Document {
                         && sort.is_none()
                         && query.search.is_empty()
                         && !self.latin
+                        && self.delimiter.simple()
                     {
                         query
                             .groups

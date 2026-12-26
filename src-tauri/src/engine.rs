@@ -1,9 +1,13 @@
 use crate::filter::{self, Query};
+mod delimited;
 mod indexing;
+mod preview;
 mod query;
 mod structure;
 use csv::{ByteRecord, ReaderBuilder};
+use delimited::{DataReader, Delimiter, RecordWriter, SAMPLE_BYTES};
 use encoding_rs::WINDOWS_1252;
+pub use preview::Preview;
 use query::Cache;
 pub use query::Execution;
 use serde::{Deserialize, Serialize};
@@ -26,15 +30,10 @@ const PAGE: usize = 256;
 const MAX_CELL: usize = 4096;
 trait Source: Read + Seek + Send {}
 impl<T: Read + Seek + Send> Source for T {}
-type Reader = csv::Reader<Box<dyn Source>>;
+type Reader = DataReader<Box<dyn Source>>;
 
 fn seek_record(r: &mut Reader, offset: u64) -> Result<()> {
-    // Include the previous terminator on noninitial reads so csv-core won't
-    // consume a literal U+FEFF in the first field as a file BOM.
-    let start = offset.saturating_sub(1);
-    let mut pos = csv::Position::new();
-    pos.set_byte(start);
-    r.seek_raw(SeekFrom::Start(start), pos).map_err(err)
+    r.seek_record(offset)
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -45,6 +44,7 @@ fn err(e: impl std::fmt::Display) -> String {
 #[serde(default, rename_all = "camelCase")]
 pub struct Format {
     pub separator: Option<String>,
+    pub collapse_spaces: bool,
     pub encoding: Option<String>,
     pub no_header: bool,
 }
@@ -173,7 +173,7 @@ pub struct Document {
     sample: Option<Arc<[u8]>>,
     size: u64,
     modified: Option<SystemTime>,
-    sep: u8,
+    delimiter: Delimiter,
     latin: bool,
     header: Option<ByteRecord>,
     columns: Vec<Column>,
@@ -315,40 +315,6 @@ fn source(path: &Option<PathBuf>, sample: &Option<Arc<[u8]>>) -> Result<Box<dyn 
         None => Ok(Box::new(Cursor::new(sample.as_ref().unwrap().clone()))),
     }
 }
-fn reader(file: Box<dyn Source>, sep: u8) -> Reader {
-    ReaderBuilder::new()
-        .delimiter(sep)
-        .has_headers(false)
-        .flexible(true)
-        .buffer_capacity(32 * 1024)
-        .from_reader(file)
-}
-fn detect(bytes: &[u8]) -> u8 {
-    // Use parsed records, so quoted delimiters and embedded newlines do not count.
-    let mut best = (0, b',');
-    for sep in *b",;\t|" {
-        let mut r = ReaderBuilder::new()
-            .has_headers(false)
-            .flexible(true)
-            .delimiter(sep)
-            .from_reader(bytes);
-        let mut freq = HashMap::new();
-        for row in r.byte_records().take(32).flatten() {
-            if row.len() > 1 {
-                *freq.entry(row.len()).or_insert(0usize) += 1;
-            }
-        }
-        let score = freq
-            .into_iter()
-            .map(|(width, n)| n * 1000 + width.min(999))
-            .max()
-            .unwrap_or(0);
-        if score > best.0 {
-            best = (score, sep);
-        }
-    }
-    best.1
-}
 fn decode(row: &mut ByteRecord, latin: bool) -> Result<()> {
     if latin {
         if row.as_slice().is_ascii() {
@@ -401,25 +367,11 @@ impl Document {
         let mut file = source(&path, &sample)?;
         let size = file.seek(SeekFrom::End(0)).map_err(err)?;
         file.rewind().map_err(err)?;
-        let mut bytes = vec![0; size.min(131072) as usize];
+        let mut bytes = vec![0; size.min(SAMPLE_BYTES as u64) as usize];
         file.read_exact(&mut bytes).map_err(err)?;
         file.rewind().map_err(err)?;
-        if bytes.contains(&0) {
-            return Err(
-                "El archivo parece binario o UTF-16. Usa CSV en UTF-8 o Windows-1252.".into(),
-            );
-        }
-        let sep = match format.separator.as_deref() {
-            None | Some("") => detect(&bytes),
-            Some(s) if matches!(s, "," | ";" | "\t" | "|") => s.as_bytes()[0],
-            _ => return Err("Separador no válido.".into()),
-        };
-        let latin = match format.encoding.as_deref() {
-            Some("Windows-1252") => true,
-            Some("UTF-8") => false,
-            _ => std::str::from_utf8(&bytes).is_err_and(|e| e.error_len().is_some()),
-        };
-        let mut csv = reader(file, sep);
+        let (delimiter, latin) = Delimiter::resolve(&bytes, &format)?;
+        let mut csv = Reader::new(file, &delimiter, 32 * 1024);
         let mut first = ByteRecord::new();
         let header = if !format.no_header && csv.read_byte_record(&mut first).map_err(err)? {
             decode(&mut first, latin)?;
@@ -490,7 +442,7 @@ impl Document {
             sample,
             size,
             modified: meta.as_ref().and_then(|m| m.modified().ok()),
-            sep,
+            delimiter,
             latin,
             header,
             columns,
@@ -575,7 +527,11 @@ impl Document {
     }
     fn new_reader(&self) -> Result<Reader> {
         self.check_source()?;
-        Ok(reader(source(&self.path, &self.sample)?, self.sep))
+        Ok(Reader::new(
+            source(&self.path, &self.sample)?,
+            &self.delimiter,
+            32 * 1024,
+        ))
     }
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
@@ -617,11 +573,7 @@ impl Document {
                 .unwrap_or("Pedidos.csv".into()),
             path: self.path.clone(),
             size: self.size,
-            format: Format {
-                separator: Some((self.sep as char).to_string()),
-                encoding: Some(if self.latin { "Windows-1252" } else { "UTF-8" }.into()),
-                no_header: self.header.is_none(),
-            },
+            format: self.delimiter.format(self.latin, self.header.is_none()),
             columns,
             status,
         }
@@ -976,11 +928,7 @@ impl Document {
             tempfile::NamedTempFile::new_in(path.parent().ok_or("Ruta de destino no válida.")?)
                 .map_err(err)?;
         {
-            let mut w = csv::WriterBuilder::new()
-                .delimiter(self.sep)
-                .flexible(true)
-                .buffer_capacity(128 * 1024)
-                .from_writer(tmp.as_file_mut());
+            let mut w = RecordWriter::new(tmp.as_file_mut(), &self.delimiter);
             if let Some(h) = &self.header {
                 if layout.column_changed() {
                     w.write_byte_record(&layout.header(h)).map_err(err)?;

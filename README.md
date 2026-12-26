@@ -16,12 +16,24 @@ Folio se ejecuta desde una carpeta del usuario sin instalar servicios ni solicit
 ## Primeros pasos
 
 1. Abre el ejemplo de 24.850 pedidos o arrastra uno o varios archivos a la ventana. También puedes pulsar **Abrir archivo**.
-2. En la barra inferior puedes cambiar el separador, la codificación y el uso de la primera fila como cabecera. La detección automática contempla coma, punto y coma, tabulador y barra vertical, además de UTF-8 y Windows-1252.
+2. En la barra inferior puedes cambiar el separador, la codificación y el uso de la primera fila como cabecera. La detección automática examina el separador y distingue entre UTF-8 y Windows-1252.
 3. Usa el buscador para localizar una cadena en cualquier columna. **Filtros** permite combinar grupos mediante **Y** u **O**. La búsqueda se aplica junto con las reglas. Cada cabecera ofrece ordenación, filtro y ocultación. Arrastra el borde derecho para ajustar el ancho.
 4. Abre **Guardar vista** para recordar la búsqueda, los grupos y el orden en este equipo. Las vistas se asocian a la ruta y las cabeceras. El programa guarda los criterios de esas vistas y las preferencias en el almacenamiento local de la aplicación.
 5. Haz doble clic o pulsa Intro para editar. Confirma con Intro, añade un salto de línea con Mayús + Intro o cancela con Esc. Una esquina ámbar identifica las celdas que han cambiado. Las ediciones se mantienen en memoria hasta guardar una copia.
 6. **Guardar como** permite guardar el archivo completo en su orden original o exportar los resultados en el orden de la vista. Se incluyen las columnas ocultas. La aplicación conserva el separador y escribe en UTF-8. El entrecomillado y los finales de línea pueden cambiar. Elige un destino distinto del original.
 7. Si la barra lateral está oculta, usa el icono del panel en la parte superior para acceder a las vistas, al tema oscuro y a los atajos.
+
+## Separadores y vista previa
+
+Pulsa el icono de la lupa junto a **Abrir archivo** o usa **⌘ Mayús O** en Mac y **Ctrl Mayús O** en Windows para revisar un archivo antes de indexarlo. También puedes pulsar el separador de la barra inferior de una tabla abierta. La apertura normal y el arrastre de archivos siguen usando la detección automática.
+
+![Vista previa con un separador de varios caracteres](docs/vista-previa.png)
+
+- **Detección automática** compara hasta 32 registros de la muestra. Reconoce coma, punto y coma, tabulador, barra vertical, dos puntos, almohadilla, virgulilla, espacios y las secuencias `||` y `::`. Los datos ambiguos pueden requerir una selección manual. Por ejemplo, dos barras juntas pueden representar una columna vacía o un solo separador doble.
+- **Espacio simple** interpreta cada espacio como una separación y conserva los campos vacíos. **Uno o más espacios** agrupa los espacios consecutivos e ignora el relleno en los extremos. Rodea con comillas los textos con espacios y usa `""` para representar un campo vacío en el modo agrupado.
+- **Personalizado** acepta uno o varios caracteres literales, como `<|>`, `%%` o `§`. Se respetan los espacios escritos. Las comillas dobles, los saltos de línea y el carácter nulo están reservados. El separador debe poder representarse en la codificación elegida.
+- La vista previa se actualiza al cambiar el separador, la cabecera o la codificación. Lee una muestra de 128 KiB del original y enseña hasta seis filas y 48 columnas. Avisa si encuentra una sola columna, registros de anchura desigual o una fila que no cabe en la muestra. El lector respeta los separadores y saltos de línea dentro de las comillas.
+- **Cancelar** conserva la tabla, los filtros y las ediciones. **Volver a leer** abre de nuevo el original con los ajustes elegidos y pide confirmación si se perderían cambios. Las copias se escriben en UTF-8 con el separador elegido. En el modo de espacios agrupados, la separación se normaliza a un espacio.
 
 ## Editar filas, columnas y celdas
 
@@ -67,6 +79,7 @@ Junto al tiempo aparece el método usado. Al situar el cursor sobre el cronómet
 | Acción | Mac | Windows |
 | --- | --- | --- |
 | Abrir | ⌘ O | Ctrl O |
+| Abrir con vista previa | ⌘ Mayús O | Ctrl Mayús O |
 | Buscar | ⌘ F | Ctrl F |
 | Filtros | ⌘ Mayús F | Ctrl Mayús F |
 | Ir a una fila | ⌘ G | Ctrl G |
@@ -80,7 +93,7 @@ El motor procesa las primeras 256 filas y continúa leyendo en segundo plano. Pa
 
 El índice básico ocupa aproximadamente 0,125 bytes por fila, además del espacio reservado por los vectores. La lectura en paralelo también guarda un byte por registro para las primeras 67.108.864 filas, con un máximo de 64 MiB por archivo. Ese byte permite saltarse el resto de la fila una vez leídas las columnas que requiere el filtro. En el CSV de 5 GB se usan unos 33 MiB de datos adicionales para estas longitudes, más la capacidad reservada por el vector.
 
-En archivos UTF-8, el filtro puede comparar las primeras 16 columnas de origen directamente en el búfer de lectura, sin copiar cada registro. Este camino se usa sin búsqueda global ni ordenación. Cuando hay campos entrecomillados en las columnas necesarias, registros de más de 255 bytes o ediciones de celdas, el motor usa el lector CSV completo en los bloques afectados.
+En archivos UTF-8 con un separador de un byte, el filtro puede comparar las primeras 16 columnas de origen directamente en el búfer de lectura, sin copiar cada registro. Este camino se usa sin búsqueda global ni ordenación. Las reglas dejan de leer columnas en cuanto se conoce el resultado lógico. Los separadores de varios bytes y los espacios agrupados usan el lector de registros completos, también en paralelo. Cuando hay campos entrecomillados en las columnas necesarias, registros de más de 255 bytes o ediciones de celdas, el motor usa el lector CSV completo en los bloques afectados.
 
 Las inserciones y eliminaciones se representan mediante tramos de filas de origen y referencias estables a las columnas. Un valor inicial común se guarda una sola vez. Así se puede añadir una columna a millones de filas sin reescribir todo el archivo. Las operaciones de deshacer guardan los cambios individuales.
 
@@ -90,20 +103,30 @@ Por archivo abierto se conservan hasta ocho consultas recientes con un límite c
 
 ### Prueba con Pedidos-5GB.csv
 
-La prueba automatizada usa la interfaz en Chromium y el motor de Rust en modo release sobre un Mac con M1 Max de 10 núcleos. El archivo tiene 4.999.999.875 bytes, 17 columnas y 34.379.765 registros. El filtro combina `Ciudad = Madrid`, `Estado = En tránsito` e `Importe ≥ 500` mediante **Y**. El primer prototipo tardó 8,47 s. En Folio 0.1.0 la mediana fue de 692 ms. Estas son las mediciones de Folio 0.2.0.
+El archivo de prueba tiene 4.999.999.875 bytes, 17 columnas y 34.379.765 registros. Folio detecta punto y coma y UTF-8. El filtro combina `Ciudad = Madrid`, `Estado = En tránsito` e `Importe ≥ 500` mediante **Y**.
+
+Para medir el efecto de los nuevos separadores se alternaron los motores de Folio 0.2.0 y 0.3.0 en un Mac con M1 Max de 10 núcleos. Cada ejecución arrancó un proceso nuevo en modo release y abrió el mismo archivo. Las medianas de nueve ejecuciones por versión fueron las siguientes.
+
+| Operación del motor | Folio 0.2.0 | Folio 0.3.0 |
+| --- | ---: | ---: |
+| Apertura e indexación | 1,778 s | 1,681 s |
+| Filtro completo sin caché | 519 ms | 486 ms |
+| Añadir `Canal = Web` con **Y** | 80 ms | 74 ms |
+
+Se compararon los números de pedido, las posiciones y el orden de los resultados en ambas versiones. Coincidieron los 152.897 pedidos del filtro completo y los 35.738 de la consulta incremental.
+
+La prueba de interfaz en Chromium con el motor de Folio 0.3.0 mide el tiempo que muestra la barra inferior. También verifica que la vista previa detecta las 17 columnas, que cancelar conserva el filtro actual y que se mantiene la caché.
 
 | Operación | Filas evaluadas | Coincidencias | Prueba 1 | Prueba 2 | Prueba 3 | Mediana |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Filtro completo en paralelo | 34.379.765 | 152.897 | 493 ms | 407 ms | 437 ms | 437 ms |
+| Filtro completo en paralelo | 34.379.765 | 152.897 | 495 ms | 482 ms | 472 ms | 482 ms |
 | Repetición desde caché | 0 | 152.897 | 2 ms | 2 ms | 2 ms | 2 ms |
-| Añadir `Canal = Web` con **Y** | 152.897 | 35.738 | 83 ms | 87 ms | 183 ms | 87 ms |
-| Recalcular las cuatro reglas tras insertar una columna y una fila coincidente | 34.379.766 | 35.739 | 529 ms | 481 ms | 475 ms | 481 ms |
+| Añadir `Canal = Web` con **Y** | 152.897 | 35.738 | 83 ms | 79 ms | 91 ms | 83 ms |
+| Recalcular las cuatro reglas tras insertar una columna y una fila coincidente | 34.379.766 | 35.739 | 539 ms | 482 ms | 500 ms | 500 ms |
 
-En la aplicación nativa de macOS, la primera ejecución del filtro sobre el archivo recién indexado marcó **643 ms** en la barra inferior. Evaluó las 34.379.765 filas con 10 hilos. Esta prueba usa la vista local «Madrid · En tránsito · ≥ 500», que guarda los criterios de búsqueda y ordenación. Los resultados se descartan al cerrar el archivo.
+En la aplicación instalada en macOS, la primera ejecución de la vista «Madrid · En tránsito · ≥ 500» marcó **503 ms**. La vista previa detectó las 17 columnas y mostró seis registros.
 
-Al comparar el motor inicial con el de Folio 0.2.0 se comprobó que coinciden todos los números de pedido y sus posiciones originales, tanto en el filtro de tres condiciones como al añadir Canal Web.
-
-Cada prueba arranca un proceso independiente, abre el archivo y espera a que termine el índice antes de medir. La primera consulta de cada prueba parte de una caché de resultados vacía. El sistema operativo puede conservar datos del archivo en memoria. La indexación se mide aparte. En tres ensayos independientes del motor, abrir e indexar el archivo tardó 1,633 s, 1,529 s y 1,623 s, con una mediana de 1,623 s. En la prueba previa tardó 10,50 s. Los tiempos dependen del equipo, de la carga del sistema, de la selectividad y de los operadores.
+La primera consulta se mide al terminar el índice, con la caché de resultados vacía. El sistema operativo puede conservar datos del archivo en memoria. Los tiempos dependen del equipo, de la carga del sistema, de la selectividad y de los operadores. En una sesión anterior, la interfaz de Folio 0.2.0 había marcado 437 ms de mediana para el filtro completo. La comparación alternada de los motores usa las mismas condiciones de prueba para ambas versiones. Estas mediciones corresponden al archivo separado por punto y coma. Las secuencias personalizadas y los espacios agrupados requieren un análisis diferente.
 
 [Ver la consulta incremental en la barra inferior](docs/tiempo-incremental.png)
 
