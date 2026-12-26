@@ -247,4 +247,74 @@ fn recipe_json_validation_and_batch_execution_safety() {
         )
         .unwrap();
     assert_eq!(batch2.failed, 1);
+
+    // Audit: reject batch overwriting another input in the same batch (even with overwrite=true).
+    let mix_dir = dir.path().join("mix");
+    std::fs::create_dir_all(&mix_dir).unwrap();
+    let m1 = mix_dir.join("rep.tsv");
+    let m2 = mix_dir.join("rep.csv");
+    std::fs::write(&m1, "Nombre\tValor\nana\t1\n").unwrap();
+    std::fs::write(&m2, "Nombre,Valor\nORIGINAL,2\n").unwrap();
+    let clash = ws
+        .run_recipe_batch(
+            &[m1, m2.clone()],
+            &mix_dir,
+            &recipe,
+            &BatchOptions {
+                format: "csv".into(),
+                bom: false,
+                suffix: String::new(),
+                overwrite: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(clash.failed, 1);
+    assert!(std::fs::read_to_string(&m2).unwrap().contains("ORIGINAL"));
+
+    // Audit: reject symlink out_dir & empty regex pattern in validate_recipe.
+    #[cfg(unix)]
+    {
+        let sym_out = dir.path().join("sym_out");
+        std::os::unix::fs::symlink(&out_dir, &sym_out).unwrap();
+        assert!(ws
+            .run_recipe_batch(
+                &[f2],
+                &sym_out,
+                &recipe,
+                &BatchOptions {
+                    format: "csv".into(),
+                    bom: false,
+                    suffix: "_sym".into(),
+                    overwrite: true,
+                },
+            )
+            .is_err());
+    }
+    let bad_re = Recipe {
+        version: RECIPE_VERSION,
+        name: "bad".into(),
+        description: String::new(),
+        steps: vec![RecipeStep::RegexExtract {
+            column: "Nombre".into(),
+            pattern: String::new(),
+            group: 0,
+            new_name: "Out".into(),
+            fallback: String::new(),
+        }],
+    };
+    let doc_id = ws
+        .dispatch(Action::Open {
+            path: Some(m2),
+            format: Format::default(),
+            replace: None,
+        })
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap() as u32;
+    assert!(ws
+        .dispatch(Action::ValidateRecipe {
+            id: doc_id,
+            recipe: bad_re,
+        })
+        .is_err());
 }

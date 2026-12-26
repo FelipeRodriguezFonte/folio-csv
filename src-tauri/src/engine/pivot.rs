@@ -1,7 +1,6 @@
 //! 1D/2D pivot tables with exact weighted aggregation (no Simpson's paradox)
 //! and bounded chart data series (bar, line, pie, histogram, scatter + SVG export).
 use super::*;
-use std::collections::HashSet;
 use tempfile::NamedTempFile;
 
 const PIVOT_ROW_CAP: usize = 100_000;
@@ -55,12 +54,36 @@ impl AggAcc {
         match agg {
             "count" => Some(self.count as f64),
             "count_non_empty" => Some(self.non_empty as f64),
-            "sum" => (self.numeric_count > 0).then_some(self.sum),
-            "avg" => (self.numeric_count > 0).then_some(self.sum / self.numeric_count as f64),
+            "sum" => (self.numeric_count > 0 && self.sum.is_finite()).then_some(self.sum),
+            "avg" => {
+                if self.numeric_count == 0 || !self.sum.is_finite() {
+                    return None;
+                }
+                let a = self.sum / self.numeric_count as f64;
+                a.is_finite().then_some(a)
+            }
             "min" => self.min,
             "max" => self.max,
             _ => None,
         }
+    }
+}
+
+fn unique_label(existing: &[String], base: &str) -> String {
+    if !existing.iter().any(|k| k == base) {
+        return base.to_owned();
+    }
+    let alt = format!("{base} (resto)");
+    if !existing.iter().any(|k| k == &alt) {
+        return alt;
+    }
+    let mut n = 2usize;
+    loop {
+        let cand = format!("{base} ({n})");
+        if !existing.iter().any(|k| k == &cand) {
+            return cand;
+        }
+        n += 1;
     }
 }
 
@@ -188,10 +211,11 @@ pub fn pivot_table(doc: &Arc<Document>, req: &PivotRequest) -> Result<PivotResul
     let mut row_totals: HashMap<String, AggAcc> = HashMap::new();
     let mut col_totals: HashMap<String, AggAcc> = HashMap::new();
     let mut matrix: HashMap<String, HashMap<String, AggAcc>> = HashMap::new();
+    let mut capped_other_total = AggAcc::default();
+    let mut capped_other_by_row: HashMap<String, AggAcc> = HashMap::new();
     let mut grand = AggAcc::default();
     let mut rows_capped = false;
     let mut cols_capped = false;
-    let mut known_cols: HashSet<String> = HashSet::new();
 
     let mut reader = doc.new_reader()?;
     let mut next = None;
@@ -206,38 +230,69 @@ pub fn pivot_table(doc: &Arc<Document>, req: &PivotRequest) -> Result<PivotResul
         doc.read_logical(&mut reader, &mut next, id, &mut row, &snap.layout, &snap.edits)?;
         let rk = text(&row, req.row_column);
         let val = req.value_column.map(|vc| text(&row, vc));
-        grand.observe(val);
 
-        let r_has = row_totals.contains_key(rk);
-        if !r_has && row_totals.len() >= PIVOT_ROW_CAP {
+        let r_exists = if let Some(acc) = row_totals.get_mut(rk) {
+            acc.observe(val);
+            true
+        } else if row_totals.len() >= PIVOT_ROW_CAP {
             rows_capped = true;
+            false
+        } else {
+            let mut acc = AggAcc::default();
+            acc.observe(val);
+            row_totals.insert(rk.to_owned(), acc);
+            true
+        };
+        if !r_exists {
             continue;
         }
-        row_totals
-            .entry(rk.to_owned())
-            .or_default()
-            .observe(val);
+        grand.observe(val);
 
         if let Some(cc) = req.col_column {
             let ck = text(&row, cc);
-            let c_has = known_cols.contains(ck);
-            if !c_has && known_cols.len() >= PIVOT_COL_CAP {
+            if let Some(c_acc) = col_totals.get_mut(ck) {
+                c_acc.observe(val);
+                if let Some(rm) = matrix.get_mut(rk) {
+                    if let Some(cell) = rm.get_mut(ck) {
+                        cell.observe(val);
+                    } else {
+                        let mut a = AggAcc::default();
+                        a.observe(val);
+                        rm.insert(ck.to_owned(), a);
+                    }
+                } else {
+                    let mut inner = HashMap::new();
+                    let mut a = AggAcc::default();
+                    a.observe(val);
+                    inner.insert(ck.to_owned(), a);
+                    matrix.insert(rk.to_owned(), inner);
+                }
+            } else if col_totals.len() >= PIVOT_COL_CAP {
                 cols_capped = true;
-                continue;
+                capped_other_total.observe(val);
+                if let Some(ra) = capped_other_by_row.get_mut(rk) {
+                    ra.observe(val);
+                } else {
+                    let mut a = AggAcc::default();
+                    a.observe(val);
+                    capped_other_by_row.insert(rk.to_owned(), a);
+                }
+            } else {
+                let mut ca = AggAcc::default();
+                ca.observe(val);
+                col_totals.insert(ck.to_owned(), ca);
+                if let Some(rm) = matrix.get_mut(rk) {
+                    let mut a = AggAcc::default();
+                    a.observe(val);
+                    rm.insert(ck.to_owned(), a);
+                } else {
+                    let mut inner = HashMap::new();
+                    let mut a = AggAcc::default();
+                    a.observe(val);
+                    inner.insert(ck.to_owned(), a);
+                    matrix.insert(rk.to_owned(), inner);
+                }
             }
-            if !c_has {
-                known_cols.insert(ck.to_owned());
-            }
-            col_totals
-                .entry(ck.to_owned())
-                .or_default()
-                .observe(val);
-            matrix
-                .entry(rk.to_owned())
-                .or_default()
-                .entry(ck.to_owned())
-                .or_default()
-                .observe(val);
         }
     }
     doc.active(token)?;
@@ -247,7 +302,6 @@ pub fn pivot_table(doc: &Arc<Document>, req: &PivotRequest) -> Result<PivotResul
     let total_row_groups = row_totals.len();
     let total_col_groups = col_totals.len();
 
-    // Rank columns by full total before truncating to top_cols + "Otros".
     let (kept_cols, other_cols): (Vec<String>, Vec<String>) = if req.col_column.is_some() {
         let mut ranked: Vec<(String, f64)> = col_totals
             .iter()
@@ -262,19 +316,20 @@ pub fn pivot_table(doc: &Arc<Document>, req: &PivotRequest) -> Result<PivotResul
         (Vec::new(), Vec::new())
     };
     let omitted_cols = other_cols.len();
+    let has_others_col = !other_cols.is_empty() || cols_capped;
     let mut final_col_keys = kept_cols.clone();
     let mut final_col_totals: Vec<Option<f64>> = kept_cols
         .iter()
         .map(|k| col_totals.get(k).and_then(|a| a.eval(agg)))
         .collect();
-    if !other_cols.is_empty() {
-        let mut others_acc = AggAcc::default();
+    if has_others_col {
+        let mut others_acc = capped_other_total.clone();
         for ck in &other_cols {
             if let Some(a) = col_totals.get(ck) {
                 others_acc.merge(a);
             }
         }
-        final_col_keys.push("Otros".into());
+        final_col_keys.push(unique_label(&final_col_keys, "Otros"));
         final_col_totals.push(others_acc.eval(agg));
     }
 
@@ -313,7 +368,7 @@ pub fn pivot_table(doc: &Arc<Document>, req: &PivotRequest) -> Result<PivotResul
                 for ck in &kept_cols {
                     cells.push(row_map.and_then(|m| m.get(ck)).and_then(|a| a.eval(agg)));
                 }
-                if !other_cols.is_empty() {
+                if has_others_col {
                     let mut acc = AggAcc::default();
                     let mut hit = false;
                     if let Some(m) = row_map {
@@ -323,6 +378,10 @@ pub fn pivot_table(doc: &Arc<Document>, req: &PivotRequest) -> Result<PivotResul
                                 hit = true;
                             }
                         }
+                    }
+                    if let Some(ca) = capped_other_by_row.get(&rk) {
+                        acc.merge(ca);
+                        hit = true;
                     }
                     cells.push(if hit { acc.eval(agg) } else { None });
                 }
@@ -380,17 +439,22 @@ pub fn export_pivot(
         header.push("Total".into());
         w.write_record(&header).map_err(err)?;
         let fmt_opt = |v: Option<f64>| {
-            v.map(|n| {
-                if n.fract() == 0.0 && n.abs() < 1e15 {
-                    format!("{n:.0}")
-                } else {
-                    format!("{n:.4}")
-                        .trim_end_matches('0')
-                        .trim_end_matches('.')
-                        .to_owned()
-                }
-            })
-            .unwrap_or_default()
+            v.filter(|n| n.is_finite())
+                .map(|n| {
+                    let n = if n == 0.0 { 0.0 } else { n };
+                    if n.fract() == 0.0 && n.abs() < 1e15 {
+                        format!("{n:.0}")
+                    } else {
+                        let s = format!("{n:.10}");
+                        let t = s.trim_end_matches('0').trim_end_matches('.');
+                        if t == "-0" {
+                            "0".to_owned()
+                        } else {
+                            t.to_owned()
+                        }
+                    }
+                })
+                .unwrap_or_default()
         };
         for r in &result.rows {
             let mut rec = Vec::with_capacity(header.len());
@@ -510,33 +574,69 @@ pub fn chart_data(doc: &Arc<Document>, req: &ChartRequest) -> Result<ChartData> 
                 }]
             } else {
                 let mut counts = vec![0u64; bins];
-                let span = max - min;
+                let raw_span = max - min;
+                let use_scaled = !raw_span.is_finite();
+                let scaled_min = min * 0.5;
+                let scaled_span = max * 0.5 - scaled_min;
                 let mut reader2 = doc.new_reader()?;
                 let mut next2 = None;
                 for pos in 0..snap.total {
                     if pos.is_multiple_of(4096) {
                         doc.active(token)?;
+                        doc.work.store(pos, Relaxed);
                     }
                     let id = snap.ids.as_ref().map_or(pos, |v| v[pos as usize]);
                     doc.read_logical(&mut reader2, &mut next2, id, &mut row, &snap.layout, &snap.edits)?;
                     if let Some(n) = number(text(&row, req.x_column)).filter(|n| n.is_finite()) {
-                        let idx = (((n - min) / span) * (bins as f64))
-                            .floor()
-                            .clamp(0.0, (bins - 1) as f64) as usize;
+                        let frac = if use_scaled {
+                            (n * 0.5 - scaled_min) / scaled_span
+                        } else {
+                            (n - min) / raw_span
+                        };
+                        let idx = if frac.is_finite() {
+                            (frac * (bins as f64)).floor().clamp(0.0, (bins - 1) as f64) as usize
+                        } else if n >= max {
+                            bins - 1
+                        } else {
+                            0
+                        };
                         counts[idx] += 1;
                     }
                 }
+                let step_est = if use_scaled { scaled_span / bins as f64 * 2.0 } else { raw_span / bins as f64 };
+                let prec = if step_est < 0.01 {
+                    4
+                } else if step_est < 0.5 {
+                    3
+                } else {
+                    1
+                };
                 counts
                     .into_iter()
                     .enumerate()
                     .map(|(i, c)| {
-                        let lo = min + span * (i as f64 / bins as f64);
-                        let hi = min + span * ((i + 1) as f64 / bins as f64);
+                        let f0 = i as f64 / bins as f64;
+                        let f1 = (i + 1) as f64 / bins as f64;
+                        let lo = if use_scaled {
+                            (scaled_min + scaled_span * f0) * 2.0
+                        } else {
+                            min + raw_span * f0
+                        };
+                        let hi = if use_scaled {
+                            (scaled_min + scaled_span * f1) * 2.0
+                        } else {
+                            min + raw_span * f1
+                        };
+                        let mid = if use_scaled {
+                            lo * 0.5 + hi * 0.5
+                        } else {
+                            (lo + hi) * 0.5
+                        };
                         ChartPoint {
-                            label: format!("{lo:.1}–{hi:.1}"),
+                            label: format!("{lo:.prec$}–{hi:.prec$}"),
                             value: c as f64,
                             count: c,
-                            x: Some((lo + hi) * 0.5),
+                            x: mid.is_finite().then_some(mid),
                             y: Some(c as f64),
                         }
                     })
@@ -569,11 +669,12 @@ pub fn chart_data(doc: &Arc<Document>, req: &ChartRequest) -> Result<ChartData> 
             } else {
                 req.max_items.clamp(50, 2_000)
             };
-            let mut pairs: Vec<(f64, f64)> = Vec::new();
+            let mut reservoir: Vec<(f64, f64)> = Vec::with_capacity(max_pts);
             let mut skipped_rows = 0u64;
-            // Running sums for exact Pearson r over all valid pairs.
+            // Online Welford/Pebay covariance (numerically stable for large-mean data).
             let mut n = 0u64;
-            let (mut sx, mut sy, mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0, 0.0, 0.0);
+            let (mut mean_x, mut mean_y, mut m2x, mut m2y, mut cxy) = (0.0, 0.0, 0.0, 0.0, 0.0);
+            let mut rng_state: u64 = 0x9E37_79B9_7F4A_7C15;
             for pos in 0..snap.total {
                 if pos.is_multiple_of(4096) {
                     doc.active(token)?;
@@ -587,13 +688,28 @@ pub fn chart_data(doc: &Arc<Document>, req: &ChartRequest) -> Result<ChartData> 
                 ) {
                     (Some(x), Some(y)) => {
                         n += 1;
-                        sx += x;
-                        sy += y;
-                        sxx += x * x;
-                        syy += y * y;
-                        sxy += x * y;
-                        if pairs.len() < max_pts * 4 {
-                            pairs.push((x, y));
+                        let nf = n as f64;
+                        let dx = x - mean_x;
+                        let dy = y - mean_y;
+                        mean_x += dx / nf;
+                        mean_y += dy / nf;
+                        let dx2 = x - mean_x;
+                        let dy2 = y - mean_y;
+                        m2x += dx * dx2;
+                        m2y += dy * dy2;
+                        cxy += dx * dy2;
+
+                        // Deterministic Algorithm R reservoir sampling over 100% of valid pairs.
+                        if reservoir.len() < max_pts {
+                            reservoir.push((x, y));
+                        } else {
+                            rng_state = rng_state
+                                .wrapping_mul(6364136223846793005)
+                                .wrapping_add(1442695040888963407);
+                            let j = (rng_state >> 32).wrapping_mul(n) >> 32;
+                            if (j as usize) < max_pts {
+                                reservoir[j as usize] = (x, y);
+                            }
                         }
                     }
                     _ => skipped_rows += 1,
@@ -602,37 +718,20 @@ pub fn chart_data(doc: &Arc<Document>, req: &ChartRequest) -> Result<ChartData> 
             if n == 0 {
                 return Err("No hay pares numéricos válidos para el gráfico de dispersión.".into());
             }
-            let nf = n as f64;
-            let num = nf * sxy - sx * sy;
-            let den = ((nf * sxx - sx * sx).max(0.0) * (nf * syy - sy * sy).max(0.0)).sqrt();
-            let correlation = (den > 0.0).then(|| (num / den).clamp(-1.0, 1.0));
+            let den = (m2x.max(0.0) * m2y.max(0.0)).sqrt();
+            let correlation = (den > 0.0 && den.is_finite() && cxy.is_finite())
+                .then(|| (cxy / den).clamp(-1.0, 1.0));
             let sampled = n > max_pts as u64;
-            let series: Vec<ChartPoint> = if pairs.len() <= max_pts {
-                pairs
-                    .into_iter()
-                    .map(|(x, y)| ChartPoint {
-                        label: format!("({x}, {y})"),
-                        value: y,
-                        count: 1,
-                        x: Some(x),
-                        y: Some(y),
-                    })
-                    .collect()
-            } else {
-                let step = pairs.len() as f64 / max_pts as f64;
-                (0..max_pts)
-                    .map(|i| {
-                        let (x, y) = pairs[(i as f64 * step) as usize];
-                        ChartPoint {
-                            label: format!("({x}, {y})"),
-                            value: y,
-                            count: 1,
-                            x: Some(x),
-                            y: Some(y),
-                        }
-                    })
-                    .collect()
-            };
+            let series: Vec<ChartPoint> = reservoir
+                .into_iter()
+                .map(|(x, y)| ChartPoint {
+                    label: format!("({x}, {y})"),
+                    value: y,
+                    count: 1,
+                    x: Some(x),
+                    y: Some(y),
+                })
+                .collect();
             doc.check_source()?;
             Ok(ChartData {
                 kind: kind.into(),
@@ -667,11 +766,15 @@ pub fn chart_data(doc: &Arc<Document>, req: &ChartRequest) -> Result<ChartData> 
                 doc.read_logical(&mut reader, &mut next, id, &mut row, &snap.layout, &snap.edits)?;
                 let xk = text(&row, req.x_column);
                 let val = req.y_column.map(|yc| text(&row, yc));
-                if !groups.contains_key(xk) && groups.len() >= PIVOT_ROW_CAP {
+                if let Some(acc) = groups.get_mut(xk) {
+                    acc.observe(val);
+                } else if groups.len() >= PIVOT_ROW_CAP {
                     capped = true;
-                    continue;
+                } else {
+                    let mut acc = AggAcc::default();
+                    acc.observe(val);
+                    groups.insert(xk.to_owned(), acc);
                 }
-                groups.entry(xk.to_owned()).or_default().observe(val);
             }
             let total_groups = groups.len();
             let mut items: Vec<(String, AggAcc, f64)> = groups
@@ -697,18 +800,19 @@ pub fn chart_data(doc: &Arc<Document>, req: &ChartRequest) -> Result<ChartData> 
                     .filter(|(k, _, _)| number(k).is_some())
                     .count() as f64;
                 if date_hits / len >= 0.8 {
-                    items.sort_by(|a, b| {
-                        filter::parse_date(&a.0)
-                            .cmp(&filter::parse_date(&b.0))
-                            .then_with(|| a.0.cmp(&b.0))
-                    });
+                    let mut keyed: Vec<(i128, String, AggAcc, f64)> = items
+                        .into_iter()
+                        .map(|(k, acc, v)| (filter::parse_date(&k).unwrap_or(i128::MAX), k, acc, v))
+                        .collect();
+                    keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    items = keyed.into_iter().map(|(_, k, acc, v)| (k, acc, v)).collect();
                 } else if num_hits / len >= 0.8 {
-                    items.sort_by(|a, b| {
-                        number(&a.0)
-                            .unwrap_or(f64::INFINITY)
-                            .total_cmp(&number(&b.0).unwrap_or(f64::INFINITY))
-                            .then_with(|| a.0.cmp(&b.0))
-                    });
+                    let mut keyed: Vec<(f64, String, AggAcc, f64)> = items
+                        .into_iter()
+                        .map(|(k, acc, v)| (number(&k).unwrap_or(f64::INFINITY), k, acc, v))
+                        .collect();
+                    keyed.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    items = keyed.into_iter().map(|(_, k, acc, v)| (k, acc, v)).collect();
                 } else {
                     items.sort_by(|a, b| a.0.cmp(&b.0));
                 }
@@ -737,8 +841,9 @@ pub fn chart_data(doc: &Arc<Document>, req: &ChartRequest) -> Result<ChartData> 
             if omitted > 0 && kind == "pie" && matches!(agg, "count" | "sum") {
                 if let Some(v) = other_acc.eval(agg) {
                     if v > 0.0 {
+                        let existing: Vec<String> = series.iter().map(|p| p.label.clone()).collect();
                         series.push(ChartPoint {
-                            label: "Otros".into(),
+                            label: unique_label(&existing, "Otros"),
                             value: v,
                             count: other_acc.count,
                             x: None,
@@ -773,14 +878,58 @@ pub fn export_svg(svg: &str, path: &Path) -> Result<()> {
     if svg.len() > MAX_SVG_BYTES {
         return Err("El gráfico SVG supera el tamaño máximo permitido (10 MiB).".into());
     }
-    let trimmed = svg.trim_start();
-    if !trimmed.starts_with("<svg") {
+    let no_bom = svg.strip_prefix('\u{FEFF}').unwrap_or(svg);
+    let trimmed = no_bom.trim_start();
+    if trimmed.len() < 5 || !trimmed[..4].eq_ignore_ascii_case("<svg") {
         return Err("El contenido no es un gráfico SVG válido.".into());
     }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or("Ruta de destino no válida.")?;
+    let next_ch = trimmed.as_bytes()[4];
+    if !next_ch.is_ascii_whitespace() && next_ch != b'>' && next_ch != b'/' {
+        return Err("El contenido no es un gráfico SVG válido.".into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.contains("</svg>") && !trimmed.trim_end().ends_with("/>") {
+        return Err("El archivo SVG está incompleto.".into());
+    }
+    for forbidden in [
+        "<script",
+        "<!doctype",
+        "<!entity",
+        "<foreignobject",
+        "javascript:",
+        "vbscript:",
+        "<?xml-stylesheet",
+    ] {
+        if lower.contains(forbidden) {
+            return Err("El SVG contiene contenido activo o no permitido.".into());
+        }
+    }
+    // Reject inline event handler attributes (e.g. onload=, onclick=, onerror=).
+    let lb = lower.as_bytes();
+    for i in 0..lb.len().saturating_sub(4) {
+        if lb[i] == b'o'
+            && lb[i + 1] == b'n'
+            && (i == 0 || lb[i - 1].is_ascii_whitespace() || lb[i - 1] == b'"' || lb[i - 1] == b'\'')
+        {
+            let mut j = i + 2;
+            while j < lb.len() && lb[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            if j > i + 2 {
+                let mut k = j;
+                while k < lb.len() && lb[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < lb.len() && lb[k] == b'=' {
+                    return Err("El SVG contiene manejadores de eventos no permitidos.".into());
+                }
+            }
+        }
+    }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
     let mut tmp = NamedTempFile::new_in(parent).map_err(err)?;
     tmp.as_file_mut().write_all(trimmed.as_bytes()).map_err(err)?;
     tmp.as_file().sync_all().map_err(err)?;

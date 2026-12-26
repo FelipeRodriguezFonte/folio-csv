@@ -13,6 +13,7 @@ import {
 
 const HISTORY_KEY = 'sql_history'
 const MAX_HISTORY = 20
+const PAGE_SIZE = 100
 
 function quoteIdent(name: string): string {
   return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name : '"' + name.replaceAll('"', '""') + '"'
@@ -24,7 +25,9 @@ function loadHistory(): string[] {
     if (!raw) return []
     const parsed = JSON.parse(raw)
     if (!Array.isArray(parsed)) return []
-    return parsed.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, MAX_HISTORY)
+    return parsed
+      .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      .slice(0, MAX_HISTORY)
   } catch {
     return []
   }
@@ -51,32 +54,54 @@ export function SqlDialog({
   const [tables, setTables] = useState<SqlTableInfo[]>([])
   const [sql, setSql] = useState('')
   const [result, setResult] = useState<SqlResult | null>(null)
+  const [page, setPage] = useState(0)
   const [busy, setBusy] = useState(false)
+  const [canceling, setCanceling] = useState(false)
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
   const [exportedPath, setExportedPath] = useState<string | null>(null)
   const [history, setHistory] = useState<string[]>(() => loadHistory())
   const editorRef = useRef<HTMLTextAreaElement>(null)
+  const alive = useRef(true)
+  const seq = useRef(0)
 
   useEffect(() => {
-    let alive = true
+    alive.current = true
     request<SqlTableInfo[]>('sql_tables', { id: doc.id })
       .then((list) => {
-        if (!alive) return
+        if (!alive.current) return
         setTables(list)
         if (list.length > 0) {
-          setSql((prev) => (prev.trim() ? prev : `SELECT * FROM ${quoteIdent(list[0].alias)} LIMIT 50`))
+          setSql((prev) =>
+            prev.trim() ? prev : `SELECT * FROM ${quoteIdent(list[0].alias)} LIMIT 50`,
+          )
         }
       })
       .catch((e) => {
-        if (alive) setError(String(e))
+        if (alive.current) setError(String(e))
       })
     return () => {
-      alive = false
+      alive.current = false
     }
   }, [doc.id])
 
+  const cancelOrClose = () => {
+    if (!busy) {
+      close()
+      return
+    }
+    if (canceling) return
+    setCanceling(true)
+    void request('cancel', { id: doc.id }).catch((e) => {
+      if (alive.current) {
+        setError(String(e))
+        setCanceling(false)
+      }
+    })
+  }
+
   const insertSnippet = (snippet: string) => {
+    if (busy) return
     const el = editorRef.current
     if (!el) {
       setSql((prev) => (prev ? `${prev} ${snippet}` : snippet))
@@ -95,47 +120,60 @@ export function SqlDialog({
   const pushHistory = (query: string) => {
     const trimmed = query.trim()
     if (!trimmed) return
-    const next = [trimmed, ...history.filter((item) => item !== trimmed)].slice(0, MAX_HISTORY)
-    setHistory(next)
-    saveHistory(next)
+    setHistory((prev) => {
+      const next = [trimmed, ...prev.filter((item) => item !== trimmed)].slice(0, MAX_HISTORY)
+      saveHistory(next)
+      return next
+    })
   }
 
   const run = async () => {
+    if (busy) return
     const trimmed = sql.trim()
     if (!trimmed) {
       setError('Escribe una consulta SELECT.')
       return
     }
+    const ticket = ++seq.current
     setBusy(true)
+    setCanceling(false)
     setError('')
     setMessage('')
     setExportedPath(null)
     try {
       const res = await request<SqlResult>('sql_query', { id: doc.id, sql: trimmed })
+      if (!alive.current || seq.current !== ticket) return
       setResult(res)
+      setPage(0)
       pushHistory(trimmed)
     } catch (e) {
-      setError(String(e))
+      if (alive.current && seq.current === ticket) setError(String(e))
     } finally {
-      setBusy(false)
+      if (alive.current && seq.current === ticket) {
+        setBusy(false)
+        setCanceling(false)
+      }
     }
   }
 
   const copyTsv = async () => {
-    if (!result) return
+    if (!result || busy) return
     try {
       const text = [tsvLine(result.columns), ...result.rows.map(tsvLine)].join('\n')
       await navigator.clipboard.writeText(text)
-      setMessage(`Copiadas ${n(result.rows.length)} filas como TSV.`)
+      if (alive.current) setMessage(`Copiadas ${n(result.rows.length)} filas como TSV.`)
     } catch (e) {
-      setError(`No se pudo copiar: ${String(e)}`)
+      if (alive.current) setError(`No se pudo copiar: ${String(e)}`)
     }
   }
 
   const exportFile = async (format: 'csv' | 'json') => {
+    if (busy) return
     const trimmed = sql.trim()
     if (!trimmed) return
+    const ticket = ++seq.current
     setBusy(true)
+    setCanceling(false)
     setError('')
     setMessage('')
     setExportedPath(null)
@@ -145,14 +183,16 @@ export function SqlDialog({
         sql: trimmed,
         format,
       })
-      if (res) {
-        setExportedPath(res.path)
-        setMessage(`Exportadas ${n(res.count)} filas a ${res.path}.`)
-      }
+      if (!alive.current || seq.current !== ticket || !res) return
+      setExportedPath(res.path)
+      setMessage(`Exportadas ${n(res.count)} filas a ${res.path}.`)
     } catch (e) {
-      setError(String(e))
+      if (alive.current && seq.current === ticket) setError(String(e))
     } finally {
-      setBusy(false)
+      if (alive.current && seq.current === ticket) {
+        setBusy(false)
+        setCanceling(false)
+      }
     }
   }
 
@@ -180,8 +220,13 @@ export function SqlDialog({
     }
   }
 
+  const totalPages = result ? Math.max(1, Math.ceil(result.rows.length / PAGE_SIZE)) : 1
+  const safePage = Math.min(page, totalPages - 1)
+  const pageStart = safePage * PAGE_SIZE
+  const visibleRows = result ? result.rows.slice(pageStart, pageStart + PAGE_SIZE) : []
+
   return (
-    <Dialog title="Consola SQL" icon={<Database />} wide close={close}>
+    <Dialog title="Consola SQL" icon={<Database />} wide close={cancelOrClose}>
       <div className="modalcontent formstack">
         {tables.length > 0 && (
           <div className="sqltables" aria-label="Tablas disponibles">
@@ -191,6 +236,7 @@ export function SqlDialog({
                   <button
                     type="button"
                     className="btn chip"
+                    disabled={busy}
                     title={`Insertar tabla ${t.alias} (${t.name})`}
                     onClick={() => insertSnippet(quoteIdent(t.alias))}
                   >
@@ -201,15 +247,18 @@ export function SqlDialog({
                   </span>
                 </div>
                 <div className="formulachips">
-                  {t.columns.map((c) => (
+                  {t.columns.map((c, ci) => (
                     <button
-                      key={c}
+                      key={`${ci}-${c}`}
                       type="button"
                       className="btn chip"
+                      disabled={busy}
                       title={`Insertar ${t.alias}.${c}`}
                       onClick={() =>
                         insertSnippet(
-                          tables.length > 1 ? `${quoteIdent(t.alias)}.${quoteIdent(c)}` : quoteIdent(c),
+                          tables.length > 1
+                            ? `${quoteIdent(t.alias)}.${quoteIdent(c)}`
+                            : quoteIdent(c),
                         )
                       }
                     >
@@ -228,6 +277,7 @@ export function SqlDialog({
               Ejemplo
               <select
                 aria-label="Consulta de ejemplo"
+                disabled={busy}
                 value=""
                 onChange={(e) => {
                   const found = samples.find((s) => s.label === e.target.value)
@@ -248,6 +298,7 @@ export function SqlDialog({
               Historial
               <select
                 aria-label="Historial SQL"
+                disabled={busy}
                 value=""
                 onChange={(e) => {
                   if (e.target.value) setSql(e.target.value)
@@ -271,6 +322,7 @@ export function SqlDialog({
             data-initial
             className="formulaeditor"
             rows={5}
+            disabled={busy}
             aria-label="Editor SQL"
             spellCheck={false}
             placeholder="SELECT * FROM tabla LIMIT 50"
@@ -317,6 +369,7 @@ export function SqlDialog({
             <button
               type="button"
               className="link"
+              disabled={busy}
               onClick={() => {
                 onOpenResult(exportedPath)
                 close()
@@ -357,7 +410,32 @@ export function SqlDialog({
             {result.truncated && (
               <div className="readwarning" role="status">
                 <AlertTriangle />
-                Se muestran las primeras {n(result.rows.length)} de {n(result.totalRows)} filas. Usa Exportar CSV o JSON para guardar el 100%.
+                Se muestran las primeras {n(result.rows.length)} de {n(result.totalRows)} filas. Usa
+                Exportar CSV o JSON para guardar el 100%.
+              </div>
+            )}
+            {totalPages > 1 && (
+              <div className="replacechecks diffactions">
+                <span className="hint">
+                  Filas {n(pageStart + 1)}–{n(pageStart + visibleRows.length)} de{' '}
+                  {n(result.rows.length)}
+                </span>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={safePage === 0}
+                  onClick={() => setPage((p) => Math.max(0, p - 1))}
+                >
+                  Anterior
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={safePage >= totalPages - 1}
+                  onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
+                >
+                  Siguiente
+                </button>
               </div>
             )}
             <div className="grouptablewrap">
@@ -365,20 +443,20 @@ export function SqlDialog({
                 <thead>
                   <tr>
                     {result.columns.map((c, i) => (
-                      <th key={i}>{c}</th>
+                      <th key={`${i}-${c}`}>{c}</th>
                     ))}
                   </tr>
                 </thead>
                 <tbody>
-                  {result.rows.length === 0 ? (
+                  {visibleRows.length === 0 ? (
                     <tr>
                       <td colSpan={Math.max(1, result.columns.length)} className="hint">
                         La consulta no devolvió filas.
                       </td>
                     </tr>
                   ) : (
-                    result.rows.map((r, ri) => (
-                      <tr key={ri}>
+                    visibleRows.map((r, ri) => (
+                      <tr key={pageStart + ri}>
                         {result.columns.map((_, ci) => (
                           <td key={ci}>{r[ci] ?? ''}</td>
                         ))}
@@ -392,8 +470,8 @@ export function SqlDialog({
         )}
       </div>
       <footer>
-        <button className="btn" onClick={close}>
-          Cerrar
+        <button className="btn" disabled={canceling} onClick={cancelOrClose}>
+          {busy ? 'Cancelar' : 'Cerrar'}
         </button>
       </footer>
     </Dialog>

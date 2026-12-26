@@ -431,6 +431,9 @@ impl Document {
                     new_name,
                     ..
                 } => {
+                    if pattern.is_empty() {
+                        return Err(format!("Paso {num}: la expresión regular no puede estar vacía."));
+                    }
                     let idx =
                         resolve_col(&sim_names, column).map_err(|e| format!("Paso {num}: {e}"))?;
                     let name = new_name.trim();
@@ -819,12 +822,24 @@ impl Document {
                     });
                 }
                 Err(msg) => {
-                    // Roll back every mutation applied by earlier steps atomically.
+                    // Roll back every mutation applied by earlier steps atomically,
+                    // breaking immediately if undo fails to prevent an infinite busy loop.
+                    let mut rollback_err: Option<String> = None;
                     while self.history.lock().unwrap().undo.len() > undo_len {
-                        let _ = self.history(false);
+                        if let Err(re) = self.history(false) {
+                            rollback_err = Some(re);
+                            break;
+                        }
                     }
                     self.history.lock().unwrap().redo = prev_redo;
-                    return Err(format!("Paso {}: {msg}", i + 1));
+                    return if let Some(re) = rollback_err {
+                        Err(format!(
+                            "Paso {}: {msg} (además, no se pudo revertir por completo: {re})",
+                            i + 1
+                        ))
+                    } else {
+                        Err(format!("Paso {}: {msg}", i + 1))
+                    };
                 }
             }
         }
@@ -872,11 +887,21 @@ pub fn save_recipe(recipe: &Recipe, path: &Path) -> Result<()> {
 }
 
 pub fn load_recipe(path: &Path) -> Result<Recipe> {
-    let meta = std::fs::metadata(path).map_err(err)?;
+    let file = File::open(path).map_err(err)?;
+    let meta = file.metadata().map_err(err)?;
+    if !meta.is_file() {
+        return Err("La ruta de receta no es un archivo regular.".into());
+    }
     if meta.len() > MAX_RECIPE_BYTES {
         return Err("El archivo de receta supera el tamaño máximo de 1 MiB.".into());
     }
-    let bytes = std::fs::read(path).map_err(err)?;
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_RECIPE_BYTES as usize + 1));
+    file.take(MAX_RECIPE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(err)?;
+    if bytes.len() as u64 > MAX_RECIPE_BYTES {
+        return Err("El archivo de receta supera el tamaño máximo de 1 MiB.".into());
+    }
     let recipe: Recipe = serde_json::from_slice(&bytes)
         .map_err(|e| format!("Archivo de receta JSON no válido: {e}"))?;
     validate_recipe_struct(&recipe)?;
@@ -893,7 +918,14 @@ pub fn run_recipe_batch(
     validate_dest: impl Fn(&Path) -> Result<()>,
 ) -> Result<BatchRunResult> {
     validate_recipe_struct(recipe)?;
-    if !out_dir.is_dir() {
+    let out_dir_clean: PathBuf = out_dir.components().collect();
+    if out_dir_clean
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err("La carpeta de salida no puede ser un enlace simbólico.".into());
+    }
+    if !out_dir_clean.is_dir() {
         return Err("La carpeta de salida no existe o no es un directorio.".into());
     }
     if inputs.is_empty() || inputs.len() > MAX_BATCH_FILES {
@@ -901,17 +933,17 @@ pub fn run_recipe_batch(
             "Selecciona entre 1 y {MAX_BATCH_FILES} archivos para procesar en lote."
         ));
     }
+    let canon_inputs: HashSet<PathBuf> = inputs
+        .iter()
+        .filter_map(|p| p.canonicalize().ok())
+        .collect();
     let fmt = match options.format.as_str() {
         "" => "csv",
         other @ ("csv" | "tsv" | "json" | "jsonl" | "xlsx") => other,
         _ => return Err("Formato de salida no válido.".into()),
     };
     let ext = fmt;
-    let suffix = if options.suffix.trim().is_empty() {
-        String::new()
-    } else {
-        sanitize_filename_segment(options.suffix.trim())
-    };
+    let raw_suffix = options.suffix.trim();
     let mut used_names: HashSet<String> = HashSet::new();
     let mut files = Vec::with_capacity(inputs.len());
     let mut succeeded = 0usize;
@@ -931,8 +963,7 @@ pub fn run_recipe_batch(
             .rsplit_once('.')
             .map(|(b, _)| b)
             .unwrap_or(stripped);
-        let clean_stem = sanitize_filename_segment(stem);
-        let base_out = format!("{clean_stem}{suffix}");
+        let base_out = sanitize_filename_segment(&format!("{stem}{raw_suffix}"));
         let mut out_name = format!("{base_out}.{ext}");
         if !used_names.insert(out_name.to_lowercase()) {
             let mut n = 2usize;
@@ -945,10 +976,17 @@ pub fn run_recipe_batch(
                 n += 1;
             }
         }
-        let dest = out_dir.join(&out_name);
+        let dest = out_dir_clean.join(&out_name);
 
         let result = (|| -> Result<(u64, u64, usize)> {
             validate_dest(&dest)?;
+            if let Ok(canon_dest) = dest.canonicalize() {
+                if canon_inputs.contains(&canon_dest) {
+                    return Err(format!(
+                        "El destino «{out_name}» coincide con un archivo de entrada del lote."
+                    ));
+                }
+            }
             if !options.overwrite && dest.exists() {
                 return Err(format!("Ya existe «{out_name}» en la carpeta de salida."));
             }

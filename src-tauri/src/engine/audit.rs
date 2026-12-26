@@ -1,6 +1,6 @@
 //! Data quality profiling, rule-based validation, and atomic report export.
 use super::*;
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use std::collections::HashSet;
 use tempfile::NamedTempFile;
 
@@ -34,12 +34,20 @@ fn parse_decimal(s: &str) -> Option<f64> {
     {
         return None;
     }
-    let normalized = if s.contains(',') {
-        s.replace(',', ".")
-    } else {
-        s.to_owned()
-    };
-    normalized.parse::<f64>().ok().filter(|n| n.is_finite())
+    if let Some(idx) = s.find(',') {
+        if s.len() <= 64 {
+            let mut buf = [0u8; 64];
+            buf[..s.len()].copy_from_slice(s.as_bytes());
+            buf[idx] = b'.';
+            return std::str::from_utf8(&buf[..s.len()])
+                .ok()?
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite());
+        }
+        return s.replace(',', ".").parse::<f64>().ok().filter(|n| n.is_finite());
+    }
+    s.parse::<f64>().ok().filter(|n| n.is_finite())
 }
 
 fn is_number(s: &str) -> bool {
@@ -51,10 +59,15 @@ fn is_date(s: &str) -> bool {
 }
 
 fn is_boolean(s: &str) -> bool {
-    matches!(
-        s.to_lowercase().as_str(),
-        "true" | "false" | "sí" | "si" | "no" | "yes"
-    )
+    if s.len() > 6 {
+        return false;
+    }
+    s.eq_ignore_ascii_case("true")
+        || s.eq_ignore_ascii_case("false")
+        || s.eq_ignore_ascii_case("si")
+        || s.eq_ignore_ascii_case("no")
+        || s.eq_ignore_ascii_case("yes")
+        || matches!(s, "sí" | "Sí" | "sÍ" | "SÍ")
 }
 
 fn is_uuid(s: &str) -> bool {
@@ -322,20 +335,26 @@ impl ColAcc {
     }
 
     fn push_sample(&mut self, row: u64, logical_row: u64, kind: &str, value: &str) {
-        if self.samples.len() < MAX_COLUMN_SAMPLES {
-            let preview = if value.chars().count() > 80 {
-                let s: String = value.chars().take(80).collect();
-                format!("{s}…")
-            } else {
-                value.to_owned()
-            };
-            self.samples.push(AnomalySample {
-                row,
-                logical_row,
-                kind: kind.into(),
-                value: preview,
-            });
+        if self.samples.len() >= MAX_COLUMN_SAMPLES {
+            return;
         }
+        // Cap per kind so e.g. whitespace issues don't starve outlier/mixed_type samples.
+        let kind_count = self.samples.iter().filter(|s| s.kind == kind).count();
+        if kind_count >= 4 {
+            return;
+        }
+        let preview = if value.len() > 80 && value.chars().count() > 80 {
+            let s: String = value.chars().take(80).collect();
+            format!("{s}…")
+        } else {
+            value.to_owned()
+        };
+        self.samples.push(AnomalySample {
+            row,
+            logical_row,
+            kind: kind.into(),
+            value: preview,
+        });
     }
 
     fn observe(&mut self, value: &str, row: u64, logical_row: u64, cap: usize) {
@@ -344,7 +363,11 @@ impl ColAcc {
             return;
         }
         self.non_empty += 1;
-        let len = value.chars().count();
+        let len = if value.is_ascii() {
+            value.len()
+        } else {
+            value.chars().count()
+        };
         self.min_len = Some(self.min_len.map_or(len, |m| m.min(len)));
         if len > self.max_len {
             self.max_len = len;
@@ -403,7 +426,6 @@ impl ColAcc {
             CellType::Url,
             CellType::Boolean,
             CellType::Date,
-            CellType::Integer,
         ];
         for candidate in ordered {
             let count = self.type_counts[candidate as usize];
@@ -415,9 +437,18 @@ impl ColAcc {
                 );
             }
         }
-        let numeric_total =
-            self.type_counts[CellType::Integer as usize] + self.type_counts[CellType::Number as usize];
+        let int_count = self.type_counts[CellType::Integer as usize];
+        let dec_count = self.type_counts[CellType::Number as usize];
+        let numeric_total = int_count + dec_count;
         if (numeric_total as f64) >= threshold {
+            // Only classify as pure integer when there are no valid decimal cells.
+            if dec_count == 0 && (int_count as f64) >= threshold {
+                return (
+                    CellType::Integer.as_str().into(),
+                    Some(CellType::Integer),
+                    self.non_empty - int_count,
+                );
+            }
             return (
                 CellType::Number.as_str().into(),
                 Some(CellType::Number),
@@ -628,6 +659,8 @@ pub fn audit_document(doc: &Arc<Document>, req: &AuditRequest) -> Result<AuditRe
 
     let health_score = if total_cells == 0 {
         100
+    } else if total_non_empty == 0 {
+        0
     } else {
         let completeness = 30.0 * (total_non_empty as f64 / total_cells as f64);
         let severe_ratio = if total_non_empty == 0 {
@@ -654,6 +687,7 @@ pub fn audit_document(doc: &Arc<Document>, req: &AuditRequest) -> Result<AuditRe
             .clamp(0.0, 100.0) as u8
     };
 
+    doc.active(token)?;
     doc.check_source()?;
     doc.work.store(total, Relaxed);
     Ok(AuditReport {
@@ -829,14 +863,14 @@ fn compile_rules(rules: &[ValidationRule], names: &[String]) -> Result<Vec<Activ
                     let min = if p1.is_empty() {
                         None
                     } else {
-                        Some(parse_decimal(p1).ok_or_else(|| {
+                        Some(filter::decimal(p1).ok_or_else(|| {
                             format!("Regla {}: valor mínimo no válido.", idx + 1)
                         })?)
                     };
                     let max = if p2.is_empty() {
                         None
                     } else {
-                        Some(parse_decimal(p2).ok_or_else(|| {
+                        Some(filter::decimal(p2).ok_or_else(|| {
                             format!("Regla {}: valor máximo no válido.", idx + 1)
                         })?)
                     };
@@ -893,7 +927,11 @@ fn compile_rules(rules: &[ValidationRule], names: &[String]) -> Result<Vec<Activ
                         idx + 1
                     ));
                 }
-                let re = Regex::new(&r.param)
+                let re = RegexBuilder::new(&r.param)
+                    .case_insensitive(!r.case_sensitive)
+                    .size_limit(2 * 1024 * 1024)
+                    .dfa_size_limit(2 * 1024 * 1024)
+                    .build()
                     .map_err(|e| format!("Regla {}: regex no válido ({e}).", idx + 1))?;
                 let lbl = format!("Regex: {}", r.param);
                 (CompiledRule::Regex(re), lbl)
@@ -945,20 +983,29 @@ impl ActiveRule {
                 if value.is_empty() || *capped {
                     return true;
                 }
-                let key = if *case_sensitive {
-                    value.to_owned()
+                if *case_sensitive {
+                    if seen.contains(value) {
+                        false
+                    } else if seen.len() < VALIDATION_UNIQUE_CAP {
+                        seen.insert(value.to_owned());
+                        true
+                    } else {
+                        *capped = true;
+                        seen.clear();
+                        true
+                    }
                 } else {
-                    value.to_lowercase()
-                };
-                if seen.contains(&key) {
-                    false
-                } else if seen.len() < VALIDATION_UNIQUE_CAP {
-                    seen.insert(key);
-                    true
-                } else {
-                    *capped = true;
-                    seen.clear();
-                    true
+                    let key = value.to_lowercase();
+                    if seen.contains(&key) {
+                        false
+                    } else if seen.len() < VALIDATION_UNIQUE_CAP {
+                        seen.insert(key);
+                        true
+                    } else {
+                        *capped = true;
+                        seen.clear();
+                        true
+                    }
                 }
             }
             CompiledRule::Type(target) => value.is_empty() || matches_type_name(value, target),
@@ -966,7 +1013,7 @@ impl ActiveRule {
                 if value.is_empty() {
                     return true;
                 }
-                let Some(num) = parse_decimal(value.trim()) else {
+                let Some(num) = filter::decimal(value.trim()) else {
                     return false;
                 };
                 min.is_none_or(|m| num >= m) && max.is_none_or(|m| num <= m)
@@ -1063,21 +1110,28 @@ fn run_validation(
                 row_bad = true;
                 rule.violations += 1;
                 total_violations += 1;
-                let sample = ViolationSample {
-                    row: pos + 1,
-                    logical_row: id + 1,
-                    column: rule.column,
-                    column_name: rule.column_name.clone(),
-                    rule_label: rule.label.clone(),
-                    value: val.to_owned(),
-                };
                 if collect_samples {
                     if samples.len() < VALIDATION_SAMPLE_CAP {
-                        samples.push(sample);
+                        samples.push(ViolationSample {
+                            row: pos + 1,
+                            logical_row: id + 1,
+                            column: rule.column,
+                            column_name: rule.column_name.clone(),
+                            rule_label: rule.label.clone(),
+                            value: val.to_owned(),
+                        });
                     } else {
                         samples_capped = true;
                     }
                 } else {
+                    let sample = ViolationSample {
+                        row: pos + 1,
+                        logical_row: id + 1,
+                        column: rule.column,
+                        column_name: rule.column_name.clone(),
+                        rule_label: rule.label.clone(),
+                        value: val.to_owned(),
+                    };
                     sink(&sample)?;
                 }
             }
@@ -1087,6 +1141,7 @@ fn run_validation(
         }
     }
 
+    doc.active(token)?;
     doc.check_source()?;
     doc.work.store(total, Relaxed);
     let per_rule = active
@@ -1130,22 +1185,16 @@ fn check_report_format(format: &str) -> Result<&str> {
     }
 }
 
-pub fn export_audit(
-    doc: &Arc<Document>,
-    req: &AuditRequest,
-    format: &str,
-    path: &Path,
-) -> Result<u64> {
+pub fn export_audit_report(report: &AuditReport, format: &str, path: &Path) -> Result<u64> {
     let fmt = check_report_format(format)?;
-    let report = audit_document(doc, req)?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or("Ruta de destino no válida.")?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
     let mut tmp = NamedTempFile::new_in(parent).map_err(err)?;
     if fmt == "json" {
         let mut out = BufWriter::new(tmp.as_file_mut());
-        serde_json::to_writer_pretty(&mut out, &report).map_err(err)?;
+        serde_json::to_writer_pretty(&mut out, report).map_err(err)?;
         out.write_all(b"\n").map_err(err)?;
         out.flush().map_err(err)?;
     } else {
@@ -1192,9 +1241,19 @@ pub fn export_audit(
         w.flush().map_err(err)?;
     }
     tmp.as_file().sync_all().map_err(err)?;
-    doc.check_source()?;
     tmp.persist(path).map_err(err)?;
     Ok(report.columns.len() as u64)
+}
+
+pub fn export_audit(
+    doc: &Arc<Document>,
+    req: &AuditRequest,
+    format: &str,
+    path: &Path,
+) -> Result<u64> {
+    let _ = check_report_format(format)?;
+    let report = audit_document(doc, req)?;
+    export_audit_report(&report, format, path)
 }
 
 pub fn export_validation(

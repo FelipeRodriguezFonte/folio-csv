@@ -307,3 +307,57 @@ fn validation_rules_single_pass_list_and_full_export_beyond_500_cap() {
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "KEEP");
     }
 }
+
+#[test]
+fn audit_adversarial_empty_health_decimals_and_regex_case() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::default();
+
+    // 1. 100% empty dataset must score 0/100 (not 60/100).
+    let emp_id = open_doc(&ws, dir.path(), "emp.csv", "a,b\n\"\",\"\"\n\"\",\"\"\n");
+    let emp = ws
+        .dispatch(Action::Audit {
+            id: emp_id,
+            options: AuditRequest { filtered: false },
+        })
+        .unwrap();
+    assert_eq!(emp["healthScore"], 0);
+
+    // 2. Column with 85% integers + 15% decimals is inferred as "number" with 0 mixed-type issues.
+    let mut num_csv = String::from("p\n");
+    for _ in 0..17 {
+        num_csv.push_str("10\n");
+    }
+    for _ in 0..3 {
+        num_csv.push_str("10.5\n");
+    }
+    let num_id = open_doc(&ws, dir.path(), "num.csv", &num_csv);
+    let num_rep = ws
+        .dispatch(Action::Audit {
+            id: num_id,
+            options: AuditRequest { filtered: false },
+        })
+        .unwrap();
+    assert_eq!(num_rep["columns"][0]["inferredType"], "number");
+    assert_eq!(num_rep["columns"][0]["mixedTypeIssues"], 0);
+
+    // 3. Regex validation respects case_sensitive: false.
+    let rx_id = open_doc(&ws, dir.path(), "rx.csv", "c\nABC\nabc\nxyz\n");
+    let rx_rep = ws
+        .dispatch(Action::ValidateData {
+            id: rx_id,
+            options: ValidationRequest {
+                filtered: false,
+                rules: vec![ValidationRule {
+                    column: 0,
+                    kind: "regex".into(),
+                    param: "^abc$".into(),
+                    param2: String::new(),
+                    case_sensitive: false,
+                }],
+            },
+        })
+        .unwrap();
+    assert_eq!(rx_rep["validRows"], 2);
+    assert_eq!(rx_rep["invalidRows"], 1);
+}

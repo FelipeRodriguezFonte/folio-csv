@@ -5,6 +5,9 @@ use regex::Regex;
 use std::collections::HashSet;
 
 const MAX_FORMULA_DEPTH: usize = 64;
+const MAX_FORMULA_TOKENS: usize = 4_096;
+const MAX_FORMULA_NODES: usize = 1_024;
+const MAX_REGEX_CACHE: usize = 256;
 const FORMULA_CELL_CAP: usize = 200_000;
 const FORMULA_PREVIEW_ROWS: usize = 20;
 const MAX_FORMULA_ERRORS: usize = 10;
@@ -103,8 +106,8 @@ impl Value {
             Self::Bool(b) => *b,
             Self::Number(n) => *n != 0.0 && !n.is_nan(),
             Self::Text(s) => {
-                let low = s.trim().to_lowercase();
-                !low.is_empty() && !matches!(low.as_str(), "false" | "0" | "no")
+                let t = s.trim();
+                !t.is_empty() && !t.eq_ignore_ascii_case("false") && t != "0" && !t.eq_ignore_ascii_case("no")
             }
         }
     }
@@ -394,9 +397,39 @@ struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
     names: &'a [String],
+    nodes: usize,
+}
+
+fn known_formula_fn(name: &str) -> Option<(usize, usize)> {
+    Some(match name {
+        "IF" => (3, 3),
+        "IFERROR" => (2, 2),
+        "COALESCE" => (1, 32),
+        "ISBLANK" | "ISNUMBER" | "ABS" | "FLOOR" | "CEIL" | "SQRT" | "NUM" | "TEXT" | "LEN"
+        | "UPPER" | "LOWER" | "TITLE" | "TRIM" | "YEAR" | "MONTH" | "DAY" => (1, 1),
+        "ROW" => (0, 0),
+        "ROUND" => (1, 2),
+        "POW" | "LEFT" | "RIGHT" | "CONTAINS" | "STARTSWITH" | "ENDSWITH" | "DATE_DIFF"
+        | "FORMAT_DATE" => (2, 2),
+        "MIN" | "MAX" => (1, 64),
+        "CONCAT" => (0, 64),
+        "MID" | "REPLACE" | "SPLIT_PART" => (3, 3),
+        "REGEX_EXTRACT" => (2, 3),
+        _ => return None,
+    })
 }
 
 impl<'a> Parser<'a> {
+    fn add_node(&mut self) -> Result<()> {
+        self.nodes += 1;
+        if self.nodes > MAX_FORMULA_NODES {
+            return Err(format!(
+                "La fórmula supera el límite de {MAX_FORMULA_NODES} nodos de expresión."
+            ));
+        }
+        Ok(())
+    }
+
     fn peek(&self) -> Option<&Token> {
         self.tokens.get(self.pos)
     }
@@ -444,6 +477,7 @@ impl<'a> Parser<'a> {
         }
         let mut left = self.parse_and(depth + 1)?;
         while self.peek() == Some(&Token::Or) {
+            self.add_node()?;
             self.next();
             let right = self.parse_and(depth + 1)?;
             left = Expr::Binary {
@@ -458,6 +492,7 @@ impl<'a> Parser<'a> {
     fn parse_and(&mut self, depth: usize) -> Result<Expr> {
         let mut left = self.parse_not(depth)?;
         while self.peek() == Some(&Token::And) {
+            self.add_node()?;
             self.next();
             let right = self.parse_not(depth)?;
             left = Expr::Binary {
@@ -495,6 +530,7 @@ impl<'a> Parser<'a> {
                 Some(Token::Gte) => BinOp::Gte,
                 _ => break,
             };
+            self.add_node()?;
             self.next();
             let right = self.parse_concat(depth)?;
             left = Expr::Binary {
@@ -509,6 +545,7 @@ impl<'a> Parser<'a> {
     fn parse_concat(&mut self, depth: usize) -> Result<Expr> {
         let mut left = self.parse_add(depth)?;
         while self.peek() == Some(&Token::Amp) {
+            self.add_node()?;
             self.next();
             let right = self.parse_add(depth)?;
             left = Expr::Binary {
@@ -528,6 +565,7 @@ impl<'a> Parser<'a> {
                 Some(Token::Minus) => BinOp::Sub,
                 _ => break,
             };
+            self.add_node()?;
             self.next();
             let right = self.parse_mul(depth)?;
             left = Expr::Binary {
@@ -548,6 +586,7 @@ impl<'a> Parser<'a> {
                 Some(Token::Percent) => BinOp::Mod,
                 _ => break,
             };
+            self.add_node()?;
             self.next();
             let right = self.parse_unary(depth)?;
             left = Expr::Binary {
@@ -586,6 +625,7 @@ impl<'a> Parser<'a> {
         if depth > MAX_FORMULA_DEPTH {
             return Err("Expresión demasiado anidada.".into());
         }
+        self.add_node()?;
         match self.next() {
             Some(Token::Number(n)) => Ok(Expr::Lit(Value::Number(n))),
             Some(Token::Text(s)) => Ok(Expr::Lit(Value::Text(s))),
@@ -619,6 +659,16 @@ impl<'a> Parser<'a> {
                 }
                 self.next(); // consume ')'
                 let upper = name.to_ascii_uppercase();
+                let Some((min_a, max_a)) = known_formula_fn(&upper) else {
+                    return Err(format!("Función desconocida: {upper}()."));
+                };
+                if args.len() < min_a || args.len() > max_a {
+                    return Err(if min_a == max_a {
+                        format!("{upper}() requiere exactamente {min_a} argumento(s).")
+                    } else {
+                        format!("{upper}() requiere entre {min_a} y {max_a} argumentos.")
+                    });
+                }
                 let compiled_regex = if upper == "REGEX_EXTRACT" {
                     if let Some(Expr::Lit(Value::Text(pat))) = args.get(1) {
                         Some(Regex::new(pat).map_err(|e| format!("Regex no válido: {e}"))?)
@@ -648,10 +698,16 @@ fn compile_formula(expr: &str, names: &[String]) -> Result<Expr> {
         return Err("Escribe una fórmula.".into());
     }
     let tokens = tokenize(expr)?;
+    if tokens.len() > MAX_FORMULA_TOKENS {
+        return Err(format!(
+            "La fórmula supera el límite de {MAX_FORMULA_TOKENS} tokens."
+        ));
+    }
     let mut parser = Parser {
         tokens: &tokens,
         pos: 0,
         names,
+        nodes: 0,
     };
     let ast = parser.parse_or(0)?;
     if parser.pos != tokens.len() {
@@ -735,6 +791,9 @@ struct EvalCtx<'a> {
 }
 
 fn cmp_values(l: &Value, r: &Value) -> std::cmp::Ordering {
+    if let (Value::Number(a), Value::Number(b)) = (l, r) {
+        return a.total_cmp(b);
+    }
     let lt = l.as_text();
     let rt = r.as_text();
     if let (Some(a), Some(b)) = (parse_num_flex(&lt), parse_num_flex(&rt)) {
@@ -907,7 +966,15 @@ fn eval_call(
                 0
             };
             let factor = 10f64.powi(d);
-            Ok(Value::Number((x * factor).round() / factor))
+            let scaled = x * factor;
+            if !scaled.is_finite() {
+                return Ok(Value::Number(x));
+            }
+            let out = scaled.round() / factor;
+            if !out.is_finite() {
+                return Err("Resultado de ROUND fuera de rango.".into());
+            }
+            Ok(Value::Number(if out == 0.0 { 0.0 } else { out }))
         }
         "FLOOR" => {
             require_args(name, args, 1, 1)?;
@@ -1053,6 +1120,9 @@ fn eval_call(
                     cached
                 } else {
                     let compiled = Regex::new(&pat).map_err(|e| format!("Regex no válido: {e}"))?;
+                    if ctx.regex_cache.len() >= MAX_REGEX_CACHE {
+                        ctx.regex_cache.clear();
+                    }
                     dynamic_re = compiled;
                     ctx.regex_cache.insert(pat.clone(), dynamic_re);
                     ctx.regex_cache.get(&pat).unwrap()
@@ -1077,10 +1147,10 @@ fn eval_call(
         }
         "DATE_DIFF" => {
             require_args(name, args, 2, 2)?;
-            let d1 = filter::parse_date(&eval_expr(&args[0], ctx)?.as_text())
+            let d1 = filter::parse_date(eval_expr(&args[0], ctx)?.as_text().trim())
                 .ok_or("Primera fecha no válida.")?
                 .div_euclid(86_400_000_000_000);
-            let d2 = filter::parse_date(&eval_expr(&args[1], ctx)?.as_text())
+            let d2 = filter::parse_date(eval_expr(&args[1], ctx)?.as_text().trim())
                 .ok_or("Segunda fecha no válida.")?
                 .div_euclid(86_400_000_000_000);
             Ok(Value::Number((d1 - d2) as f64))
@@ -1481,19 +1551,19 @@ impl Document {
         })
     }
 
-    fn normalize_reverted_changes(&self, changes: &mut Vec<Change>, h: &History, col_pos: usize) -> Result<()> {
+    fn normalize_reverted_changes_snapshot(&self, changes: &mut Vec<Change>, layout: &Layout, col_pos: usize) -> Result<()> {
         let mut raw_reader = self.new_reader()?;
         let mut raw_row = ByteRecord::new();
         let mut raw_next = None;
         for c in changes.iter_mut() {
             if c.before.is_some() {
-                let is_virtual = h.layout.live() && c.source >= h.layout.original;
+                let is_virtual = layout.live() && c.source >= layout.original;
                 if is_virtual {
                     raw_row.clear();
                 } else {
                     self.record(&mut raw_reader, &mut raw_next, c.source, &mut raw_row)?;
                 }
-                let base = h.layout.base_value(&raw_row, col_pos, c.source);
+                let base = layout.base_value(&raw_row, col_pos, c.source);
                 if c.after.as_deref().map(str::as_bytes) == Some(base) {
                     c.after = None;
                 }
@@ -1501,6 +1571,10 @@ impl Document {
         }
         changes.retain(|c| c.before != c.after);
         Ok(())
+    }
+
+    fn normalize_reverted_changes(&self, changes: &mut Vec<Change>, h: &History, col_pos: usize) -> Result<()> {
+        self.normalize_reverted_changes_snapshot(changes, &h.layout, col_pos)
     }
 
     pub fn advanced_transform(&self, req: AdvancedTransformRequest) -> Result<AdvancedTransformResult> {
@@ -1640,7 +1714,9 @@ impl Document {
                     "La división supera el límite de {FORMULA_CELL_CAP} celdas en memoria."
                 ));
             }
-            all_parts.push(parts);
+            if !dry_run || all_parts.len() < FORMULA_PREVIEW_ROWS {
+                all_parts.push(parts);
+            }
         }
 
         let num_new = max_seen_parts.min(max_parts).max(2);
@@ -1944,62 +2020,118 @@ impl Document {
         let mut capped = false;
         let mut last = String::new();
 
-        let indices: Vec<u64> = if mode == "up" {
-            (0..len).rev().collect()
-        } else {
-            (0..len).collect()
-        };
-        for (step, pos) in indices.into_iter().enumerate() {
-            if step.is_multiple_of(4096) {
-                self.active(token)?;
-                self.work.store(
-                    (u128::from(step as u64) * u128::from(total) / u128::from(len.max(1))) as u64,
-                    Relaxed,
-                );
-            }
-            let id = scoped_ids.as_ref().map_or(pos, |v| v[pos as usize]);
-            self.read_logical(&mut reader, &mut next, id, &mut row, &layout, &edits)?;
-            let current = text(&row, column);
-            let replacement = if mode == "constant" {
-                if current.is_empty() && !value.is_empty() {
-                    Some(value.to_owned())
-                } else {
-                    None
+        const BLOCK: u64 = 4_096;
+        if mode == "up" {
+            let mut end = len;
+            let mut buf: Vec<(u64, String)> = Vec::with_capacity(BLOCK.min(len) as usize);
+            let mut processed = 0u64;
+            while end > 0 {
+                let start = end.saturating_sub(BLOCK);
+                buf.clear();
+                for pos in start..end {
+                    let id = scoped_ids.as_ref().map_or(pos, |v| v[pos as usize]);
+                    self.read_logical(&mut reader, &mut next, id, &mut row, &layout, &edits)?;
+                    buf.push((id, text(&row, column).to_owned()));
                 }
-            } else if current.is_empty() {
-                if !last.is_empty() {
-                    Some(last.clone())
-                } else {
-                    None
-                }
-            } else {
-                last = current.to_owned();
-                None
-            };
-            if let Some(next_val) = replacement {
-                cells_changed += 1;
-                if preview_rows.len() < FORMULA_PREVIEW_ROWS {
-                    preview_rows.push(vec![(id + 1).to_string(), next_val.clone()]);
-                }
-                if cells_changed > FORMULA_CELL_CAP as u64 {
-                    capped = true;
-                    if dry_run {
-                        break;
+                for (id, current) in buf.iter().rev() {
+                    if processed.is_multiple_of(4096) {
+                        self.active(token)?;
+                        self.work.store(
+                            (u128::from(processed) * u128::from(total) / u128::from(len.max(1))) as u64,
+                            Relaxed,
+                        );
                     }
-                    return Err(format!(
-                        "El relleno supera el límite de {FORMULA_CELL_CAP} celdas en memoria."
-                    ));
+                    processed += 1;
+                    if current.is_empty() {
+                        if !last.is_empty() {
+                            cells_changed += 1;
+                            if preview_rows.len() < FORMULA_PREVIEW_ROWS {
+                                preview_rows.push(vec![(id + 1).to_string(), last.clone()]);
+                            }
+                            if cells_changed > FORMULA_CELL_CAP as u64 {
+                                capped = true;
+                                if dry_run {
+                                    break;
+                                }
+                                return Err(format!(
+                                    "El relleno supera el límite de {FORMULA_CELL_CAP} celdas en memoria."
+                                ));
+                            }
+                            if !dry_run {
+                                let src = layout.source(*id);
+                                let before = edits.get(&src).and_then(|m| m.get(&key)).cloned();
+                                changes.push(Change {
+                                    id: *id,
+                                    source: src,
+                                    column: key,
+                                    before,
+                                    after: Some(last.clone()),
+                                });
+                            }
+                        }
+                    } else {
+                        last = current.clone();
+                    }
                 }
-                if !dry_run {
-                    let src = layout.source(id);
-                    let before = edits.get(&src).and_then(|m| m.get(&key)).cloned();
-                    changes.push(Change {
-                        id,
-                        source: src,
-                        column: key,
-                        before,
-                        after: Some(next_val),
-                    });
+                if capped {
+                    break;
+                }
+                end = start;
+            }
+            changes.sort_by_key(|c| c.source);
+        } else {
+            for pos in 0..len {
+                if pos.is_multiple_of(4096) {
+                    self.active(token)?;
+                    self.work.store(
+                        (u128::from(pos) * u128::from(total) / u128::from(len.max(1))) as u64,
+                        Relaxed,
+                    );
+                }
+                let id = scoped_ids.as_ref().map_or(pos, |v| v[pos as usize]);
+                self.read_logical(&mut reader, &mut next, id, &mut row, &layout, &edits)?;
+                let current = text(&row, column);
+                let replacement = if mode == "constant" {
+                    if current.is_empty() && !value.is_empty() {
+                        Some(value.to_owned())
+                    } else {
+                        None
+                    }
+                } else if current.is_empty() {
+                    if !last.is_empty() {
+                        Some(last.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    last = current.to_owned();
+                    None
+                };
+                if let Some(next_val) = replacement {
+                    cells_changed += 1;
+                    if preview_rows.len() < FORMULA_PREVIEW_ROWS {
+                        preview_rows.push(vec![(id + 1).to_string(), next_val.clone()]);
+                    }
+                    if cells_changed > FORMULA_CELL_CAP as u64 {
+                        capped = true;
+                        if dry_run {
+                            break;
+                        }
+                        return Err(format!(
+                            "El relleno supera el límite de {FORMULA_CELL_CAP} celdas en memoria."
+                        ));
+                    }
+                    if !dry_run {
+                        let src = layout.source(id);
+                        let before = edits.get(&src).and_then(|m| m.get(&key)).cloned();
+                        changes.push(Change {
+                            id,
+                            source: src,
+                            column: key,
+                            before,
+                            after: Some(next_val),
+                        });
+                    }
                 }
             }
         }
@@ -2016,11 +2148,11 @@ impl Document {
                 info: None,
             });
         }
+        self.normalize_reverted_changes_snapshot(&mut changes, &layout, column)?;
         let mut h = self.history.lock().unwrap();
         if self.view.read().unwrap().revision != start_rev {
             return Err("El archivo o la vista cambió durante la operación. Vuelve a intentarlo.".into());
         }
-        self.normalize_reverted_changes(&mut changes, &h, column)?;
         let count = changes.len() as u64;
         if !changes.is_empty() {
             let mutation = Mutation::Cells(changes);

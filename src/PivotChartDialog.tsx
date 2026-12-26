@@ -1,10 +1,11 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { AlertTriangle, BarChart3 } from 'lucide-react'
 import { Dialog } from './controls'
 import {
   type ChartData,
   type ChartKind,
+  type ChartPoint,
   type Doc,
   type PivotAgg,
   type PivotRequest,
@@ -118,7 +119,7 @@ function ChartSvg({
               <title>{`${pt.label || '∅'}: ${fmtNum(pt.value)} (${(frac * 100).toFixed(1)}%)`}</title>
             </path>
           ))}
-          {slices.slice(0, 11).map(({ pt, frac, color }, i) => (
+          {slices.slice(0, 10).map(({ pt, frac, color }, i) => (
             <g key={i} transform={`translate(345, ${32 + i * 24})`}>
               <rect width="12" height="12" rx="2" fill={color} />
               <text x="18" y="10" fontSize="12" fill="#1e293b" fontFamily="sans-serif">
@@ -126,22 +127,34 @@ function ChartSvg({
               </text>
             </g>
           ))}
+          {slices.length > 10 && (
+            <text x="363" y={32 + 10 * 24 + 10} fontSize="11" fill="#64748b" fontFamily="sans-serif">
+              {`+${slices.length - 10} categorías más`}
+            </text>
+          )}
         </svg>
       </div>
     )
   }
 
   if (data.kind === 'scatter') {
-    const xs = data.series.map((p) => p.x ?? 0)
-    const ys = data.series.map((p) => p.y ?? 0)
+    const valid = data.series.filter(
+      (p): p is ChartPoint & { x: number; y: number } =>
+        typeof p.x === 'number' && Number.isFinite(p.x) && typeof p.y === 'number' && Number.isFinite(p.y),
+    )
+    if (!valid.length) return <div className="hint">Sin puntos finitos para mostrar.</div>
+    const xs = valid.map((p) => p.x)
+    const ys = valid.map((p) => p.y)
     const minX = Math.min(...xs)
     const maxX = Math.max(...xs)
     const minY = Math.min(...ys)
     const maxY = Math.max(...ys)
-    const spanX = maxX - minX || 1
-    const spanY = maxY - minY || 1
-    const sx = (v: number) => padL + ((v - minX) / spanX) * innerW
-    const sy = (v: number) => padT + innerH - ((v - minY) / spanY) * innerH
+    const degX = maxX === minX
+    const degY = maxY === minY
+    const spanX = degX ? 1 : maxX - minX
+    const spanY = degY ? 1 : maxY - minY
+    const sx = (v: number) => (degX ? padL + innerW / 2 : padL + ((v - minX) / spanX) * innerW)
+    const sy = (v: number) => (degY ? padT + innerH / 2 : padT + innerH - ((v - minY) / spanY) * innerH)
     return (
       <div className="chartwrap">
         <svg
@@ -155,23 +168,27 @@ function ChartSvg({
           <rect x="0" y="0" width={w} height={h} fill="#ffffff" />
           <line x1={padL} y1={padT} x2={padL} y2={padT + innerH} stroke="#94a3b8" />
           <line x1={padL} y1={padT + innerH} x2={padL + innerW} y2={padT + innerH} stroke="#94a3b8" />
-          {data.series.map((p, i) => (
-            <circle key={i} cx={sx(p.x ?? 0)} cy={sy(p.y ?? 0)} r="3.5" fill="#087f69" fillOpacity="0.72">
+          {valid.map((p, i) => (
+            <circle key={i} cx={sx(p.x)} cy={sy(p.y)} r="3.5" fill="#087f69" fillOpacity="0.72">
               <title>{`${data.xLabel}: ${p.x}, ${data.yLabel}: ${p.y}`}</title>
             </circle>
           ))}
           <text x={padL - 8} y={padT + 6} fontSize="11" fill="#475569" textAnchor="end" fontFamily="sans-serif">
             {fmtNum(maxY)}
           </text>
-          <text x={padL - 8} y={padT + innerH} fontSize="11" fill="#475569" textAnchor="end" fontFamily="sans-serif">
-            {fmtNum(minY)}
-          </text>
+          {!degY && (
+            <text x={padL - 8} y={padT + innerH} fontSize="11" fill="#475569" textAnchor="end" fontFamily="sans-serif">
+              {fmtNum(minY)}
+            </text>
+          )}
           <text x={padL} y={padT + innerH + 18} fontSize="11" fill="#475569" fontFamily="sans-serif">
             {fmtNum(minX)}
           </text>
-          <text x={padL + innerW} y={padT + innerH + 18} fontSize="11" fill="#475569" textAnchor="end" fontFamily="sans-serif">
-            {fmtNum(maxX)}
-          </text>
+          {!degX && (
+            <text x={padL + innerW} y={padT + innerH + 18} fontSize="11" fill="#475569" textAnchor="end" fontFamily="sans-serif">
+              {fmtNum(maxX)}
+            </text>
+          )}
           <text x={padL + innerW / 2} y={h - 14} fontSize="12" fill="#1e293b" textAnchor="middle" fontFamily="sans-serif">
             {data.xLabel}
           </text>
@@ -181,7 +198,7 @@ function ChartSvg({
   }
 
   // bar / histogram / line
-  const vals = data.series.map((p) => p.value)
+  const vals = data.series.map((p) => (Number.isFinite(p.value) ? p.value : 0))
   const minV = Math.min(0, ...vals)
   const maxV = Math.max(0, ...vals)
   const spanV = maxV - minV || 1
@@ -297,9 +314,36 @@ export function PivotChartDialog({
   const [tab, setTab] = useState<Tab>('pivot')
   const [filtered, setFiltered] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [canceling, setCanceling] = useState(false)
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
   const [copied, setCopied] = useState(false)
+  const [pivotPage, setPivotPage] = useState(0)
+  const lastPivotReq = useRef<PivotRequest | null>(null)
+  const lastChartReq = useRef<{ xColumn: number; filtered: boolean } | null>(null)
+  const alive = useRef(true)
+
+  useEffect(() => {
+    alive.current = true
+    return () => {
+      alive.current = false
+    }
+  }, [])
+
+  function cancelOrClose() {
+    if (!busy) {
+      close()
+      return
+    }
+    if (canceling) return
+    setCanceling(true)
+    void request('cancel', { id: doc.id }).catch((e) => {
+      if (alive.current) {
+        setError(String(e))
+        setCanceling(false)
+      }
+    })
+  }
 
   // Pivot state
   const [rowCol, setRowCol] = useState(0)
@@ -335,8 +379,8 @@ export function PivotChartDialog({
       valueColumn: needsValue(agg) ? Number(valCol) : null,
       agg,
       filtered: hasView && filtered,
-      topRows: Number(topRows) || 50,
-      topCols: Number(topCols) || 15,
+      topRows: Math.max(1, Math.min(500, Math.trunc(Number(topRows) || 50))),
+      topCols: Math.max(1, Math.min(50, Math.trunc(Number(topCols) || 15))),
       sortBy,
     }
   }
@@ -347,32 +391,46 @@ export function PivotChartDialog({
     setMessage('')
     setPivot(null)
     setBusy(true)
+    setCanceling(false)
+    const req = buildPivotReq()
     try {
-      const res = await request<PivotResult>('pivot', { id: doc.id, options: buildPivotReq() })
+      const res = await request<PivotResult>('pivot', { id: doc.id, options: req })
+      if (!alive.current) return
+      lastPivotReq.current = req
+      setPivotPage(0)
       setPivot(res)
     } catch (e) {
-      setError(String(e))
+      if (alive.current) setError(String(e))
     } finally {
-      setBusy(false)
+      if (alive.current) {
+        setBusy(false)
+        setCanceling(false)
+      }
     }
   }
 
   async function exportPivotCsv() {
-    if (busy || !pivot) return
+    if (busy || !pivot || !lastPivotReq.current) return
     setError('')
     setMessage('')
     setBusy(true)
+    setCanceling(false)
     try {
       const res = await invoke<{ path: string; count: number } | null>('export_pivot', {
         id: doc.id,
-        options: buildPivotReq(),
+        options: lastPivotReq.current,
         format: 'csv',
       })
-      if (res) setMessage(`Tabla dinámica exportada a ${res.path} (${n(res.count)} filas).`)
+      if (alive.current && res) {
+        setMessage(`Tabla dinámica exportada a ${res.path} (${n(res.count)} filas).`)
+      }
     } catch (e) {
-      setError(String(e))
+      if (alive.current) setError(String(e))
     } finally {
-      setBusy(false)
+      if (alive.current) {
+        setBusy(false)
+        setCanceling(false)
+      }
     }
   }
 
@@ -411,6 +469,9 @@ export function PivotChartDialog({
     setMessage('')
     setChart(null)
     setBusy(true)
+    setCanceling(false)
+    const chartFiltered = hasView && filtered
+    const clampedMax = Math.max(0, Math.min(2000, Math.trunc(Number(maxItems) || 0)))
     try {
       const needY =
         chartKind === 'scatter' ||
@@ -422,15 +483,20 @@ export function PivotChartDialog({
           xColumn: xCol,
           yColumn: needY ? Number(yCol) : null,
           agg: chartAgg,
-          filtered: hasView && filtered,
-          maxItems: Number(maxItems) || 0,
+          filtered: chartFiltered,
+          maxItems: clampedMax,
         },
       })
+      if (!alive.current) return
+      lastChartReq.current = { xColumn: xCol, filtered: chartFiltered }
       setChart(res)
     } catch (e) {
-      setError(String(e))
+      if (alive.current) setError(String(e))
     } finally {
-      setBusy(false)
+      if (alive.current) {
+        setBusy(false)
+        setCanceling(false)
+      }
     }
   }
 
@@ -458,7 +524,7 @@ export function PivotChartDialog({
       wide
       title={'Tablas dinámicas y gráficos — «' + doc.info.name + '»'}
       icon={<BarChart3 />}
-      close={close}
+      close={cancelOrClose}
     >
       <div className="modalcontent formstack diffbody">
         <div className="audittabs" role="tablist" aria-label="Tablas dinámicas y gráficos">
@@ -770,13 +836,37 @@ export function PivotChartDialog({
                 {pivot.colsCapped && 'Se alcanzó el límite de 2.000 claves de columna.'}
               </div>
             )}
+            {pivot.rows.length > 100 && (
+              <div className="replacechecks diffactions">
+                <span className="hint">
+                  Filas {n(pivotPage * 100 + 1)}–{n(Math.min(pivot.rows.length, pivotPage * 100 + 100))} de{' '}
+                  {n(pivot.rows.length)}
+                </span>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={pivotPage === 0}
+                  onClick={() => setPivotPage((p) => Math.max(0, p - 1))}
+                >
+                  Anterior
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={(pivotPage + 1) * 100 >= pivot.rows.length}
+                  onClick={() => setPivotPage((p) => p + 1)}
+                >
+                  Siguiente
+                </button>
+              </div>
+            )}
             <div className="grouptablewrap">
               <table className="grouptable pivottable">
                 <thead>
                   <tr>
                     <th>{pivot.rowHeader}</th>
-                    {pivot.colKeys.map((ck) => (
-                      <th key={ck} style={{ textAlign: 'right' }}>
+                    {pivot.colKeys.map((ck, cki) => (
+                      <th key={`${cki}-${ck}`} style={{ textAlign: 'right' }}>
                         {ck || '∅'}
                       </th>
                     ))}
@@ -784,13 +874,17 @@ export function PivotChartDialog({
                   </tr>
                 </thead>
                 <tbody>
-                  {pivot.rows.map((r) => (
-                    <tr key={r.label}>
+                  {pivot.rows.slice(pivotPage * 100, pivotPage * 100 + 100).map((r, ri) => (
+                    <tr key={`${pivotPage * 100 + ri}-${r.label}`}>
                       <td>
                         <button
                           type="button"
                           className="link rowjump"
-                          onClick={() => onFilterCategory(rowCol, r.label, hasView && filtered)}
+                          disabled={busy}
+                          onClick={() => {
+                            const req = lastPivotReq.current
+                            if (req) onFilterCategory(req.rowColumn, r.label, req.filtered)
+                          }}
                         >
                           {r.label || '∅'}
                         </button>
@@ -857,8 +951,11 @@ export function PivotChartDialog({
               data={chart}
               svgRef={svgRef}
               onSelectCategory={
-                chart.kind === 'bar' || chart.kind === 'pie'
-                  ? (label) => onFilterCategory(xCol, label, hasView && filtered)
+                !busy && (chart.kind === 'bar' || chart.kind === 'pie')
+                  ? (label) => {
+                      const req = lastChartReq.current
+                      if (req) onFilterCategory(req.xColumn, label, req.filtered)
+                    }
                   : undefined
               }
             />
@@ -866,8 +963,8 @@ export function PivotChartDialog({
         )}
       </div>
       <footer>
-        <button className="btn" onClick={close}>
-          Cerrar
+        <button className="btn" disabled={canceling} onClick={cancelOrClose}>
+          {busy ? 'Cancelar' : 'Cerrar'}
         </button>
       </footer>
     </Dialog>

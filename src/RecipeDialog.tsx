@@ -496,16 +496,18 @@ export function RecipeDialog({
                     {step.kind === 'deduplicate' && (
                       <input
                         placeholder="Columnas clave separadas por coma"
-                        value={step.columns.join(', ')}
-                        onChange={(e) =>
+                        defaultValue={step.columns.join(', ')}
+                        key={`dedup-${idx}-${step.columns.length === 0 ? 'empty' : 'set'}`}
+                        onChange={(e) => {
+                          const raw = e.target.value
                           updateStep(idx, {
                             ...step,
-                            columns: e.target.value
+                            columns: raw
                               .split(',')
                               .map((s) => s.trim())
                               .filter(Boolean),
                           })
-                        }
+                        }}
                       />
                     )}
                     {step.kind === 'formula' && (
@@ -560,7 +562,8 @@ export function RecipeDialog({
                       <>
                         <input
                           placeholder="Columnas (separadas por coma)"
-                          value={step.columns.join(', ')}
+                          defaultValue={step.columns.join(', ')}
+                          key={`merge-${idx}-${step.columns.length === 0 ? 'empty' : 'set'}`}
                           onChange={(e) =>
                             updateStep(idx, {
                               ...step,
@@ -871,8 +874,12 @@ export function RecipeDialog({
         )}
       </div>
       <footer>
-        <button className="btn" disabled={canceling} onClick={cancelOrClose}>
-          {busy === 'run' ? 'Cancelar' : 'Cerrar'}
+        <button
+          className="btn"
+          disabled={canceling || (busy !== null && busy !== 'run')}
+          onClick={cancelOrClose}
+        >
+          {busy === 'run' ? 'Cancelar' : busy ? 'Procesando…' : 'Cerrar'}
         </button>
       </footer>
     </Dialog>

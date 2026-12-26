@@ -20,9 +20,9 @@ pub use analytics::{
     DuplicateRequest, DuplicateResult, GroupRequest, GroupResult, GroupRow, TransformRequest,
 };
 pub use audit::{
-    audit_document, export_audit, export_validation, parse_allowed_list, validate_data,
-    AnomalySample, AuditReport, AuditRequest, ColumnAudit, RuleSummary, ValidationReport,
-    ValidationRequest, ValidationRule, ViolationSample,
+    audit_document, export_audit, export_audit_report, export_validation, parse_allowed_list,
+    validate_data, AnomalySample, AuditReport, AuditRequest, ColumnAudit, RuleSummary,
+    ValidationReport, ValidationRequest, ValidationRule, ViolationSample,
 };
 pub use combine::{
     concat_export, concat_preview, join_export, join_preview, sanitize_filename_segment,
@@ -1263,9 +1263,11 @@ impl Document {
         }
         let count = ids.as_ref().map_or(total, |m| m.len() as u64);
         let mut r = self.new_reader()?;
-        let mut tmp =
-            tempfile::NamedTempFile::new_in(path.parent().ok_or("Ruta de destino no válida.")?)
-                .map_err(err)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        })
+        .map_err(err)?;
         {
             if export_format == "xlsx" {
                 let all_headers: Vec<String> = if layout.live() {

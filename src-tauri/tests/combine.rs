@@ -347,7 +347,8 @@ fn sanitize_filename_handles_traversal_reserved_names_and_unicode() {
     assert_eq!(sanitize_filename_segment("com1"), "_com1");
     let long_emoji = "🚀".repeat(80);
     let cleaned = sanitize_filename_segment(&long_emoji);
-    assert_eq!(cleaned.chars().count(), 64);
+    assert!(cleaned.len() <= 120);
+    assert_eq!(cleaned.chars().count(), 30);
 }
 
 #[test]

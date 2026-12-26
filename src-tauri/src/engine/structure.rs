@@ -111,6 +111,94 @@ impl Layout {
         };
         self.spans = spans;
     }
+    /// Removes a sorted-ascending batch of `(logical_at, source)` rows in O(spans + R).
+    fn remove_rows_batch(&mut self, rows: &[(u64, u64)]) {
+        if rows.is_empty() {
+            return;
+        }
+        let mut new_spans: Vec<Span> = Vec::with_capacity(self.spans.len() + rows.len().min(64));
+        let mut push = |start: u64, source: u64| {
+            if new_spans
+                .last()
+                .is_none_or(|p| p.source + (start - p.start) != source)
+            {
+                new_spans.push(Span { start, source });
+            }
+        };
+        let total = self.total;
+        let n_spans = self.spans.len();
+        let mut si = 0usize;
+        let mut removed = 0u64;
+        for &(at, _) in rows {
+            while si < n_spans && self.spans[si].start < at {
+                let s = &self.spans[si];
+                push(s.start - removed, s.source);
+                si += 1;
+            }
+            removed += 1;
+            let resume = at + 1;
+            if resume < total && (si >= n_spans || self.spans[si].start > resume) {
+                let is_next_removed = rows.binary_search_by_key(&resume, |r| r.0).is_ok();
+                if !is_next_removed {
+                    push(resume - removed, self.source(resume));
+                }
+            }
+        }
+        while si < n_spans {
+            let s = &self.spans[si];
+            push(s.start - removed, s.source);
+            si += 1;
+        }
+        self.total -= removed;
+        self.spans = new_spans;
+    }
+    /// Re-inserts a sorted-ascending batch of `(target_logical_at, source)` rows in O(spans + R).
+    fn insert_rows_batch(&mut self, rows: &[(u64, u64)]) {
+        if rows.is_empty() {
+            return;
+        }
+        let mut new_spans: Vec<Span> = Vec::with_capacity(self.spans.len() + rows.len().min(64));
+        let mut push = |start: u64, source: u64| {
+            if new_spans
+                .last()
+                .is_none_or(|p| p.source + (start - p.start) != source)
+            {
+                new_spans.push(Span { start, source });
+            }
+        };
+        let n_spans = self.spans.len();
+        let mut si = 0usize;
+        let mut added = 0u64;
+        let mut old_cursor = 0u64;
+        for &(target, src) in rows {
+            let need_old = target.saturating_sub(added);
+            while si < n_spans && self.spans[si].start < need_old {
+                let s = &self.spans[si];
+                push(s.start + added, s.source);
+                old_cursor = s.start;
+                si += 1;
+            }
+            push(target, src);
+            added += 1;
+            if need_old < self.total && (si >= n_spans || self.spans[si].start > need_old) {
+                let next_need_old = rows
+                    .binary_search_by_key(&(target + 1), |r| r.0)
+                    .is_ok();
+                if !next_need_old {
+                    push(target + 1, self.source(need_old));
+                    old_cursor = need_old;
+                }
+            }
+        }
+        while si < n_spans {
+            let s = &self.spans[si];
+            push(s.start + added, s.source);
+            si += 1;
+        }
+        let _ = old_cursor;
+        self.total += added;
+        self.spans = new_spans;
+    }
     pub(super) fn base_value<'a>(
         &'a self,
         raw: &'a ByteRecord,
@@ -445,28 +533,18 @@ impl Document {
             Mutation::RemoveRows(rows) => {
                 let layout = Arc::make_mut(&mut h.layout);
                 if forward {
-                    // Remove from highest logical index down so earlier indices never shift.
-                    for &(at, source) in rows.iter().rev() {
-                        layout.splice(at, source, false);
-                    }
+                    layout.remove_rows_batch(rows);
                 } else {
-                    // Re-insert from lowest logical index up to restore exact original positions.
-                    for &(at, source) in rows {
-                        layout.splice(at, source, true);
-                    }
+                    layout.insert_rows_batch(rows);
                 }
                 if v.ids.is_some() {
                     if v.filter.is_some() || !v.sorts.is_empty() {
                         if let Err(e) = self.rebuild_view(v, h) {
                             let layout = Arc::make_mut(&mut h.layout);
                             if forward {
-                                for &(at, source) in rows {
-                                    layout.splice(at, source, true);
-                                }
+                                layout.insert_rows_batch(rows);
                             } else {
-                                for &(at, source) in rows.iter().rev() {
-                                    layout.splice(at, source, false);
-                                }
+                                layout.remove_rows_batch(rows);
                             }
                             return Err(e);
                         }
@@ -525,17 +603,33 @@ impl Document {
 }
 impl View {
     fn remap_columns(&mut self, at: usize, adding: bool, width: usize) {
+        let mut sorts = self.sorts.clone();
+        let mut sorts_valid = true;
+        for col in sorts.iter_mut().map(|s| &mut s.column) {
+            if !adding && *col == at {
+                sorts_valid = false;
+                break;
+            }
+            if *col >= at {
+                *col = if adding { *col + 1 } else { *col - 1 };
+            }
+        }
         let Some(mut q) = self.query.clone() else {
+            if sorts_valid {
+                self.sorts = sorts;
+            } else {
+                self.sorts.clear();
+                self.ids = None;
+                self.execution = None;
+            }
             return;
         };
-        let mut sorts = self.sorts.clone();
-        let mut valid = q.search.is_empty();
+        let mut valid = sorts_valid && q.search.is_empty();
         for col in q
             .groups
             .iter_mut()
             .flat_map(|g| &mut g.rules)
             .map(|r| &mut r.column)
-            .chain(sorts.iter_mut().map(|s| &mut s.column))
         {
             if !adding && *col == at {
                 valid = false;

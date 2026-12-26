@@ -243,3 +243,107 @@ fn charts_line_dates_pie_negatives_histogram_scatter_and_svg_safety() {
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "KEEP");
     }
 }
+
+#[test]
+fn pivot_and_chart_audit_adversarial_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::default();
+
+    // 1. SVG rejects active content & accepts BOM-prefixed valid SVG.
+    let svg_out = dir.path().join("ok.svg");
+    ws.export_svg("\u{FEFF}<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>", &svg_out)
+        .unwrap();
+    for bad in [
+        "<svgfoo></svgfoo>",
+        "<svg><script>alert(1)</script></svg>",
+        "<svg onload=\"alert(1)\"></svg>",
+        "<svg><a href=\"javascript:alert(1)\"></a></svg>",
+        "<svg><foreignObject></foreignObject></svg>",
+        "<svg><!ENTITY x \"y\"></svg>",
+    ] {
+        assert!(ws.export_svg(bad, &svg_out).is_err(), "should reject: {bad}");
+    }
+
+    // 2. Scatter correlation stays accurate on large-mean small-variance data (Welford).
+    let mut big_mean = String::from("x,y\n");
+    for i in 0..20 {
+        big_mean.push_str(&format!("{},{}\n", 1_000_000_000i64 + i, 2_000_000_000i64 + i * 2));
+    }
+    let bm_id = open_doc(&ws, dir.path(), "bm.csv", &big_mean);
+    let scat = ws
+        .dispatch(Action::Chart {
+            id: bm_id,
+            options: ChartRequest {
+                kind: "scatter".into(),
+                x_column: 0,
+                y_column: Some(1),
+                agg: "count".into(),
+                filtered: false,
+                max_items: 50,
+            },
+        })
+        .unwrap();
+    let r = scat["correlation"].as_f64().unwrap();
+    assert!((r - 1.0).abs() < 1e-9, "expected r=1.0, got {r}");
+
+    // 3. Real category named "Otros" does not collide with synthetic overflow bucket.
+    let pie_id = open_doc(&ws, dir.path(), "otros.csv", "cat,v\nOtros,100\nA,90\nB,10\nC,5\n");
+    let pie = ws
+        .dispatch(Action::Chart {
+            id: pie_id,
+            options: ChartRequest {
+                kind: "pie".into(),
+                x_column: 0,
+                y_column: Some(1),
+                agg: "sum".into(),
+                filtered: false,
+                max_items: 2,
+            },
+        })
+        .unwrap();
+    let labels: Vec<&str> = pie["series"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(labels.len(), 3);
+    assert_eq!(labels[0], "Otros");
+    assert_ne!(labels[2], "Otros");
+
+    // 4. Histogram with extreme span (-1e308..1e308) and small span (0.01..0.05) never emits NaN.
+    let ext_id = open_doc(&ws, dir.path(), "ext.csv", "v\n-1e308\n0\n1e308\n");
+    let ext_h = ws
+        .dispatch(Action::Chart {
+            id: ext_id,
+            options: ChartRequest {
+                kind: "histogram".into(),
+                x_column: 0,
+                y_column: None,
+                agg: "count".into(),
+                filtered: false,
+                max_items: 5,
+            },
+        })
+        .unwrap();
+    for pt in ext_h["series"].as_array().unwrap() {
+        assert!(!pt["label"].as_str().unwrap().contains("NaN"));
+    }
+    let small_id = open_doc(&ws, dir.path(), "small.csv", "v\n0.01\n0.02\n0.03\n0.04\n0.05\n");
+    let small_h = ws
+        .dispatch(Action::Chart {
+            id: small_id,
+            options: ChartRequest {
+                kind: "histogram".into(),
+                x_column: 0,
+                y_column: None,
+                agg: "count".into(),
+                filtered: false,
+                max_items: 5,
+            },
+        })
+        .unwrap();
+    let first_lbl = small_h["series"][0]["label"].as_str().unwrap();
+    let last_lbl = small_h["series"][4]["label"].as_str().unwrap();
+    assert_ne!(first_lbl, last_lbl);
+}

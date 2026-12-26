@@ -315,3 +315,81 @@ fn advanced_transforms_split_merge_fill_regex_and_atomic_undo() {
         .unwrap();
     assert_eq!(filled["cellsChanged"], 1);
 }
+
+#[test]
+fn formula_and_structure_audit_adversarial_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::default();
+    let id = open_doc(&ws, dir.path(), "f_adv.csv", "A,B\n1,10\n2,20\n3,30\n");
+
+    // 1. Flat 1500-operator chain rejected cleanly (no stack overflow).
+    let flat = vec!["1"; 1500].join("+");
+    assert!(ws
+        .dispatch(Action::Formula {
+            id,
+            options: FormulaRequest {
+                expression: flat,
+                new_column_name: Some("Flat".into()),
+                dry_run: true,
+                ..Default::default()
+            },
+        })
+        .is_err());
+
+    // 2. Unknown function rejected at compile time.
+    assert!(ws
+        .dispatch(Action::Formula {
+            id,
+            options: FormulaRequest {
+                expression: "NO_EXISTE([A])".into(),
+                new_column_name: Some("Bad".into()),
+                dry_run: true,
+                ..Default::default()
+            },
+        })
+        .is_err());
+
+    // 3. Numeric comparison does not truncate to 10 decimal places.
+    let prec = ws
+        .dispatch(Action::Formula {
+            id,
+            options: FormulaRequest {
+                expression: "1.00000000001 == 1".into(),
+                new_column_name: Some("Eq".into()),
+                dry_run: true,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    assert_eq!(prec["preview"][0]["value"], "false");
+
+    // 4. Adding/removing column while sorted WITHOUT a filter remaps sorts correctly.
+    ws.dispatch(Action::Query {
+        id,
+        query: folio_csv::filter::Query::default(),
+        sort: Some(folio_csv::engine::Sort {
+            column: 1,
+            desc: true,
+        }),
+        sorts: vec![],
+    })
+    .unwrap();
+    let added = ws
+        .dispatch(Action::Structure {
+            id,
+            change: folio_csv::engine::Structure::AddColumn {
+                at: 0,
+                name: "Pre".into(),
+                initial: String::new(),
+            },
+        })
+        .unwrap();
+    assert_eq!(added["sorts"][0]["column"], 2);
+    let removed = ws
+        .dispatch(Action::Structure {
+            id,
+            change: folio_csv::engine::Structure::RemoveColumn { at: 2 },
+        })
+        .unwrap();
+    assert!(removed["sorts"].as_array().unwrap().is_empty());
+}

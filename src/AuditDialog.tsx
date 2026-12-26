@@ -72,7 +72,7 @@ export function AuditDialog({
   doc: Doc
   hasView: boolean
   onJump: (docId: number, rowZeroBased: number, inActiveView?: boolean) => void
-  onFilterEmpty: (column: number) => void
+  onFilterEmpty: (column: number, inActiveView: boolean) => void
   close: () => void
 }) {
   const [tab, setTab] = useState<Tab>('profile')
@@ -405,7 +405,8 @@ export function AuditDialog({
                                   <button
                                     type="button"
                                     className="link"
-                                    onClick={() => onFilterEmpty(col.column)}
+                                    disabled={!!busy}
+                                    onClick={() => onFilterEmpty(col.column, report.filtered)}
                                   >
                                     Filtrar vacíos
                                   </button>

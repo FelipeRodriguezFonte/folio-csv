@@ -489,3 +489,104 @@ fn cli_all_subcommands_and_adversarial_checks() {
         assert_eq!(fs::read_to_string(&real_target).unwrap(), "intact");
     }
 }
+
+#[test]
+fn sql_and_cli_audit_adversarial_regressions() {
+    let dir = tempdir().unwrap();
+
+    // 1. UTF-8 filenames where len - 3 lands inside a multi-byte char must not panic.
+    let (_, doc_es) = write_and_open(dir.path(), "país2", "id;val\n1;10\n");
+    let (_, doc_es2) = write_and_open(dir.path(), "españa.x", "id;val\n1;20\n");
+    let t = list_sql_tables(&[
+        SqlSource { id: 1, name: "país2".into(), doc: doc_es.clone() },
+        SqlSource { id: 2, name: "españa.x".into(), doc: doc_es2.clone() },
+    ]);
+    assert_eq!(t[0].alias, "pa_s2");
+    assert_eq!(t[1].alias, "espa_a");
+
+    // 2. Flat left-deep operator chain > MAX_SQL_NODES rejected cleanly (no stack overflow).
+    let flat_expr = vec!["1"; 1500].join("+");
+    let src_es = [SqlSource { id: 1, name: "país2".into(), doc: doc_es }];
+    assert!(execute_sql(&src_es, &format!("SELECT {flat_expr} FROM pa_s2")).is_err());
+
+    // 3. Mixed numeric/text column ORDER BY uses strict total order (no sort_by panic).
+    let (_, doc_mix) = write_and_open(dir.path(), "mix.csv", "v\n10\n2\n10a\n1\n2b\n");
+    let src_mix = [SqlSource { id: 1, name: "mix.csv".into(), doc: doc_mix }];
+    let sorted = execute_sql(&src_mix, "SELECT v FROM mix ORDER BY v ASC").unwrap();
+    assert_eq!(sorted.total_rows, 5);
+
+    // 4. 18-digit integer IDs preserve exact identity in DISTINCT / GROUP BY.
+    let (_, doc_ids) = write_and_open(
+        dir.path(),
+        "ids.csv",
+        "id\n9007199254740992\n9007199254740993\n",
+    );
+    let src_ids = [SqlSource { id: 1, name: "ids.csv".into(), doc: doc_ids }];
+    let dist = execute_sql(&src_ids, "SELECT DISTINCT id FROM ids").unwrap();
+    assert_eq!(dist.total_rows, 2);
+
+    // 5. SELECT * with duplicate headers preserves distinct column values.
+    let (_, doc_dup) = write_and_open(dir.path(), "dup.csv", "id,nombre,id\n1,Ana,999\n");
+    let src_dup = [SqlSource { id: 1, name: "dup.csv".into(), doc: doc_dup }];
+    let dup_res = execute_sql(&src_dup, "SELECT * FROM dup").unwrap();
+    assert_eq!(dup_res.rows[0], vec!["1", "Ana", "999"]);
+
+    // 6. ILIKE with uppercase ESCAPE, trailing escape rejection, and GROUP BY 1 ordinal.
+    let (_, doc_lk) = write_and_open(dir.path(), "lk.csv", "txt\na%b\naXXb\n");
+    let src_lk = [SqlSource { id: 1, name: "lk.csv".into(), doc: doc_lk }];
+    let il = execute_sql(&src_lk, "SELECT txt FROM lk WHERE txt ILIKE 'aX%b' ESCAPE 'X'").unwrap();
+    assert_eq!(il.rows, vec![vec!["a%b"]]);
+    assert!(execute_sql(&src_lk, "SELECT txt FROM lk WHERE txt LIKE 'abc\\' ESCAPE '\\'").is_err());
+
+    let (_, doc_gb) = write_and_open(dir.path(), "gb.csv", "cat;v\nA;1\nA;2\nB;3\n");
+    let src_gb = [SqlSource { id: 1, name: "gb.csv".into(), doc: doc_gb }];
+    let gb1 = execute_sql(&src_gb, "SELECT cat, SUM(v) AS s FROM gb GROUP BY 1 ORDER BY 1 ASC").unwrap();
+    assert_eq!(gb1.rows, vec![vec!["A", "3"], vec!["B", "3"]]);
+    assert!(execute_sql(&src_gb, "SELECT cat FROM gb ORDER BY 99").is_err());
+    assert!(execute_sql(&src_gb, "SELECT COUNT(DISTINCT *) FROM gb").is_err());
+
+    // 7. SQL 3VL: 5 BETWEEN 10 AND NULL is FALSE (so NOT BETWEEN is TRUE).
+    let b3 = execute_sql(&src_gb, "SELECT 5 NOT BETWEEN 10 AND NULL AS ok FROM gb LIMIT 1").unwrap();
+    assert_eq!(b3.rows[0], vec!["true"]);
+
+    // 8. CLI bare relative output (-o salida.csv), rejecting .parquet output (exit 2), and trailing-slash symlink dir.
+    let bin = env!("CARGO_BIN_EXE_folio-cli");
+    let inp = dir.path().join("in.csv");
+    fs::write(&inp, "a;b\n1;2\n").unwrap();
+
+    let rel_ok = Command::new(bin)
+        .current_dir(dir.path())
+        .args(["convert", inp.to_str().unwrap(), "-o", "salida.csv"])
+        .output()
+        .unwrap();
+    assert!(rel_ok.status.success(), "{}", String::from_utf8_lossy(&rel_ok.stderr));
+    assert!(dir.path().join("salida.csv").is_file());
+
+    let bad_ext = Command::new(bin)
+        .args([
+            "convert",
+            inp.to_str().unwrap(),
+            "-o",
+            dir.path().join("out.parquet").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_ext.status.code(), Some(2));
+
+    let sub_help = Command::new(bin).args(["sql", "--help"]).output().unwrap();
+    assert!(sub_help.status.success());
+
+    #[cfg(unix)]
+    {
+        let real_dir = dir.path().join("real_dir");
+        fs::create_dir(&real_dir).unwrap();
+        let sym_dir = dir.path().join("sym_dir");
+        std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+        let sym_with_slash = format!("{}/", sym_dir.display());
+        let sp = Command::new(bin)
+            .args(["split", inp.to_str().unwrap(), "-d", &sym_with_slash, "--rows", "1"])
+            .output()
+            .unwrap();
+        assert_eq!(sp.status.code(), Some(1));
+    }
+}

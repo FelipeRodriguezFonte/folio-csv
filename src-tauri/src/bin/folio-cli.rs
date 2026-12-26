@@ -1,9 +1,9 @@
 //! folio-cli: headless command-line interface for Folio CSV 2.0.0.
 //! Uses zero extra dependencies beyond folio_csv's existing engine APIs.
 use folio_csv::engine::{
-    audit_document, execute_sql_to_writer, export_audit, export_sql, load_recipe, split_export,
-    AuditRequest, DiffRequest, DiffRules, Document, Format, Result, SaveOptions, SplitRequest,
-    SqlSource,
+    audit_document, execute_sql_to_writer, export_audit_report, export_sql, load_recipe,
+    split_export, AuditRequest, DiffRequest, DiffRules, Document, Format, Result, SaveOptions,
+    SplitRequest, SqlSource,
 };
 use serde_json::json;
 use std::io::{self, Write};
@@ -52,15 +52,36 @@ SUBCOMANDOS:
       Aplica una receta portable y guarda el resultado.
 
   convert <entrada> -o <salida> [--format csv|tsv|json|jsonl|xlsx] [--bom] [--sheet <hoja>]
-      Convierte entre CSV, TSV, JSON, JSONL, Excel y Parquet.
+      Convierte desde CSV, TSV, JSON, JSONL, Excel o Parquet a CSV, TSV, JSON, JSONL o Excel.
 
   split <archivo> -d <carpeta> (--rows <N> | --parts <N> | --column <col>) [--prefix <p>] [--format csv|tsv] [--overwrite]
       Divide un archivo en múltiples archivos."
     );
 }
 
+fn strip_trailing_seps(path: &Path) -> PathBuf {
+    let mut comps: PathBuf = path.components().collect();
+    if comps.as_os_str().is_empty() {
+        comps = path.to_path_buf();
+    }
+    comps
+}
+
+fn normalize_dest_path(path: &Path) -> std::result::Result<PathBuf, ExitErr> {
+    let clean = strip_trailing_seps(path);
+    if clean.file_name().is_none() {
+        return Err(ExitErr::Runtime("Ruta de destino no válida.".into()));
+    }
+    let has_parent = clean.parent().is_some_and(|p| !p.as_os_str().is_empty());
+    if has_parent {
+        Ok(clean)
+    } else {
+        Ok(Path::new(".").join(clean))
+    }
+}
+
 fn wait_ready(doc: &Arc<Document>) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + Duration::from_secs(300);
     loop {
         let st = doc.status();
         if let Some(err) = st.error {
@@ -90,16 +111,35 @@ fn open_ready(path: &Path, sheet: Option<String>) -> Result<Arc<Document>> {
 }
 
 fn validate_cli_dest(dest: &Path, inputs: &[PathBuf]) -> Result<()> {
-    if dest.parent().is_none_or(|p| p.as_os_str().is_empty()) {
+    let clean = strip_trailing_seps(dest);
+    if clean.file_name().is_none() {
         return Err("Ruta de destino no válida.".into());
     }
-    if dest
+    let parent = match clean.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if parent
         .symlink_metadata()
         .is_ok_and(|m| m.file_type().is_symlink())
     {
-        return Err("El destino no puede ser un enlace simbólico.".into());
+        return Err("La carpeta de destino no puede ser un enlace simbólico.".into());
     }
-    if let Ok(canon_dest) = dest.canonicalize() {
+    if !parent.is_dir() {
+        return Err(format!(
+            "La carpeta de destino no existe: '{}'.",
+            parent.display()
+        ));
+    }
+    if let Ok(meta) = clean.symlink_metadata() {
+        if meta.file_type().is_symlink() {
+            return Err("El destino no puede ser un enlace simbólico.".into());
+        }
+        if meta.is_dir() {
+            return Err("El destino no puede ser una carpeta existente.".into());
+        }
+    }
+    if let Ok(canon_dest) = clean.canonicalize() {
         for inp in inputs {
             if inp.canonicalize().ok().as_ref() == Some(&canon_dest) {
                 return Err("El destino no puede sobrescribir un archivo de entrada.".into());
@@ -109,17 +149,33 @@ fn validate_cli_dest(dest: &Path, inputs: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-fn infer_format(path: &Path, explicit: Option<&str>, allowed: &[&str], fallback: &str) -> String {
+fn resolve_format(
+    path: Option<&Path>,
+    explicit: Option<&str>,
+    allowed: &[&str],
+    fallback: &str,
+) -> std::result::Result<String, ExitErr> {
     if let Some(f) = explicit {
-        return f.to_ascii_lowercase();
+        let low = f.to_ascii_lowercase();
+        if allowed.contains(&low.as_str()) {
+            return Ok(low);
+        }
+        return Err(ExitErr::Usage(format!(
+            "Formato no válido '{f}'. Usa uno de: {}.",
+            allowed.join(", ")
+        )));
     }
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+    if let Some(ext) = path.and_then(|p| p.extension()).and_then(|e| e.to_str()) {
         let low = ext.to_ascii_lowercase();
         if allowed.contains(&low.as_str()) {
-            return low;
+            return Ok(low);
         }
+        return Err(ExitErr::Usage(format!(
+            "Extensión de salida no soportada '.{ext}'. Usa --format con uno de: {}.",
+            allowed.join(", ")
+        )));
     }
-    fallback.to_owned()
+    Ok(fallback.to_owned())
 }
 
 fn next_arg(args: &[String], i: &mut usize, flag: &str) -> std::result::Result<String, ExitErr> {
@@ -135,6 +191,10 @@ fn cmd_info(args: &[String]) -> std::result::Result<(), ExitErr> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
             "--json" => as_json = true,
             a if a.starts_with('-') => {
                 return Err(ExitErr::Usage(format!("Opción desconocida en info: {a}")));
@@ -178,6 +238,10 @@ fn cmd_sql(args: &[String]) -> std::result::Result<(), ExitErr> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
             "--query" | "-q" => query = Some(next_arg(args, &mut i, "--query")?),
             "-i" | "--input" => {
                 let p = PathBuf::from(next_arg(args, &mut i, "-i")?);
@@ -185,6 +249,9 @@ fn cmd_sql(args: &[String]) -> std::result::Result<(), ExitErr> {
             }
             "--as" => {
                 let alias = next_arg(args, &mut i, "--as")?;
+                if alias.trim().is_empty() {
+                    return Err(ExitErr::Usage("El alias de --as no puede estar vacío.".into()));
+                }
                 let Some(last) = inputs.last_mut() else {
                     return Err(ExitErr::Usage("--as debe ir inmediatamente después de -i.".into()));
                 };
@@ -202,7 +269,14 @@ fn cmd_sql(args: &[String]) -> std::result::Result<(), ExitErr> {
     if inputs.is_empty() {
         return Err(ExitErr::Usage("sql requiere al menos un archivo con -i <archivo>.".into()));
     }
+    let allowed = &["csv", "tsv", "json", "jsonl"];
     let input_paths: Vec<PathBuf> = inputs.iter().map(|(p, _)| p.clone()).collect();
+    let out_norm = output.as_deref().map(normalize_dest_path).transpose()?;
+    let fmt = resolve_format(out_norm.as_deref(), format.as_deref(), allowed, "csv")?;
+    if let Some(ref out) = out_norm {
+        validate_cli_dest(out, &input_paths)?;
+    }
+
     let mut sources = Vec::with_capacity(inputs.len());
     for (idx, (p, alias)) in inputs.into_iter().enumerate() {
         let doc = open_ready(&p, None)?;
@@ -213,12 +287,9 @@ fn cmd_sql(args: &[String]) -> std::result::Result<(), ExitErr> {
             doc,
         });
     }
-    if let Some(out) = output {
-        let fmt = infer_format(&out, format.as_deref(), &["csv", "tsv", "json", "jsonl"], "csv");
-        validate_cli_dest(&out, &input_paths)?;
+    if let Some(out) = out_norm {
         export_sql(&sources, &sql, &fmt, &out)?;
     } else {
-        let fmt = format.unwrap_or_else(|| "csv".into()).to_ascii_lowercase();
         let stdout = io::stdout();
         let mut handle = stdout.lock();
         execute_sql_to_writer(&sources, &sql, &fmt, &mut handle)?;
@@ -237,11 +308,15 @@ fn cmd_diff(args: &[String]) -> std::result::Result<(), ExitErr> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
             "--key" => key = Some(next_arg(args, &mut i, "--key")?),
             "--case-sensitive" => case_sensitive = true,
             "--json" => as_json = true,
             "-o" | "--output" => output = Some(PathBuf::from(next_arg(args, &mut i, "-o")?)),
-            "--filter" => filter = next_arg(args, &mut i, "--filter")?,
+            "--filter" => filter = next_arg(args, &mut i, "--filter")?.to_ascii_lowercase(),
             a if a.starts_with('-') => {
                 return Err(ExitErr::Usage(format!("Opción desconocida en diff: {a}")));
             }
@@ -255,7 +330,13 @@ fn cmd_diff(args: &[String]) -> std::result::Result<(), ExitErr> {
         ));
     }
     if !matches!(filter.as_str(), "all" | "added" | "removed" | "modified") {
-        return Err(ExitErr::Usage("Valor no válido para --filter (all|added|removed|modified).".into()));
+        return Err(ExitErr::Usage(
+            "Valor no válido para --filter (all|added|removed|modified).".into(),
+        ));
+    }
+    let out_norm = output.as_deref().map(normalize_dest_path).transpose()?;
+    if let Some(ref out) = out_norm {
+        validate_cli_dest(out, &positional)?;
     }
     let a = open_ready(&positional[0], None)?;
     let b = open_ready(&positional[1], None)?;
@@ -264,8 +345,7 @@ fn cmd_diff(args: &[String]) -> std::result::Result<(), ExitErr> {
         case_sensitive,
     };
     let archive = a.diff_offline_with(&b, req, DiffRules::default())?;
-    if let Some(out) = output {
-        validate_cli_dest(&out, &positional)?;
+    if let Some(out) = out_norm {
         archive.export(&out, &filter, &a)?;
     }
     if as_json {
@@ -292,6 +372,10 @@ fn cmd_audit(args: &[String]) -> std::result::Result<(), ExitErr> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
             "--json" => as_json = true,
             "-o" | "--output" => output = Some(PathBuf::from(next_arg(args, &mut i, "-o")?)),
             "--format" | "-f" => format = Some(next_arg(args, &mut i, "--format")?),
@@ -312,14 +396,26 @@ fn cmd_audit(args: &[String]) -> std::result::Result<(), ExitErr> {
             "Uso: folio-cli audit <archivo> [--json] [-o <salida>] [--format csv|tsv|json]".into(),
         ));
     };
+    let out_norm = output.as_deref().map(normalize_dest_path).transpose()?;
+    let fmt = if out_norm.is_some() || format.is_some() {
+        Some(resolve_format(
+            out_norm.as_deref(),
+            format.as_deref(),
+            &["csv", "tsv", "json"],
+            "csv",
+        )?)
+    } else {
+        None
+    };
+    if let Some(ref out) = out_norm {
+        validate_cli_dest(out, std::slice::from_ref(&path))?;
+    }
     let doc = open_ready(&path, None)?;
     let req = AuditRequest { filtered: false };
-    if let Some(out) = output {
-        let fmt = infer_format(&out, format.as_deref(), &["csv", "tsv", "json"], "csv");
-        validate_cli_dest(&out, &[path])?;
-        export_audit(&doc, &req, &fmt, &out)?;
-    }
     let report = audit_document(&doc, &req)?;
+    if let Some(out) = out_norm {
+        export_audit_report(&report, fmt.as_deref().unwrap_or("csv"), &out)?;
+    }
     if as_json {
         println!(
             "{}",
@@ -342,6 +438,10 @@ fn cmd_recipe(args: &[String]) -> std::result::Result<(), ExitErr> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
             "-o" | "--output" => output = Some(PathBuf::from(next_arg(args, &mut i, "-o")?)),
             "--format" | "-f" => format = Some(next_arg(args, &mut i, "--format")?),
             "--bom" => bom = true,
@@ -357,14 +457,20 @@ fn cmd_recipe(args: &[String]) -> std::result::Result<(), ExitErr> {
             "Uso: folio-cli recipe <receta.json> <archivo> -o <salida> [--format csv|tsv|json|jsonl|xlsx] [--bom]".into(),
         ));
     }
-    let Some(out) = output else {
+    let Some(out_raw) = output else {
         return Err(ExitErr::Usage("recipe requiere -o <salida>.".into()));
     };
+    let out = normalize_dest_path(&out_raw)?;
+    let fmt = resolve_format(
+        Some(&out),
+        format.as_deref(),
+        &["csv", "tsv", "json", "jsonl", "xlsx"],
+        "csv",
+    )?;
     validate_cli_dest(&out, &positional)?;
     let recipe = load_recipe(&positional[0])?;
     let doc = open_ready(&positional[1], None)?;
     let res = doc.run_recipe(recipe)?;
-    let fmt = infer_format(&out, format.as_deref(), &["csv", "tsv", "json", "jsonl", "xlsx"], "csv");
     doc.save_with(
         &out,
         SaveOptions {
@@ -395,6 +501,10 @@ fn cmd_convert(args: &[String]) -> std::result::Result<(), ExitErr> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
             "-o" | "--output" => output = Some(PathBuf::from(next_arg(args, &mut i, "-o")?)),
             "--format" | "-f" => format = Some(next_arg(args, &mut i, "--format")?),
             "--bom" => bom = true,
@@ -416,12 +526,18 @@ fn cmd_convert(args: &[String]) -> std::result::Result<(), ExitErr> {
             "Uso: folio-cli convert <entrada> -o <salida> [--format csv|tsv|json|jsonl|xlsx] [--bom] [--sheet <hoja>]".into(),
         ));
     };
-    let Some(out) = output else {
+    let Some(out_raw) = output else {
         return Err(ExitErr::Usage("convert requiere -o <salida>.".into()));
     };
+    let out = normalize_dest_path(&out_raw)?;
+    let fmt = resolve_format(
+        Some(&out),
+        format.as_deref(),
+        &["csv", "tsv", "json", "jsonl", "xlsx"],
+        "csv",
+    )?;
     validate_cli_dest(&out, std::slice::from_ref(&input))?;
     let doc = open_ready(&input, sheet)?;
-    let fmt = infer_format(&out, format.as_deref(), &["csv", "tsv", "json", "jsonl", "xlsx"], "csv");
     let rows = doc.save_with(
         &out,
         SaveOptions {
@@ -442,27 +558,39 @@ fn cmd_split(args: &[String]) -> std::result::Result<(), ExitErr> {
     let mut parts: Option<u64> = None;
     let mut column_name: Option<String> = None;
     let mut prefix = String::new();
-    let mut format = "csv".to_owned();
+    let mut format: Option<String> = None;
     let mut overwrite = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
             "-d" | "--dir" => dir = Some(PathBuf::from(next_arg(args, &mut i, "-d")?)),
             "--rows" => {
                 let raw = next_arg(args, &mut i, "--rows")?;
-                rows = Some(raw.parse::<u64>().map_err(|_| {
+                let v = raw.parse::<u64>().map_err(|_| {
                     ExitErr::Usage(format!("Valor inválido para --rows: {raw}"))
-                })?);
+                })?;
+                if v == 0 {
+                    return Err(ExitErr::Usage("--rows debe ser mayor que 0.".into()));
+                }
+                rows = Some(v);
             }
             "--parts" => {
                 let raw = next_arg(args, &mut i, "--parts")?;
-                parts = Some(raw.parse::<u64>().map_err(|_| {
+                let v = raw.parse::<u64>().map_err(|_| {
                     ExitErr::Usage(format!("Valor inválido para --parts: {raw}"))
-                })?);
+                })?;
+                if v == 0 {
+                    return Err(ExitErr::Usage("--parts debe ser mayor que 0.".into()));
+                }
+                parts = Some(v);
             }
             "--column" => column_name = Some(next_arg(args, &mut i, "--column")?),
             "--prefix" => prefix = next_arg(args, &mut i, "--prefix")?,
-            "--format" | "-f" => format = next_arg(args, &mut i, "--format")?.to_ascii_lowercase(),
+            "--format" | "-f" => format = Some(next_arg(args, &mut i, "--format")?),
             "--overwrite" => overwrite = true,
             a if a.starts_with('-') => {
                 return Err(ExitErr::Usage(format!("Opción desconocida en split: {a}")));
@@ -481,17 +609,31 @@ fn cmd_split(args: &[String]) -> std::result::Result<(), ExitErr> {
             "Uso: folio-cli split <archivo> -d <carpeta> (--rows <N> | --parts <N> | --column <col>)".into(),
         ));
     };
-    let Some(dir) = dir else {
+    let Some(dir_raw) = dir else {
         return Err(ExitErr::Usage("split requiere -d <carpeta>.".into()));
     };
-    if dir.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(ExitErr::Runtime("La carpeta de destino no puede ser un enlace simbólico.".into()));
-    }
-    let modes = u8::from(rows.is_some()) + u8::from(parts.is_some()) + u8::from(column_name.is_some());
+    let modes =
+        u8::from(rows.is_some()) + u8::from(parts.is_some()) + u8::from(column_name.is_some());
     if modes != 1 {
         return Err(ExitErr::Usage(
             "Especifica exactamente uno de --rows, --parts o --column.".into(),
         ));
+    }
+    let fmt = resolve_format(None, format.as_deref(), &["csv", "tsv"], "csv")?;
+    let dir_clean = strip_trailing_seps(&dir_raw);
+    if dir_clean
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err(ExitErr::Runtime(
+            "La carpeta de destino no puede ser un enlace simbólico.".into(),
+        ));
+    }
+    if !dir_clean.is_dir() {
+        return Err(ExitErr::Runtime(format!(
+            "La carpeta de destino no existe: '{}'.",
+            dir_clean.display()
+        )));
     }
     let doc = open_ready(&input, None)?;
     let (mode, col_idx) = if rows.is_some() {
@@ -515,12 +657,12 @@ fn cmd_split(args: &[String]) -> std::result::Result<(), ExitErr> {
         filtered: false,
         include_header: true,
         prefix,
-        format,
+        format: fmt,
         bom: false,
         overwrite,
     };
     let inputs = [input];
-    let res = split_export(&doc, &req, &dir, |dest| validate_cli_dest(dest, &inputs))?;
+    let res = split_export(&doc, &req, &dir_clean, |dest| validate_cli_dest(dest, &inputs))?;
     println!(
         "{}",
         serde_json::to_string_pretty(&res).map_err(|e| ExitErr::Runtime(e.to_string()))?

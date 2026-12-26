@@ -235,25 +235,65 @@ impl Workspace {
             .values()
             .any(|d| d.status().changes > 0)
     }
+    pub fn shutdown(&self) {
+        let docs: Vec<Arc<Document>> = self.docs.lock().unwrap().drain().map(|(_, d)| d).collect();
+        for d in docs {
+            d.close();
+        }
+        self.report.lock().unwrap().take();
+    }
     fn validate_destination(&self, path: &Path) -> Result<()> {
-        if path.parent().is_none_or(|p| p.as_os_str().is_empty()) {
+        let clean: PathBuf = path.components().collect();
+        if clean.file_name().is_none() {
             return Err("Ruta de destino no válida.".into());
         }
-        if path
+        let parent = match clean.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        if parent
             .symlink_metadata()
             .is_ok_and(|m| m.file_type().is_symlink())
         {
-            return Err("El destino no puede ser un enlace simbólico.".into());
+            return Err("La carpeta de destino no puede ser un enlace simbólico.".into());
         }
-        if let Ok(p) = path.canonicalize() {
-            if self
-                .docs
-                .lock()
-                .unwrap()
-                .values()
-                .any(|d| d.path().and_then(|s| s.canonicalize().ok()).as_ref() == Some(&p))
-            {
-                return Err("Selecciona un destino distinto de los archivos abiertos.".into());
+        if let Ok(meta) = clean.symlink_metadata() {
+            if meta.file_type().is_symlink() {
+                return Err("El destino no puede ser un enlace simbólico.".into());
+            }
+            if meta.is_dir() {
+                return Err("El destino no puede ser una carpeta existente.".into());
+            }
+        }
+        // Snapshot open paths OUTSIDE the docs mutex so slow network canonicalize() can't block the workspace.
+        let open_paths: Vec<PathBuf> = self
+            .docs
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|d| d.path().map(Path::to_path_buf))
+            .collect();
+        let canon_dest = clean.canonicalize().ok();
+        #[cfg(unix)]
+        let dest_id = std::fs::metadata(&clean).ok().map(|m| {
+            use std::os::unix::fs::MetadataExt;
+            (m.dev(), m.ino())
+        });
+        for src in open_paths {
+            if let Some(ref cd) = canon_dest {
+                if src.canonicalize().ok().as_ref() == Some(cd) {
+                    return Err("Selecciona un destino distinto de los archivos abiertos.".into());
+                }
+            }
+            #[cfg(unix)]
+            if let Some(did) = dest_id {
+                if std::fs::metadata(&src).ok().map(|m| {
+                    use std::os::unix::fs::MetadataExt;
+                    (m.dev(), m.ino())
+                }) == Some(did)
+                {
+                    return Err("Selecciona un destino distinto de los archivos abiertos.".into());
+                }
             }
         }
         Ok(())
@@ -436,19 +476,19 @@ impl Workspace {
                 format,
                 replace,
             } => {
+                let canon_new = path.as_ref().and_then(|p| p.canonicalize().ok());
                 if replace.is_none() {
-                    if let Some(canon) = path.as_ref().and_then(|p| p.canonicalize().ok()) {
-                        let existing = self
+                    if let Some(ref canon) = canon_new {
+                        let open: Vec<(u32, Arc<Document>)> = self
                             .docs
                             .lock()
                             .unwrap()
                             .iter()
-                            .find(|(_, d)| {
-                                d.path().and_then(|s| s.canonicalize().ok()).as_ref()
-                                    == Some(&canon)
-                            })
-                            .map(|(&id, d)| (id, d.clone()));
-                        if let Some((id, d)) = existing {
+                            .map(|(&id, d)| (id, d.clone()))
+                            .collect();
+                        if let Some((id, d)) = open.into_iter().find(|(_, d)| {
+                            d.path().and_then(|s| s.canonicalize().ok()).as_ref() == Some(canon)
+                        }) {
                             return Ok(json!({"id": id, "info": d.info()}));
                         }
                     }
@@ -456,7 +496,21 @@ impl Workspace {
                 let d = Document::open(path, format)?;
                 let id = self.next.fetch_add(1, Relaxed) + 1;
                 let info = d.info();
-                self.docs.lock().unwrap().insert(id, d);
+                let mut guard = self.docs.lock().unwrap();
+                if replace.is_none() {
+                    if let Some(ref canon) = canon_new {
+                        if let Some((&existing_id, existing_doc)) = guard.iter().find(|(_, ed)| {
+                            ed.path().and_then(|s| s.canonicalize().ok()).as_ref() == Some(canon)
+                        }) {
+                            let existing_info = existing_doc.info();
+                            drop(guard);
+                            d.close();
+                            return Ok(json!({"id": existing_id, "info": existing_info}));
+                        }
+                    }
+                }
+                guard.insert(id, d);
+                drop(guard);
                 json!({"id":id,"info":info})
             }
             Action::Preview { path, format } => json!(Document::preview(path, format)?),

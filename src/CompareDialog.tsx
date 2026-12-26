@@ -470,7 +470,11 @@ export function CompareDialog({
                         key={filter + '-' + start}
                         onSubmit={(e) => {
                           e.preventDefault()
-                          const page = Number(new FormData(e.currentTarget).get('page'))
+                          const raw = Number(new FormData(e.currentTarget).get('page'))
+                          const totalPages = Math.floor(last / pageSize) + 1
+                          const page = Number.isFinite(raw)
+                            ? Math.min(totalPages, Math.max(1, Math.trunc(raw)))
+                            : 1
                           void go(filter, (page - 1) * pageSize)
                         }}
                       >
@@ -536,7 +540,7 @@ export function CompareDialog({
                                 b={otherDoc}
                                 row={row}
                                 result={result}
-                                onJump={onJump}
+                                onJump={busy ? undefined : onJump}
                               />
                             ))}
                           </tbody>

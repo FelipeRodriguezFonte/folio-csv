@@ -564,10 +564,16 @@ export function ConcatDialog({
   }
 
   function move(idx: number, delta: -1 | 1) {
+    const shown = orderedDocs
     const target = idx + delta
-    if (target < 0 || target >= order.length) return
+    if (target < 0 || target >= shown.length) return
+    const idA = shown[idx].id
+    const idB = shown[target].id
     const next = [...order]
-    ;[next[idx], next[target]] = [next[target], next[idx]]
+    const posA = next.indexOf(idA)
+    const posB = next.indexOf(idB)
+    if (posA < 0 || posB < 0) return
+    ;[next[posA], next[posB]] = [next[posB], next[posA]]
     setOrder(next)
     reset()
   }
@@ -598,6 +604,7 @@ export function ConcatDialog({
       setError(String(e))
     } finally {
       setBusy(null)
+      setCanceling(false)
     }
   }
 
@@ -942,10 +949,12 @@ export function SplitDialog({
   }
 
   function buildRequest(): SplitRequest {
+    const r = Math.max(0, Math.trunc(Number(rowsPerFile) || 0))
+    const p = Math.max(0, Math.trunc(Number(parts) || 0))
     return {
       mode,
-      rowsPerFile: mode === 'by_rows' ? Number(rowsPerFile) || 0 : null,
-      parts: mode === 'by_parts' ? Number(parts) || 0 : null,
+      rowsPerFile: mode === 'by_rows' ? r : null,
+      parts: mode === 'by_parts' ? p : null,
       column: mode === 'by_column' ? column : null,
       filtered: hasView && filtered,
       includeHeader,
@@ -970,6 +979,7 @@ export function SplitDialog({
       setError(String(e))
     } finally {
       setBusy(null)
+      setCanceling(false)
     }
   }
 

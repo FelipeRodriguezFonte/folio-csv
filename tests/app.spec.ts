@@ -1373,3 +1373,30 @@ test('consola SQL permite JOIN entre dos pestañas abiertas', async ({ page }) =
   await expect(dialog.locator('.grouptable tbody tr').first()).toContainText('VIP')
   await expect(dialog.locator('.grouptable tbody tr').first()).toContainText('Madrid')
 })
+
+test('consola SQL pagina resultados y receta permite escribir comas en deduplicar', async ({
+  page,
+}) => {
+  // SQL client pagination over 120 rows (page size 100 -> 100 then 20).
+  const rows = Array.from({ length: 120 }, (_, i) => `${i + 1};C${i % 3}`).join('\n')
+  await openTable(page, `Id;Grupo\n${rows}\n`)
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page.getByRole('button', { name: 'Consola SQL…' }).click()
+  const sqlDlg = page.getByRole('dialog')
+  await sqlDlg.getByLabel('Editor SQL').fill('SELECT * FROM separadores')
+  await sqlDlg.getByRole('button', { name: 'Ejecutar', exact: true }).click()
+  await expect(sqlDlg.locator('.grouptable tbody tr')).toHaveCount(100)
+  await sqlDlg.getByRole('button', { name: 'Siguiente', exact: true }).click()
+  await expect(sqlDlg.locator('.grouptable tbody tr')).toHaveCount(20)
+  await sqlDlg.getByRole('button', { name: 'Cerrar', exact: true }).last().click()
+
+  // Typing comma and space in RecipeDialog deduplicate input must not strip keystrokes.
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page.getByRole('button', { name: 'Automatización y recetas…' }).click()
+  const recDlg = page.getByRole('dialog')
+  await recDlg.getByLabel('Tipo de paso a añadir').selectOption('deduplicate')
+  await recDlg.getByRole('button', { name: 'Añadir paso' }).click()
+  const colsInput = recDlg.getByPlaceholder('Columnas clave separadas por coma')
+  await colsInput.fill('Id, Grupo')
+  await expect(colsInput).toHaveValue('Id, Grupo')
+})

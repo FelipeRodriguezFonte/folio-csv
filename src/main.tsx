@@ -188,7 +188,7 @@ function App() {
   const task = active ? tasks[active] : undefined
   const busy = !!task || !status?.ready || !!status.error
   const rules = doc?.query.groups.flatMap((g) => g.rules) ?? []
-  const hasView = !!doc && (hasFilters(doc.query) || !!doc.sort || doc.info.status.duplicatesOnly)
+  const hasView = !!doc && (hasFilters(doc.query) || getSorts(doc).length > 0 || doc.info.status.duplicatesOnly)
   const close = () => setModal(null)
   const error = (message: unknown) => notify({ message: String(message), error: true })
   const patch = (id: number, p: Partial<Doc> | ((d: Doc) => Partial<Doc>)) =>
@@ -215,6 +215,13 @@ function App() {
       else {
         setActive(undefined)
         setSearch('')
+        setPendingSearch(false)
+        setMenu(null)
+        setModal(null)
+        setPreviewPath(null)
+        setStructure(null)
+        setColumnStats(null)
+        setSelectionSummary(null)
       }
     }
     setDocs((a) => a.filter((d) => d.id !== id))
@@ -413,6 +420,7 @@ function App() {
   useEffect(() => {
     if (!watch) return
     let stale = false
+    let timer: ReturnType<typeof setTimeout> | undefined
     async function poll() {
       for (const id of watch.split(',').map(Number)) {
         try {
@@ -422,18 +430,18 @@ function App() {
           if (!d) continue
           if (s.width !== d.info.columns.length && s.ready) {
             const info = await request<Info>('info', { id })
-            if (!stale) patch(id, { info })
+            if (!stale) changedInfo(d, info)
           } else if (!d.info.status.ready || s.revision === d.info.status.revision) updateStatus(id, s)
         } catch {
           /* Closing an active tab also stops its status requests. */
         }
       }
+      if (!stale) timer = setTimeout(poll, 180)
     }
     void poll()
-    const t = setInterval(poll, 180)
     return () => {
       stale = true
-      clearInterval(t)
+      if (timer) clearTimeout(timer)
     }
   }, [watch])
   function startTask(id: number, label: string, total: number, queryStartedAt?: number) {
@@ -483,7 +491,8 @@ function App() {
     } catch (e) {
       if (job.current[id] === ticket) {
         if (!String(e).includes('cancelada')) error(e)
-        if (activeRef.current === id) setSearch(d.query.search)
+        const live = latest.current.find((item) => item.id === id)
+        if (activeRef.current === id && live) setSearch(live.query.search)
       }
     } finally {
       finishTask(id, ticket)
@@ -505,34 +514,38 @@ function App() {
     return () => clearTimeout(t)
   }, [search, active, pendingSearch, doc?.info.status.ready])
   function changedInfo(d: Doc, info: Info, op?: StructureAction) {
-    const changedSchema = keyFor(info) !== keyFor(d.info)
-    const prevSorts = getSorts(d)
+    const live = latest.current.find((item) => item.id === d.id) ?? d
+    const sameKeys =
+      live.info.columnKeys.length === info.columnKeys.length &&
+      live.info.columnKeys.every((k, i) => k === info.columnKeys[i])
+    const changedSchema = keyFor(info) !== keyFor(live.info) || !sameKeys
+    const prevSorts = getSorts(live)
     const nextSorts = getSorts(info)
     const reset =
-      (hasFilters(d.query) || prevSorts.length > 0) && !hasFilters(info.query) && nextSorts.length === 0
+      (hasFilters(live.query) || prevSorts.length > 0) && !hasFilters(info.query) && nextSorts.length === 0
     const next: Partial<Doc> = {
       info,
       query: info.query.mode ? info.query : { ...info.query, mode: 'all' },
       sort: nextSorts[0] ?? null,
       sorts: nextSorts,
-      timing: reset ? undefined : d.timing,
+      timing: reset ? undefined : live.timing,
     }
     if (changedSchema) {
       const ids = new Map(info.columnKeys.map((key, i) => [key, i]))
-      const map = (i: number) => ids.get(d.info.columnKeys[i]) ?? -1
-      next.hidden = d.hidden.map(map).filter((i) => i >= 0)
+      const map = (i: number) => ids.get(live.info.columnKeys[i]) ?? -1
+      next.hidden = live.hidden.map(map).filter((i) => i >= 0)
       if (next.hidden.length === info.columns.length) next.hidden = []
-      const mappedOrder = d.order.map(map).filter((i) => i >= 0)
-      next.order = d.order.length
+      const mappedOrder = live.order.map(map).filter((i) => i >= 0)
+      next.order = live.order.length
         ? [...mappedOrder, ...info.columns.map((_, i) => i).filter((i) => !mappedOrder.includes(i))]
         : []
-      next.frozen = Math.min(d.frozen, Math.max(0, info.columns.length - next.hidden.length - 1))
+      next.frozen = Math.min(live.frozen, Math.max(0, info.columns.length - next.hidden.length - 1))
       next.widths = Object.fromEntries(
-        Object.entries(d.widths)
+        Object.entries(live.widths)
           .map(([i, w]) => [map(Number(i)), w])
           .filter(([i]) => i >= 0),
       )
-      const migrated = d.views
+      const migrated = live.views
         .map((v) => {
           const vSorts = getSorts(v).map((s) => ({ ...s, column: map(s.column) }))
           return {
@@ -570,7 +583,7 @@ function App() {
     requestAnimationFrame(() => {
       if (activeRef.current !== d.id) return
       if (reset) grid.current?.go(0)
-      else if (op?.kind === 'add_row' && !hasFilters(info.query) && !info.sort)
+      else if (op?.kind === 'add_row' && !hasFilters(info.query) && getSorts(info).length === 0)
         grid.current?.reveal(op.at, undefined)
       else if (op?.kind === 'add_column') grid.current?.reveal(undefined, op.at)
       else if (op || changedSchema || info.status.total !== d.info.status.total)
@@ -604,7 +617,10 @@ function App() {
     if (op.kind === 'remove_column' || op.kind === 'remove_row') {
       const col = op.kind === 'remove_column'
       const reset =
-        col && (doc.query.search || doc.sort?.column === op.at || rules.some((r) => r.column === op.at))
+        col &&
+        (doc.query.search ||
+          getSorts(doc).some((s) => s.column === op.at) ||
+          rules.some((r) => r.column === op.at))
       ask({
         title: col ? '¿Eliminar columna?' : '¿Eliminar la fila ' + n(op.at + 1) + '?',
         body:
@@ -653,7 +669,10 @@ function App() {
               ...info.columns.map((_, i) => i).filter((i) => !doc.order.includes(i)),
             ]
           : info.columns.map((_, i) => i)
-      const columns = onlyVisible && hidden.length > 0 ? visualOrder.filter((i) => !hidden.includes(i)) : null
+      const columns =
+        onlyVisible && (hidden.length > 0 || doc.order.length > 0)
+          ? visualOrder.filter((i) => !hidden.includes(i))
+          : null
       const path = await invoke<string | null>('export', { id, name, filtered, bom, columns, format })
       if (path) {
         if ((!filtered || info.status.total === info.status.count) && !columns)
@@ -703,7 +722,7 @@ function App() {
     }
     if (!e.metaKey && !e.ctrlKey) return
     const k = e.key.toLowerCase(),
-      text = (e.target as Element)?.matches('input, textarea')
+      text = e.target instanceof Element && e.target.matches('input, textarea')
     if (k === 'o') {
       e.preventDefault()
       void pick(e.shiftKey)
@@ -714,17 +733,17 @@ function App() {
         searchRef.current?.focus()
         searchRef.current?.select()
       }
-    } else if (k === 'h' && doc && !busy) {
+    } else if (!text && k === 'h' && doc && !busy) {
       e.preventDefault()
       show('replace')
-    } else if (k === 'g' && doc && doc.info.status.count) {
+    } else if (!text && k === 'g' && doc && doc.info.status.count) {
       e.preventDefault()
       setJump('')
       show('goto')
     } else if (k === 's' && !busy) {
       e.preventDefault()
       show('save')
-    } else if (!text && (k === 'z' || k === 'y') && doc && !task) {
+    } else if (!text && (k === 'z' || k === 'y') && doc && !busy) {
       e.preventDefault()
       void change('history', { redo: e.shiftKey || k === 'y' })
     } else if (k === ',') {
@@ -1012,8 +1031,10 @@ function App() {
                   }}
                   onKeyDown={(e) => {
                     if (e.key === 'Escape') {
-                      setSearch('')
-                      setPendingSearch(true)
+                      if (search) {
+                        setSearch('')
+                        setPendingSearch(true)
+                      }
                       e.currentTarget.blur()
                     }
                   }}
@@ -1605,9 +1626,9 @@ function App() {
                 }
                 grid.current?.reveal(rowZeroBased)
               }}
-              onFilterEmpty={(column) => {
+              onFilterEmpty={(column, inActiveView) => {
                 close()
-                apply(restrictToValue(hasView ? doc.query : clean(), column, ''))
+                apply(restrictToValue(inActiveView ? doc.query : clean(), column, ''))
               }}
               close={close}
             />

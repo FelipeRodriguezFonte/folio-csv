@@ -465,15 +465,30 @@ fn run_join(
         );
 
     if use_hash {
-        let mut right_map: HashMap<String, (bool, u64, Vec<Vec<String>>)> = HashMap::new();
+        const HASH_BYTE_CAP: usize = 64 * 1024 * 1024;
+        let mut right_map: HashMap<String, (u64, u64, Vec<Vec<String>>)> = HashMap::new();
+        let mut map_bytes = 0usize;
+        let mut spilled = false;
         for i in 0..b.total {
             if i.is_multiple_of(2048) {
                 job.progress(i)?;
             }
             let row = b.read(i)?;
             let key = frame_key(row, &req.right_keys, req.case_sensitive, req.trim_keys);
+            if plan.kind != JoinKind::AntiLeft {
+                let row_bytes: usize = plan
+                    .right_cols
+                    .iter()
+                    .map(|&c| text(row, c).len() + 24)
+                    .sum();
+                map_bytes = map_bytes.saturating_add(key.len() + row_bytes + 48);
+                if map_bytes > HASH_BYTE_CAP {
+                    spilled = true;
+                    break;
+                }
+            }
             let entry = right_map.entry(key).or_default();
-            if entry.1 >= MAX_RIGHT_GROUP as u64 {
+            if plan.kind != JoinKind::AntiLeft && entry.1 >= MAX_RIGHT_GROUP as u64 {
                 return Err(format!(
                     "Una clave del segundo archivo supera el límite de {MAX_RIGHT_GROUP} filas repetidas."
                 ));
@@ -488,71 +503,209 @@ fn run_join(
                 );
             }
         }
-        let mut left_counts: HashMap<String, u64> = HashMap::new();
-        let mut m2m_seen: HashSet<String> = HashSet::new();
-        for i in 0..a.total {
-            if i.is_multiple_of(2048) {
-                job.progress(b.total + i)?;
-            }
-            let row = a.read(i)?;
-            let key = frame_key(row, &req.left_keys, req.case_sensitive, req.trim_keys);
-            if let Some((hit, right_count, matches)) = right_map.get_mut(&key) {
-                *hit = true;
-                if *right_count > 1 {
-                    let lc = left_counts.entry(key.clone()).or_insert(0);
-                    *lc += 1;
-                    if *lc == 2 && m2m_seen.insert(key) {
+        if !spilled {
+            let mut inner_ops = 0u64;
+            for i in 0..a.total {
+                if i.is_multiple_of(2048) {
+                    job.progress(b.total + i)?;
+                }
+                let row = a.read(i)?;
+                let key = frame_key(row, &req.left_keys, req.case_sensitive, req.trim_keys);
+                if let Some((left_hits, right_count, matches)) = right_map.get_mut(&key) {
+                    *left_hits += 1;
+                    if *left_hits == 2 && *right_count > 1 {
                         many_to_many_keys += 1;
                     }
-                }
-                if plan.kind == JoinKind::AntiLeft {
                     matched_rows += 1;
-                    continue;
-                }
-                matched_rows += 1;
-                for right_vals in matches.iter() {
-                    if preview_only && output_rows >= PREVIEW_COUNT_CAP {
-                        counts_estimated = true;
+                    if plan.kind == JoinKind::AntiLeft {
+                        continue;
+                    }
+                    for right_vals in matches.iter() {
+                        inner_ops += 1;
+                        if inner_ops.is_multiple_of(2048) {
+                            job.check()?;
+                        }
+                        if preview_only && output_rows >= PREVIEW_COUNT_CAP {
+                            counts_estimated = true;
+                            break;
+                        }
+                        output_rows += 1;
+                        if !preview_only || output_rows <= PREVIEW_ROWS as u64 {
+                            out_buf.clear();
+                            for c in 0..plan.left_width {
+                                out_buf.push(text(row, c).to_owned());
+                            }
+                            out_buf.extend(right_vals.iter().cloned());
+                            sink(&out_buf)?;
+                        }
+                    }
+                    if preview_only && counts_estimated {
                         break;
                     }
-                    output_rows += 1;
-                    if !preview_only || output_rows <= PREVIEW_ROWS as u64 {
-                        out_buf.clear();
-                        for c in 0..plan.left_width {
-                            out_buf.push(text(row, c).to_owned());
+                } else {
+                    unmatched_a += 1;
+                    if matches!(plan.kind, JoinKind::Left | JoinKind::AntiLeft) {
+                        if preview_only && output_rows >= PREVIEW_COUNT_CAP {
+                            counts_estimated = true;
+                            break;
                         }
-                        out_buf.extend(right_vals.iter().cloned());
-                        sink(&out_buf)?;
-                    }
-                }
-                if preview_only && counts_estimated {
-                    break;
-                }
-            } else {
-                unmatched_a += 1;
-                if matches!(plan.kind, JoinKind::Left | JoinKind::AntiLeft) {
-                    if preview_only && output_rows >= PREVIEW_COUNT_CAP {
-                        counts_estimated = true;
-                        break;
-                    }
-                    output_rows += 1;
-                    if !preview_only || output_rows <= PREVIEW_ROWS as u64 {
-                        out_buf.clear();
-                        for c in 0..plan.left_width {
-                            out_buf.push(text(row, c).to_owned());
+                        output_rows += 1;
+                        if !preview_only || output_rows <= PREVIEW_ROWS as u64 {
+                            out_buf.clear();
+                            for c in 0..plan.left_width {
+                                out_buf.push(text(row, c).to_owned());
+                            }
+                            out_buf.extend(empty_b.iter().cloned());
+                            sink(&out_buf)?;
                         }
-                        out_buf.extend(empty_b.iter().cloned());
-                        sink(&out_buf)?;
                     }
                 }
             }
-        }
-        if !counts_estimated {
-            unmatched_b = right_map
-                .values()
-                .filter(|(hit, _, _)| !*hit)
-                .map(|(_, count, _)| *count)
-                .sum();
+            if !counts_estimated {
+                unmatched_b = right_map
+                    .values()
+                    .filter(|(hits, _, _)| *hits == 0)
+                    .map(|(_, count, _)| *count)
+                    .sum();
+            }
+        } else {
+            drop(right_map);
+            let left_cols: Vec<usize> = (0..plan.left_width).collect();
+            let mut left = sorted_projected(a, &req.left_keys, &left_cols, req.case_sensitive, req.trim_keys, job, 0)?;
+            let right_proj: Vec<usize> = plan.right_cols.iter().chain(req.right_keys.iter()).copied().collect();
+            let mut right = sorted_projected(b, &req.right_keys, &right_proj, req.case_sensitive, req.trim_keys, job, a.total)?;
+            let mut processed = 0u64;
+            let mut next_check = 0u64;
+            let mut right_group: Vec<Vec<String>> = Vec::new();
+            let mut current_key = Vec::<u8>::new();
+            let mut inner_ops = 0u64;
+            while left.peek().is_some() || right.peek().is_some() {
+                if processed >= next_check {
+                    job.progress(a.total + b.total + processed)?;
+                    next_check = processed + 2048;
+                }
+                let cmp = match (left.peek(), right.peek()) {
+                    (Some(l), Some(r)) => l.get(0).cmp(&r.get(0)),
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                    (None, None) => break,
+                };
+                match cmp {
+                    Ordering::Less => {
+                        let l = left.peek().unwrap();
+                        unmatched_a += 1;
+                        if matches!(plan.kind, JoinKind::Left | JoinKind::Full | JoinKind::AntiLeft) {
+                            if preview_only && output_rows >= PREVIEW_COUNT_CAP {
+                                counts_estimated = true;
+                                break;
+                            }
+                            output_rows += 1;
+                            if !preview_only || output_rows <= PREVIEW_ROWS as u64 {
+                                out_buf.clear();
+                                for c in 0..plan.left_width {
+                                    out_buf.push(text(l, c + 1).to_owned());
+                                }
+                                out_buf.extend(empty_b.iter().cloned());
+                                sink(&out_buf)?;
+                            }
+                        }
+                        left.advance()?;
+                        processed += 1;
+                    }
+                    Ordering::Greater => {
+                        let r = right.peek().unwrap();
+                        unmatched_b += 1;
+                        if matches!(plan.kind, JoinKind::Right | JoinKind::Full) {
+                            if preview_only && output_rows >= PREVIEW_COUNT_CAP {
+                                counts_estimated = true;
+                                break;
+                            }
+                            output_rows += 1;
+                            if !preview_only || output_rows <= PREVIEW_ROWS as u64 {
+                                out_buf.clear();
+                                out_buf.extend(empty_a.iter().cloned());
+                                for (k_idx, &lk) in req.left_keys.iter().enumerate() {
+                                    if !plan.right_cols.contains(&req.right_keys[k_idx]) {
+                                        out_buf[lk] = text(r, 1 + plan.right_cols.len() + k_idx).to_owned();
+                                    }
+                                }
+                                for c in 0..plan.right_cols.len() {
+                                    out_buf.push(text(r, c + 1).to_owned());
+                                }
+                                sink(&out_buf)?;
+                            }
+                        }
+                        right.advance()?;
+                        processed += 1;
+                    }
+                    Ordering::Equal => {
+                        current_key.clear();
+                        current_key.extend_from_slice(left.peek().unwrap().get(0).unwrap_or_default());
+                        right_group.clear();
+                        let mut right_count = 0usize;
+                        while let Some(r) = right.peek() {
+                            inner_ops += 1;
+                            if inner_ops.is_multiple_of(2048) {
+                                job.check()?;
+                            }
+                            if r.get(0).unwrap_or_default() != current_key.as_slice() {
+                                break;
+                            }
+                            right_count += 1;
+                            if plan.kind != JoinKind::AntiLeft {
+                                if right_group.len() >= MAX_RIGHT_GROUP {
+                                    return Err(format!(
+                                        "Una clave del segundo archivo supera el límite de {MAX_RIGHT_GROUP} filas repetidas."
+                                    ));
+                                }
+                                right_group.push((0..plan.right_cols.len()).map(|c| text(r, c + 1).to_owned()).collect());
+                            }
+                            right.advance()?;
+                            processed += 1;
+                        }
+                        let mut left_in_key = 0u64;
+                        while let Some(l) = left.peek() {
+                            if l.get(0).unwrap_or_default() != current_key.as_slice() {
+                                break;
+                            }
+                            left_in_key += 1;
+                            matched_rows += 1;
+                            if plan.kind != JoinKind::AntiLeft {
+                                for right_vals in &right_group {
+                                    inner_ops += 1;
+                                    if inner_ops.is_multiple_of(2048) {
+                                        job.check()?;
+                                    }
+                                    if preview_only && output_rows >= PREVIEW_COUNT_CAP {
+                                        counts_estimated = true;
+                                        break;
+                                    }
+                                    output_rows += 1;
+                                    if !preview_only || output_rows <= PREVIEW_ROWS as u64 {
+                                        out_buf.clear();
+                                        for c in 0..plan.left_width {
+                                            out_buf.push(text(l, c + 1).to_owned());
+                                        }
+                                        out_buf.extend(right_vals.iter().cloned());
+                                        sink(&out_buf)?;
+                                    }
+                                }
+                                if preview_only && counts_estimated {
+                                    break;
+                                }
+                            }
+                            left.advance()?;
+                            processed += 1;
+                        }
+                        if left_in_key > 1 && right_count > 1 {
+                            many_to_many_keys += 1;
+                        }
+                        if preview_only && counts_estimated {
+                            break;
+                        }
+                    }
+                }
+            }
         }
     } else {
         let left_cols: Vec<usize> = (0..plan.left_width).collect();
@@ -632,7 +785,9 @@ fn run_join(
                             out_buf.clear();
                             out_buf.extend(empty_a.iter().cloned());
                             for (k_idx, &lk) in req.left_keys.iter().enumerate() {
-                                out_buf[lk] = text(r, 1 + plan.right_cols.len() + k_idx).to_owned();
+                                if !plan.right_cols.contains(&req.right_keys[k_idx]) {
+                                    out_buf[lk] = text(r, 1 + plan.right_cols.len() + k_idx).to_owned();
+                                }
                             }
                             for c in 0..plan.right_cols.len() {
                                 out_buf.push(text(r, c + 1).to_owned());
@@ -647,20 +802,29 @@ fn run_join(
                     current_key.clear();
                     current_key.extend_from_slice(left.peek().unwrap().get(0).unwrap_or_default());
                     right_group.clear();
+                    let mut right_count = 0usize;
+                    let mut inner_ops = 0u64;
                     while let Some(r) = right.peek() {
+                        inner_ops += 1;
+                        if inner_ops.is_multiple_of(2048) {
+                            job.check()?;
+                        }
                         if r.get(0).unwrap_or_default() != current_key.as_slice() {
                             break;
                         }
-                        if right_group.len() >= MAX_RIGHT_GROUP {
-                            return Err(format!(
-                                "Una clave del segundo archivo supera el límite de {MAX_RIGHT_GROUP} filas repetidas."
-                            ));
+                        right_count += 1;
+                        if plan.kind != JoinKind::AntiLeft {
+                            if right_group.len() >= MAX_RIGHT_GROUP {
+                                return Err(format!(
+                                    "Una clave del segundo archivo supera el límite de {MAX_RIGHT_GROUP} filas repetidas."
+                                ));
+                            }
+                            right_group.push(
+                                (0..plan.right_cols.len())
+                                    .map(|c| text(r, c + 1).to_owned())
+                                    .collect(),
+                            );
                         }
-                        right_group.push(
-                            (0..plan.right_cols.len())
-                                .map(|c| text(r, c + 1).to_owned())
-                                .collect(),
-                        );
                         right.advance()?;
                         processed += 1;
                     }
@@ -673,6 +837,10 @@ fn run_join(
                         matched_rows += 1;
                         if plan.kind != JoinKind::AntiLeft {
                             for right_vals in &right_group {
+                                inner_ops += 1;
+                                if inner_ops.is_multiple_of(2048) {
+                                    job.check()?;
+                                }
                                 if preview_only && output_rows >= PREVIEW_COUNT_CAP {
                                     counts_estimated = true;
                                     break;
@@ -694,7 +862,7 @@ fn run_join(
                         left.advance()?;
                         processed += 1;
                     }
-                    if left_in_key > 1 && right_group.len() > 1 {
+                    if left_in_key > 1 && right_count > 1 {
                         many_to_many_keys += 1;
                     }
                     if preview_only && counts_estimated {
@@ -1043,6 +1211,17 @@ fn run_concat(
     mut sink: impl FnMut(&[String]) -> Result<()>,
 ) -> Result<(u64, u64, u64)> {
     let owner = snaps[0].doc.clone();
+    let other_tokens: Vec<u64> = snaps[1..]
+        .iter()
+        .map(|s| s.doc.generation.load(Relaxed))
+        .collect();
+    let check_all = |tok: u64, snaps: &[Snapshot]| -> Result<()> {
+        owner.active(tok)?;
+        for (s, &ot) in snaps[1..].iter().zip(&other_tokens) {
+            s.doc.active(ot)?;
+        }
+        Ok(())
+    };
     let total_input_rows: u64 = snaps.iter().map(|s| s.total).sum();
     let mut seen: HashSet<String> = HashSet::new();
     let mut output_rows = 0u64;
@@ -1050,15 +1229,16 @@ fn run_concat(
     let mut processed = 0u64;
     let mut out_row = Vec::with_capacity(plan.columns.len());
 
-    for (idx, snap) in snaps.iter_mut().enumerate() {
+    for idx in 0..snaps.len() {
         let map = &plan.maps[idx];
         let src_label = &doc_names[idx];
-        for pos in 0..snap.total {
+        let snap_total = snaps[idx].total;
+        for pos in 0..snap_total {
             if processed.is_multiple_of(2048) {
-                owner.active(token)?;
+                check_all(token, snaps)?;
                 owner.work.store(processed, Relaxed);
             }
-            let raw = snap.read(pos)?;
+            let raw = snaps[idx].read(pos)?;
             out_row.clear();
             if plan.source_name.is_some() {
                 out_row.push(src_label.clone());
@@ -1254,8 +1434,10 @@ fn is_windows_reserved(stem: &str) -> bool {
 }
 
 /// Single-pass filename segment sanitizer safe across macOS, Linux, and Windows.
+/// Caps output to at most 120 UTF-8 bytes on a char boundary to avoid ENAMETOOLONG.
 pub fn sanitize_filename_segment(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(64));
+    const MAX_BYTES: usize = 120;
+    let mut out = String::with_capacity(raw.len().min(MAX_BYTES));
     for (count, ch) in raw.chars().enumerate() {
         if count >= 64 {
             break;
@@ -1264,6 +1446,9 @@ pub fn sanitize_filename_segment(raw: &str) -> String {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0'..='\x1f' | '\x7f' => '_',
             _ => ch,
         };
+        if out.len() + safe.len_utf8() > MAX_BYTES {
+            break;
+        }
         out.push(safe);
     }
     let trimmed = out.trim_matches(|c: char| c == ' ' || c == '.');
@@ -1455,6 +1640,12 @@ impl WriterPool {
     }
 
     fn writer_mut(&mut self, idx: usize) -> Result<&mut csv::Writer<File>> {
+        if let Some(pos) = self.order.iter().position(|&x| x == idx) {
+            if pos + 1 != self.order.len() {
+                self.order.remove(pos);
+                self.order.push_back(idx);
+            }
+        }
         if !self.open.contains_key(&idx) {
             self.evict_if_full()?;
             let file = OpenOptions::new()
@@ -1474,6 +1665,10 @@ impl WriterPool {
     fn flush_all(&mut self) -> Result<()> {
         for (_, mut w) in self.open.drain() {
             w.flush().map_err(err)?;
+            w.into_inner()
+                .map_err(|e| err(e.error()))?
+                .sync_all()
+                .map_err(err)?;
         }
         self.order.clear();
         Ok(())
@@ -1552,9 +1747,17 @@ pub fn split_export(
     dir: &Path,
     validate_dest: impl Fn(&Path) -> Result<()>,
 ) -> Result<SplitResult> {
-    if !dir.is_dir() {
+    let dir_clean: PathBuf = dir.components().collect();
+    if dir_clean
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err("La carpeta de destino no puede ser un enlace simbólico.".into());
+    }
+    if !dir_clean.is_dir() {
         return Err("La carpeta de destino no existe o no es un directorio.".into());
     }
+    let dir = dir_clean.as_path();
     let token = doc.start();
     let mut snap = Snapshot::open(doc, req.filtered)?;
     let delimiter = validate_split_request(&snap, req)?;
@@ -1654,12 +1857,12 @@ pub fn split_export(
                     doc.work.store(pos, Relaxed);
                 }
                 let raw = snap.read(pos)?;
-                let value = text(raw, col).to_owned();
+                let value = text(raw, col);
                 row_buf.clear();
                 for c in 0..width {
                     row_buf.push(text(raw, c).to_owned());
                 }
-                let idx = if let Some(&idx) = groups.get(&value) {
+                let idx = if let Some(&idx) = groups.get(value) {
                     idx
                 } else {
                     if entries.len() >= MAX_COLUMN_SPLIT_FILES {
@@ -1667,10 +1870,11 @@ pub fn split_export(
                             "La columna seleccionada supera el límite de {MAX_COLUMN_SPLIT_FILES} valores distintos."
                         ));
                     }
-                    let seg = sanitize_filename_segment(&value);
+                    let owned = value.to_owned();
+                    let seg = sanitize_filename_segment(&owned);
                     let name = allocate_unique_name(&mut used, &prefix, &seg, ext);
                     let idx = pool.create(&name)?;
-                    groups.insert(value, idx);
+                    groups.insert(owned, idx);
                     entries.push((name, 0));
                     idx
                 };
@@ -1690,6 +1894,11 @@ pub fn split_export(
     for (idx, (name, _)) in entries.iter().enumerate() {
         let dest = dir.join(name);
         validate_dest(&dest)?;
+        if dest.is_dir() {
+            return Err(format!(
+                "Existe una carpeta llamada «{name}» en el destino."
+            ));
+        }
         if !req.overwrite && dest.exists() {
             return Err(format!(
                 "Ya existe «{name}» en la carpeta de destino. Activa «Sobrescribir» o elige otra carpeta."

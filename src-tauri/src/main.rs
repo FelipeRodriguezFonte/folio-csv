@@ -262,7 +262,10 @@ async fn save_recipe_file(
     let default_name = if recipe.name.trim().is_empty() {
         "Receta.json".to_owned()
     } else {
-        format!("{}.json", recipe.name.trim().replace(['/', '\\'], "_"))
+        format!(
+            "{}.json",
+            folio_csv::engine::sanitize_filename_segment(recipe.name.trim())
+        )
     };
     let dest = rfd::AsyncFileDialog::new()
         .set_title("Exportar receta")
@@ -409,7 +412,8 @@ async fn export_sql(
     .map_err(|e| e.to_string())?
 }
 #[tauri::command]
-fn quit(app: tauri::AppHandle) {
+fn quit(app: tauri::AppHandle, state: State<'_, Arc<Workspace>>) {
+    state.shutdown();
     app.exit(0);
 }
 fn main() {
@@ -449,7 +453,7 @@ fn main() {
             ws.pending
                 .lock()
                 .unwrap()
-                .extend(urls.iter().filter_map(|u| u.to_file_path().ok()));
+                .extend(urls.iter().filter_map(|u| u.to_file_path().ok()).filter(|p| p.is_file()));
             let _ = app.emit("open-files", ());
         }
         RunEvent::ExitRequested {

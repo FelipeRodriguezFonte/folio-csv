@@ -829,8 +829,13 @@ export const persisted = <T>(key: string, fallback: T): T => {
     return fallback
   }
 }
-export const persist = (key: string, value: unknown) =>
-  localStorage.setItem('folio:' + key, JSON.stringify(value))
+export const persist = (key: string, value: unknown) => {
+  try {
+    localStorage.setItem('folio:' + key, JSON.stringify(value))
+  } catch {
+    // Ignore storage quota or private-mode restrictions cleanly.
+  }
+}
 export const keyFor = (info: Info) =>
   'views:' + (info.path ?? 'demo') + ':' + JSON.stringify(info.columns.map((c) => c.name))
 export const defaultFormat: Format = { separator: null, encoding: null, noHeader: false }
