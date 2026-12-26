@@ -1,9 +1,11 @@
 use crate::{
     engine::{
-        concat_export, concat_preview, join_export, join_preview, split_export, split_preview,
+        audit_document, concat_export, concat_preview, export_audit, export_validation,
+        join_export, join_preview, split_export, split_preview, validate_data, AuditRequest,
         ConcatRequest, ConcatResult, DiffArchive, DiffRequest, DiffRules, Document,
         DuplicateRequest, Format, GroupRequest, JoinRequest, JoinResult, ReplaceRequest, Result,
-        SaveOptions, Sort, SplitRequest, SplitResult, Structure, TransformRequest, DIFF_PAGE_SIZE,
+        SaveOptions, Sort, SplitRequest, SplitResult, Structure, TransformRequest,
+        ValidationRequest, DIFF_PAGE_SIZE,
     },
     filter::Query,
 };
@@ -151,6 +153,14 @@ pub enum Action {
         id: u32,
         options: SplitRequest,
     },
+    Audit {
+        id: u32,
+        options: AuditRequest,
+    },
+    ValidateData {
+        id: u32,
+        options: ValidationRequest,
+    },
     Query {
         id: u32,
         query: Query,
@@ -275,6 +285,28 @@ impl Workspace {
     ) -> Result<SplitResult> {
         let doc = self.get(id)?;
         split_export(&doc, &options, dir, |dest| self.validate_destination(dest))
+    }
+    pub fn export_audit(
+        &self,
+        id: u32,
+        options: AuditRequest,
+        format: &str,
+        path: &Path,
+    ) -> Result<u64> {
+        self.validate_destination(path)?;
+        let doc = self.get(id)?;
+        export_audit(&doc, &options, format, path)
+    }
+    pub fn export_validation(
+        &self,
+        id: u32,
+        options: ValidationRequest,
+        format: &str,
+        path: &Path,
+    ) -> Result<u64> {
+        self.validate_destination(path)?;
+        let doc = self.get(id)?;
+        export_validation(&doc, &options, format, path)
     }
     fn run_disk_diff(
         &self,
@@ -446,6 +478,14 @@ impl Workspace {
             Action::SplitPreview { id, options } => {
                 let doc = self.get(id)?;
                 json!(split_preview(&doc, &options)?)
+            }
+            Action::Audit { id, options } => {
+                let doc = self.get(id)?;
+                json!(audit_document(&doc, &options)?)
+            }
+            Action::ValidateData { id, options } => {
+                let doc = self.get(id)?;
+                json!(validate_data(&doc, &options)?)
             }
             Action::Query {
                 id,

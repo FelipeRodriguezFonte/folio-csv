@@ -1,0 +1,309 @@
+use folio_csv::{
+    engine::{parse_allowed_list, AuditRequest, Format, ValidationRequest, ValidationRule},
+    filter::Query,
+    workspace::{Action, Workspace},
+};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+fn open_doc(ws: &Workspace, dir: &Path, name: &str, content: &str) -> u32 {
+    let path = dir.join(name);
+    std::fs::write(&path, content).unwrap();
+    let res = ws
+        .dispatch(Action::Open {
+            path: Some(path),
+            format: Format {
+                separator: Some(",".into()),
+                ..Default::default()
+            },
+            replace: None,
+        })
+        .unwrap();
+    let id = res["id"].as_u64().unwrap() as u32;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let st = ws.dispatch(Action::Status { id }).unwrap();
+        if st["ready"].as_bool().unwrap() {
+            assert!(st["error"].is_null(), "error: {}", st["error"]);
+            return id;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn audit_profiles_types_anomalies_outliers_and_pending_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::default();
+    let mut csv = String::from("id,code,email,url,uuid,flag,date,amount,city,empty\n");
+    for i in 1..=12 {
+        let amt = if i == 12 { "10000" } else { "10,5" };
+        let city = if i % 2 == 0 { "Madrid" } else { "madrid" };
+        let email = if i == 3 {
+            "not-an-email"
+        } else {
+            "user@example.com"
+        };
+        let code = if i == 4 {
+            " 08001 "
+        } else if i == 5 {
+            "08001\u{200B}"
+        } else {
+            "08001"
+        };
+        let flag = if i % 2 == 0 { "true" } else { "no" };
+        let dt = if i % 2 == 0 {
+            "2026-01-15"
+        } else {
+            "15/01/2026"
+        };
+        csv.push_str(&format!(
+            "{i},\"{code}\",{email},https://folio.app/x,550e8400-e29b-41d4-a716-446655440000,{flag},{dt},\"{amt}\",{city},\n"
+        ));
+    }
+    // Completely empty row.
+    csv.push_str(",,,,,,,,,\n");
+    let id = open_doc(&ws, dir.path(), "audit.csv", &csv);
+    // Unsaved edit turns an amount into a non-numeric string.
+    ws.dispatch(Action::Edit {
+        id,
+        row: 0,
+        column: 7,
+        value: "oops".into(),
+    })
+    .unwrap();
+
+    let report = ws
+        .dispatch(Action::Audit {
+            id,
+            options: AuditRequest { filtered: false },
+        })
+        .unwrap();
+    assert_eq!(report["totalRows"], 13);
+    assert_eq!(report["emptyRows"], 1);
+    assert!(report["healthScore"].as_u64().unwrap() < 100);
+
+    let cols = report["columns"].as_array().unwrap();
+    assert_eq!(cols[0]["inferredType"], "integer");
+    assert_eq!(cols[1]["inferredType"], "text"); // Leading zero codes stay text.
+    assert_eq!(cols[1]["whitespaceIssues"], 1);
+    assert_eq!(cols[1]["controlCharIssues"], 1);
+    assert_eq!(cols[2]["inferredType"], "email");
+    assert_eq!(cols[2]["mixedTypeIssues"], 1);
+    assert_eq!(cols[3]["inferredType"], "url");
+    assert_eq!(cols[4]["inferredType"], "uuid");
+    assert_eq!(cols[5]["inferredType"], "boolean");
+    assert_eq!(cols[6]["inferredType"], "date");
+    assert_eq!(cols[7]["inferredType"], "number");
+    assert_eq!(cols[7]["mixedTypeIssues"], 1);
+    assert_eq!(cols[7]["outlierCount"], 1);
+    assert_eq!(cols[8]["inconsistentCaseGroups"], 1);
+    assert_eq!(cols[9]["inferredType"], "empty");
+
+    // Filtered audit sees only the edited row.
+    ws.dispatch(Action::Query {
+        id,
+        query: Query {
+            search: "oops".into(),
+            case_sensitive: false,
+            groups: vec![],
+            mode: "all".into(),
+        },
+        sort: None,
+        sorts: vec![],
+    })
+    .unwrap();
+    let f_report = ws
+        .dispatch(Action::Audit {
+            id,
+            options: AuditRequest { filtered: true },
+        })
+        .unwrap();
+    assert_eq!(f_report["totalRows"], 1);
+    assert_eq!(f_report["filtered"], true);
+}
+
+#[test]
+fn validation_rules_single_pass_list_and_full_export_beyond_500_cap() {
+    assert_eq!(
+        parse_allowed_list(r"A\|B | C\\D | E"),
+        vec!["A|B", r"C\D", "E"]
+    );
+    // Double-escape must NOT double-decode: `\\|` is literal `\` followed by delimiter.
+    assert_eq!(parse_allowed_list(r"foo\\|bar"), vec![r"foo\", "bar"]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::default();
+    let id = open_doc(
+        &ws,
+        dir.path(),
+        "rules.csv",
+        "id,email,price,date,tag,status\n1,a@b.co,10,2026-02-01,🚀,A|B\n2,bad,999,2026-05-01,abcd,NO\n1,,5,2026-01-01,ok,A|B\n",
+    );
+
+    let rules = vec![
+        ValidationRule {
+            column: 0,
+            kind: "unique".into(),
+            ..Default::default()
+        },
+        ValidationRule {
+            column: 1,
+            kind: "not_empty".into(),
+            ..Default::default()
+        },
+        ValidationRule {
+            column: 1,
+            kind: "type".into(),
+            param: "email".into(),
+            ..Default::default()
+        },
+        ValidationRule {
+            column: 2,
+            kind: "range".into(),
+            param: "1".into(),
+            param2: "100".into(),
+            ..Default::default()
+        },
+        ValidationRule {
+            column: 3,
+            kind: "range".into(),
+            param: "2026-01-15".into(),
+            param2: "2026-03-01".into(),
+            ..Default::default()
+        },
+        ValidationRule {
+            column: 4,
+            kind: "length".into(),
+            param: "1".into(),
+            param2: "2".into(),
+            ..Default::default()
+        },
+        ValidationRule {
+            column: 5,
+            kind: "allowed_values".into(),
+            param: r"A\|B|OK".into(),
+            case_sensitive: false,
+            ..Default::default()
+        },
+        ValidationRule {
+            column: 5,
+            kind: "regex".into(),
+            param: r"^(A\|B|OK)$".into(),
+            ..Default::default()
+        },
+    ];
+    let res = ws
+        .dispatch(Action::ValidateData {
+            id,
+            options: ValidationRequest {
+                filtered: false,
+                rules: rules.clone(),
+            },
+        })
+        .unwrap();
+    assert_eq!(res["totalRows"], 3);
+    assert_eq!(res["validRows"], 1);
+    assert_eq!(res["invalidRows"], 2);
+    assert_eq!(res["totalViolations"], 9);
+
+    // Invalid rules fail cleanly before scanning.
+    for bad in [
+        ValidationRule {
+            column: 99,
+            kind: "not_empty".into(),
+            ..Default::default()
+        },
+        ValidationRule {
+            column: 2,
+            kind: "range".into(),
+            param: "100".into(),
+            param2: "1".into(),
+            ..Default::default()
+        },
+        ValidationRule {
+            column: 2,
+            kind: "regex".into(),
+            param: "[unclosed".into(),
+            ..Default::default()
+        },
+    ] {
+        assert!(ws
+            .dispatch(Action::ValidateData {
+                id,
+                options: ValidationRequest {
+                    filtered: false,
+                    rules: vec![bad],
+                },
+            })
+            .is_err());
+    }
+
+    // Samples cap at 500 in preview, while export writes ALL 550 violations.
+    let big = "v\n".to_owned() + &"\"\"\n".repeat(550);
+    let big_id = open_doc(&ws, dir.path(), "big_val.csv", &big);
+    let req = ValidationRequest {
+        filtered: false,
+        rules: vec![ValidationRule {
+            column: 0,
+            kind: "not_empty".into(),
+            ..Default::default()
+        }],
+    };
+    let big_res = ws
+        .dispatch(Action::ValidateData {
+            id: big_id,
+            options: req.clone(),
+        })
+        .unwrap();
+    assert_eq!(big_res["totalViolations"], 550);
+    assert_eq!(big_res["samples"].as_array().unwrap().len(), 500);
+    assert_eq!(big_res["samplesCapped"], true);
+
+    let json_out = dir.path().join("violations.json");
+    assert_eq!(
+        ws.export_validation(big_id, req.clone(), "json", &json_out)
+            .unwrap(),
+        550
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&json_out).unwrap()).unwrap();
+    assert_eq!(parsed.as_array().unwrap().len(), 550);
+
+    let csv_out = dir.path().join("violations.csv");
+    assert_eq!(
+        ws.export_validation(big_id, req.clone(), "csv", &csv_out)
+            .unwrap(),
+        550
+    );
+    let audit_out = dir.path().join("audit.json");
+    assert_eq!(
+        ws.export_audit(id, AuditRequest { filtered: false }, "json", &audit_out)
+            .unwrap(),
+        6
+    );
+
+    // Reject overwriting an open file and symlinks.
+    assert!(ws
+        .export_audit(
+            id,
+            AuditRequest { filtered: false },
+            "csv",
+            &dir.path().join("rules.csv")
+        )
+        .is_err());
+
+    #[cfg(unix)]
+    {
+        let victim = dir.path().join("victim.json");
+        std::fs::write(&victim, "KEEP").unwrap();
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(ws
+            .export_audit(id, AuditRequest { filtered: false }, "json", &link)
+            .is_err());
+        assert!(ws.export_validation(big_id, req, "json", &link).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "KEEP");
+    }
+}

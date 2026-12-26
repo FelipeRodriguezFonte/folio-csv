@@ -2550,6 +2550,73 @@ select.mode {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.audittabs {
+  display: flex;
+  gap: 6px;
+}
+.healthcard.good b {
+  color: #087f69;
+}
+.healthcard.warn b {
+  color: #b45309;
+}
+.healthcard.bad b {
+  color: #dc2626;
+}
+.pkbadge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 5px;
+  font-size: 10px;
+  font-weight: 700;
+  border-radius: 4px;
+  background: var(--brand);
+  color: #fff;
+}
+.auditactions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.auditsamples td {
+  background: var(--header);
+  padding: 8px 10px;
+}
+.auditsamplerow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 2px 0;
+  font-size: 12px;
+}
+.auditsamplerow code {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 1px 5px;
+  overflow-wrap: anywhere;
+}
+.ruleeditor {
+  display: grid;
+  gap: 6px;
+  max-height: 190px;
+  overflow: auto;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--bg);
+}
+.rulerow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.rulerow select,
+.rulerow input:not([type='checkbox']) {
+  min-width: 90px;
+  flex: 1;
+}
 @media (max-width: 690px) {
   .readoptions.joinoptions {
     grid-template-columns: minmax(0, 1fr);

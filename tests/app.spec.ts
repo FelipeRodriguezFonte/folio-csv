@@ -71,6 +71,14 @@ test.beforeEach(async ({ page }, testInfo) => {
               result: { filesCreated: 2, totalRows: 4, files: [], listTruncated: false },
             }
           }
+          if (method === 'export_audit') {
+            ;(window as any).__auditSave = args
+            return { path: 'Auditoria_Calidad.csv', count: 3 }
+          }
+          if (method === 'export_validation') {
+            ;(window as any).__validationSave = args
+            return { path: 'Incidencias_Validacion.json', count: 1 }
+          }
           const result = await (window as any).engine(args.request)
           if (result.error) throw new Error(result.error)
           return result.data
@@ -1130,4 +1138,39 @@ test('dividir archivo previsualiza por columna y por filas antes de guardar', as
     'by_rows',
   )
   await expect(dialog).toContainText('/tmp/salida')
+})
+
+test('auditoría de calidad perfila anomalías, salta a la fila y exporta', async ({ page }) => {
+  await openTable(page, 'Id;Email;Nota\n1;ok@ejemplo.com;bien\n2;malo;" con espacio "\n3;;\n')
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page.getByRole('button', { name: 'Auditoría y calidad…' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('button', { name: 'Analizar calidad' }).click()
+  await expect(dialog.locator('.healthcard')).toContainText('/ 100')
+  await expect(dialog.locator('.audittable')).toContainText('1 espacios')
+  await dialog.getByRole('button', { name: 'Exportar CSV' }).click()
+  await expect.poll(() => page.evaluate(() => (window as any).__auditSave?.format)).toBe('csv')
+  await expect(dialog).toContainText('Auditoria_Calidad.csv')
+  await dialog.getByRole('button', { name: 'Ejemplos' }).first().click()
+  await dialog.getByRole('button', { name: 'Fila 2' }).first().click()
+  await expect(dialog).toHaveCount(0)
+  await expect(page.locator('.tr').nth(1).locator('[aria-selected="true"]')).toBeVisible()
+})
+
+test('reglas de validación detectan incidencias, guardan perfil y exportan', async ({ page }) => {
+  await openTable(page, 'Estado;Importe\nOK;10\nBAD;20\n;30\n')
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page.getByRole('button', { name: 'Auditoría y calidad…' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('tab', { name: 'Reglas de validación' }).click()
+  await dialog.getByLabel('Regla 1', { exact: true }).selectOption('allowed_values')
+  await dialog.getByLabel('Valores regla 1').fill('OK|PENDIENTE')
+  await dialog.getByLabel('Nombre del perfil').fill('Control estado')
+  await dialog.getByRole('button', { name: 'Guardar perfil' }).click()
+  await expect(dialog).toContainText('Perfil guardado')
+  await dialog.getByRole('button', { name: 'Validar datos' }).click()
+  await expect(dialog.locator('.statcard').nth(1)).toContainText('1')
+  await dialog.getByRole('button', { name: 'Exportar incidencias JSON' }).click()
+  await expect.poll(() => page.evaluate(() => (window as any).__validationSave?.format)).toBe('json')
+  await expect(dialog).toContainText('Incidencias_Validacion.json')
 })

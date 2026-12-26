@@ -1,5 +1,6 @@
 use crate::filter::{self, Query};
 mod analytics;
+mod audit;
 mod combine;
 mod delimited;
 mod diff;
@@ -13,6 +14,11 @@ mod stats;
 mod structure;
 pub use analytics::{
     DuplicateRequest, DuplicateResult, GroupRequest, GroupResult, GroupRow, TransformRequest,
+};
+pub use audit::{
+    audit_document, export_audit, export_validation, parse_allowed_list, validate_data,
+    AnomalySample, AuditReport, AuditRequest, ColumnAudit, RuleSummary, ValidationReport,
+    ValidationRequest, ValidationRule, ViolationSample,
 };
 pub use combine::{
     concat_export, concat_preview, join_export, join_preview, sanitize_filename_segment,

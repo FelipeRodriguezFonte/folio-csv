@@ -150,7 +150,17 @@ fn workspace_exports_all_tsv_cells_protects_sources_and_releases_reports() {
                 replace: None,
             })
             .unwrap();
-        value["id"].as_u64().unwrap() as u32
+        let id = value["id"].as_u64().unwrap() as u32;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let st = ws.dispatch(Action::Status { id }).unwrap();
+            if st["ready"].as_bool().unwrap() {
+                assert!(st["error"].is_null(), "error: {}", st["error"]);
+                return id;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
     };
     let a = open("a.csv", &("id,x,y\n".to_owned() + &"1,a,b\n".repeat(604)));
     let b = open(

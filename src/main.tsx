@@ -1,5 +1,6 @@
 import { CompareDialog } from './CompareDialog'
 import { ConcatDialog, JoinDialog, SplitDialog } from './CombineDialogs'
+import { AuditDialog } from './AuditDialog'
 import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { invoke, isTauri } from '@tauri-apps/api/core'
@@ -48,6 +49,7 @@ import {
   GitMerge,
   Combine,
   Scissors,
+  ShieldCheck,
   Clock,
 } from 'lucide-react'
 import {
@@ -115,6 +117,7 @@ type Modal =
   | 'join'
   | 'concat'
   | 'split'
+  | 'audit'
   | 'settings'
   | 'shortcuts'
   | 'save'
@@ -1101,6 +1104,11 @@ function App() {
                       <Scissors />
                       Dividir archivo…
                     </button>
+                    <hr />
+                    <button onClick={() => show('audit')}>
+                      <ShieldCheck />
+                      Auditoría y calidad…
+                    </button>
                   </div>
                 )}
               </div>
@@ -1541,6 +1549,36 @@ function App() {
                   pendingJump.current = { id: target.id, row: rowZeroBased }
                   switchTo(target)
                 }
+              }}
+              close={close}
+            />
+          )}
+          {modal === 'audit' && (
+            <AuditDialog
+              doc={doc}
+              hasView={hasView}
+              onJump={(docId, rowZeroBased) => {
+                const target = latest.current.find((d) => d.id === docId)
+                close()
+                if (!target) return
+                const filtered =
+                  hasFilters(target.query) ||
+                  getSorts(target).length > 0 ||
+                  target.info.status.duplicatesOnly
+                if (filtered) {
+                  notify({
+                    message:
+                      'Quita los filtros o la ordenación para ir a la fila exacta #' +
+                      n(rowZeroBased + 1) +
+                      '.',
+                  })
+                  return
+                }
+                grid.current?.reveal(rowZeroBased)
+              }}
+              onFilterEmpty={(column) => {
+                close()
+                apply(restrictToValue(hasView ? doc.query : clean(), column, ''))
               }}
               close={close}
             />

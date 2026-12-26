@@ -1,7 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use folio_csv::{
-    engine::{ConcatRequest, JoinRequest, Result, SaveOptions, SplitRequest},
+    engine::{
+        AuditRequest, ConcatRequest, JoinRequest, Result, SaveOptions, SplitRequest,
+        ValidationRequest,
+    },
     workspace::{Action, Workspace},
 };
 use std::{path::PathBuf, sync::Arc};
@@ -191,6 +194,66 @@ async fn export_split(
     .map_err(|e| e.to_string())?
 }
 #[tauri::command]
+async fn export_audit(
+    id: u32,
+    options: AuditRequest,
+    format: String,
+    state: State<'_, Arc<Workspace>>,
+) -> Result<Option<serde_json::Value>> {
+    let ws = state.inner().clone();
+    let ext = match format.as_str() {
+        "json" => "json",
+        "tsv" => "tsv",
+        _ => "csv",
+    };
+    let dest = rfd::AsyncFileDialog::new()
+        .set_title("Exportar informe de calidad")
+        .set_file_name(format!("Auditoria_Calidad.{ext}"))
+        .add_filter(ext.to_uppercase(), &[ext])
+        .save_file()
+        .await;
+    let Some(file) = dest else {
+        return Ok(None);
+    };
+    let path = file.path().to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let count = ws.export_audit(id, options, &format, &path)?;
+        Ok(Some(serde_json::json!({ "path": path, "count": count })))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+async fn export_validation(
+    id: u32,
+    options: ValidationRequest,
+    format: String,
+    state: State<'_, Arc<Workspace>>,
+) -> Result<Option<serde_json::Value>> {
+    let ws = state.inner().clone();
+    let ext = match format.as_str() {
+        "json" => "json",
+        "tsv" => "tsv",
+        _ => "csv",
+    };
+    let dest = rfd::AsyncFileDialog::new()
+        .set_title("Exportar incidencias de validación")
+        .set_file_name(format!("Incidencias_Validacion.{ext}"))
+        .add_filter(ext.to_uppercase(), &[ext])
+        .save_file()
+        .await;
+    let Some(file) = dest else {
+        return Ok(None);
+    };
+    let path = file.path().to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let count = ws.export_validation(id, options, &format, &path)?;
+        Ok(Some(serde_json::json!({ "path": path, "count": count })))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
 fn quit(app: tauri::AppHandle) {
     app.exit(0);
 }
@@ -213,6 +276,8 @@ fn main() {
             export_join,
             export_concat,
             export_split,
+            export_audit,
+            export_validation,
             quit
         ])
         .build(tauri::generate_context!())

@@ -239,6 +239,79 @@ export type SplitPreview = {
   listTruncated: boolean
 }
 export type SplitResult = SplitPreview
+export type AuditRequest = { filtered: boolean }
+export type AnomalySample = { row: number; logicalRow: number; kind: string; value: string }
+export type ColumnAudit = {
+  column: number
+  name: string
+  inferredType: string
+  nonEmpty: number
+  empty: number
+  emptyPct: number
+  unique: number
+  uniqueCapped: boolean
+  isUniqueKey: boolean
+  minLen: number
+  maxLen: number
+  whitespaceIssues: number
+  controlCharIssues: number
+  mixedTypeIssues: number
+  inconsistentCaseGroups: number
+  outlierCount: number
+  sampleIssueRows: AnomalySample[]
+}
+export type AuditReport = {
+  totalRows: number
+  totalColumns: number
+  filtered: boolean
+  healthScore: number
+  emptyRows: number
+  totalIssues: number
+  columns: ColumnAudit[]
+}
+export type ValidationRuleKind =
+  | 'not_empty'
+  | 'unique'
+  | 'type'
+  | 'range'
+  | 'length'
+  | 'regex'
+  | 'allowed_values'
+export type ValidationRule = {
+  column: number
+  kind: ValidationRuleKind
+  param: string
+  param2: string
+  caseSensitive: boolean
+}
+export type ValidationRequest = { filtered: boolean; rules: ValidationRule[] }
+export type RuleSummary = {
+  ruleIndex: number
+  column: number
+  columnName: string
+  kind: string
+  label: string
+  violations: number
+  uniqueCapped: boolean
+}
+export type ViolationSample = {
+  row: number
+  logicalRow: number
+  column: number
+  columnName: string
+  ruleLabel: string
+  value: string
+}
+export type ValidationReport = {
+  totalRows: number
+  validRows: number
+  invalidRows: number
+  totalViolations: number
+  filtered: boolean
+  perRule: RuleSummary[]
+  samples: ViolationSample[]
+  samplesCapped: boolean
+}
 
 function parseExportNumber(raw: string): number | null {
   const s = raw.trim()
