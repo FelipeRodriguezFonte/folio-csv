@@ -8,6 +8,7 @@ mod formats;
 mod formula;
 mod indexing;
 mod json;
+mod pivot;
 mod preview;
 mod query;
 mod recipe;
@@ -37,6 +38,10 @@ use delimited::{DataReader, Delimiter, Encoding, RecordWriter, SAMPLE_BYTES};
 use encoding_rs::WINDOWS_1252;
 use json::JsonKind;
 pub use preview::Preview;
+pub use pivot::{
+    chart_data, export_pivot, export_svg, pivot_table, ChartData, ChartPoint, ChartRequest,
+    PivotRequest, PivotResult, PivotRow,
+};
 pub use recipe::{
     load_recipe, run_recipe_batch, save_recipe, BatchFileReport, BatchOptions, BatchRunResult,
     Recipe, RecipeRunResult, RecipeStep, StepReport, RECIPE_VERSION,

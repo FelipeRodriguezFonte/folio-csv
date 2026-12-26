@@ -3,6 +3,7 @@ import { ConcatDialog, JoinDialog, SplitDialog } from './CombineDialogs'
 import { AuditDialog } from './AuditDialog'
 import { FormulaDialog } from './FormulaDialog'
 import { RecipeDialog } from './RecipeDialog'
+import { PivotChartDialog } from './PivotChartDialog'
 import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { invoke, isTauri } from '@tauri-apps/api/core'
@@ -54,6 +55,7 @@ import {
   ShieldCheck,
   Calculator,
   Workflow,
+  BarChart3,
   Clock,
 } from 'lucide-react'
 import {
@@ -124,6 +126,7 @@ type Modal =
   | 'audit'
   | 'formula'
   | 'recipe'
+  | 'pivot'
   | 'settings'
   | 'shortcuts'
   | 'save'
@@ -1123,6 +1126,10 @@ function App() {
                       <Workflow />
                       Automatización y recetas…
                     </button>
+                    <button onClick={() => show('pivot')}>
+                      <BarChart3 />
+                      Tablas dinámicas y gráficos…
+                    </button>
                   </div>
                 )}
               </div>
@@ -1633,6 +1640,17 @@ function App() {
               onApplied={(info, message) => {
                 changedInfo(doc, info)
                 notify({ message })
+              }}
+              close={close}
+            />
+          )}
+          {modal === 'pivot' && (
+            <PivotChartDialog
+              doc={doc}
+              hasView={hasView}
+              onFilterCategory={(col, val, filteredScope) => {
+                close()
+                apply(restrictToValue(filteredScope ? doc.query : clean(), col, val))
               }}
               close={close}
             />

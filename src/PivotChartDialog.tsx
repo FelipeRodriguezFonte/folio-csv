@@ -1,0 +1,875 @@
+import { useRef, useState } from 'react'
+import { invoke } from '@tauri-apps/api/core'
+import { AlertTriangle, BarChart3 } from 'lucide-react'
+import { Dialog } from './controls'
+import {
+  type ChartData,
+  type ChartKind,
+  type Doc,
+  type PivotAgg,
+  type PivotRequest,
+  type PivotResult,
+  type PivotSort,
+  n,
+  request,
+  tsvLine,
+} from './model'
+
+type Tab = 'pivot' | 'chart'
+
+const aggLabels: Record<PivotAgg, string> = {
+  count: 'Recuento',
+  count_non_empty: 'No vacíos',
+  sum: 'Suma',
+  avg: 'Promedio',
+  min: 'Mínimo',
+  max: 'Máximo',
+}
+
+const palette = [
+  '#087f69',
+  '#3b82f6',
+  '#f59e0b',
+  '#ef4444',
+  '#8b5cf6',
+  '#06b6d4',
+  '#ec4899',
+  '#84cc16',
+  '#f97316',
+  '#64748b',
+]
+
+function fmtNum(v: number | null): string {
+  if (v === null || !Number.isFinite(v)) return '—'
+  return v.toLocaleString('es-ES', { maximumFractionDigits: 2 })
+}
+
+function shortLabel(s: string, max = 14): string {
+  return s.length > max ? s.slice(0, max - 1) + '…' : s
+}
+
+function ChartSvg({
+  data,
+  svgRef,
+  onSelectCategory,
+}: {
+  data: ChartData
+  svgRef: React.RefObject<SVGSVGElement | null>
+  onSelectCategory?: (label: string) => void
+}) {
+  const w = 720
+  const h = 320
+  const padL = 62
+  const padR = 24
+  const padT = 24
+  const padB = 64
+  const innerW = w - padL - padR
+  const innerH = h - padT - padB
+
+  if (!data.series.length) {
+    return <div className="hint">Sin datos para mostrar.</div>
+  }
+
+  if (data.kind === 'pie') {
+    const total = data.series.reduce((acc, p) => acc + Math.max(0, p.value), 0) || 1
+    const cx = 190
+    const cy = 160
+    const r = 115
+    let angle = -Math.PI / 2
+    const slices = data.series.map((pt, i) => {
+      const frac = Math.max(0, pt.value) / total
+      const start = angle
+      const end = angle + frac * Math.PI * 2
+      angle = end
+      const large = frac > 0.5 ? 1 : 0
+      const x1 = cx + r * Math.cos(start)
+      const y1 = cy + r * Math.sin(start)
+      const x2 = cx + r * Math.cos(end)
+      const y2 = cy + r * Math.sin(end)
+      const d =
+        frac >= 0.9999
+          ? `M ${cx} ${cy - r} A ${r} ${r} 0 1 1 ${cx - 0.01} ${cy - r} Z`
+          : `M ${cx} ${cy} L ${x1} ${y1} A ${r} ${r} 0 ${large} 1 ${x2} ${y2} Z`
+      return { pt, frac, d, color: palette[i % palette.length] }
+    })
+    return (
+      <div className="chartwrap">
+        <svg
+          ref={svgRef}
+          className="chartsvg"
+          xmlns="http://www.w3.org/2000/svg"
+          viewBox={`0 0 ${w} ${h}`}
+          role="img"
+          aria-label={`Gráfico de sectores de ${data.xLabel}`}
+        >
+          <rect x="0" y="0" width={w} height={h} fill="#ffffff" />
+          {slices.map(({ pt, frac, d, color }, i) => (
+            <path
+              key={i}
+              d={d}
+              fill={color}
+              stroke="#ffffff"
+              strokeWidth="1.5"
+              style={{ cursor: onSelectCategory && pt.label !== 'Otros' ? 'pointer' : 'default' }}
+              onClick={() => {
+                if (onSelectCategory && pt.label !== 'Otros') onSelectCategory(pt.label)
+              }}
+            >
+              <title>{`${pt.label || '∅'}: ${fmtNum(pt.value)} (${(frac * 100).toFixed(1)}%)`}</title>
+            </path>
+          ))}
+          {slices.slice(0, 11).map(({ pt, frac, color }, i) => (
+            <g key={i} transform={`translate(345, ${32 + i * 24})`}>
+              <rect width="12" height="12" rx="2" fill={color} />
+              <text x="18" y="10" fontSize="12" fill="#1e293b" fontFamily="sans-serif">
+                {`${shortLabel(pt.label || '∅', 26)} — ${fmtNum(pt.value)} (${(frac * 100).toFixed(1)}%)`}
+              </text>
+            </g>
+          ))}
+        </svg>
+      </div>
+    )
+  }
+
+  if (data.kind === 'scatter') {
+    const xs = data.series.map((p) => p.x ?? 0)
+    const ys = data.series.map((p) => p.y ?? 0)
+    const minX = Math.min(...xs)
+    const maxX = Math.max(...xs)
+    const minY = Math.min(...ys)
+    const maxY = Math.max(...ys)
+    const spanX = maxX - minX || 1
+    const spanY = maxY - minY || 1
+    const sx = (v: number) => padL + ((v - minX) / spanX) * innerW
+    const sy = (v: number) => padT + innerH - ((v - minY) / spanY) * innerH
+    return (
+      <div className="chartwrap">
+        <svg
+          ref={svgRef}
+          className="chartsvg"
+          xmlns="http://www.w3.org/2000/svg"
+          viewBox={`0 0 ${w} ${h}`}
+          role="img"
+          aria-label={`Gráfico de dispersión ${data.xLabel} vs ${data.yLabel}`}
+        >
+          <rect x="0" y="0" width={w} height={h} fill="#ffffff" />
+          <line x1={padL} y1={padT} x2={padL} y2={padT + innerH} stroke="#94a3b8" />
+          <line x1={padL} y1={padT + innerH} x2={padL + innerW} y2={padT + innerH} stroke="#94a3b8" />
+          {data.series.map((p, i) => (
+            <circle key={i} cx={sx(p.x ?? 0)} cy={sy(p.y ?? 0)} r="3.5" fill="#087f69" fillOpacity="0.72">
+              <title>{`${data.xLabel}: ${p.x}, ${data.yLabel}: ${p.y}`}</title>
+            </circle>
+          ))}
+          <text x={padL - 8} y={padT + 6} fontSize="11" fill="#475569" textAnchor="end" fontFamily="sans-serif">
+            {fmtNum(maxY)}
+          </text>
+          <text x={padL - 8} y={padT + innerH} fontSize="11" fill="#475569" textAnchor="end" fontFamily="sans-serif">
+            {fmtNum(minY)}
+          </text>
+          <text x={padL} y={padT + innerH + 18} fontSize="11" fill="#475569" fontFamily="sans-serif">
+            {fmtNum(minX)}
+          </text>
+          <text x={padL + innerW} y={padT + innerH + 18} fontSize="11" fill="#475569" textAnchor="end" fontFamily="sans-serif">
+            {fmtNum(maxX)}
+          </text>
+          <text x={padL + innerW / 2} y={h - 14} fontSize="12" fill="#1e293b" textAnchor="middle" fontFamily="sans-serif">
+            {data.xLabel}
+          </text>
+        </svg>
+      </div>
+    )
+  }
+
+  // bar / histogram / line
+  const vals = data.series.map((p) => p.value)
+  const minV = Math.min(0, ...vals)
+  const maxV = Math.max(0, ...vals)
+  const spanV = maxV - minV || 1
+  const yOf = (v: number) => padT + innerH - ((v - minV) / spanV) * innerH
+  const zeroY = yOf(0)
+  const stepX = innerW / data.series.length
+
+  return (
+    <div className="chartwrap">
+      <svg
+        ref={svgRef}
+        className="chartsvg"
+        xmlns="http://www.w3.org/2000/svg"
+        viewBox={`0 0 ${w} ${h}`}
+        role="img"
+        aria-label={`Gráfico de ${data.xLabel}`}
+      >
+        <rect x="0" y="0" width={w} height={h} fill="#ffffff" />
+        {[0, 0.25, 0.5, 0.75, 1].map((t) => {
+          const val = minV + t * spanV
+          const y = yOf(val)
+          return (
+            <g key={t}>
+              <line x1={padL} y1={y} x2={padL + innerW} y2={y} stroke="#e2e8f0" />
+              <text x={padL - 8} y={y + 4} fontSize="11" fill="#475569" textAnchor="end" fontFamily="sans-serif">
+                {fmtNum(val)}
+              </text>
+            </g>
+          )
+        })}
+        <line x1={padL} y1={zeroY} x2={padL + innerW} y2={zeroY} stroke="#64748b" />
+        {data.kind === 'line' ? (
+          <>
+            <polyline
+              fill="none"
+              stroke="#087f69"
+              strokeWidth="2.2"
+              points={data.series
+                .map((p, i) => `${padL + stepX * (i + 0.5)},${yOf(p.value)}`)
+                .join(' ')}
+            />
+            {data.series.map((p, i) => (
+              <circle
+                key={i}
+                cx={padL + stepX * (i + 0.5)}
+                cy={yOf(p.value)}
+                r="3.5"
+                fill="#087f69"
+              >
+                <title>{`${p.label || '∅'}: ${fmtNum(p.value)}`}</title>
+              </circle>
+            ))}
+          </>
+        ) : (
+          data.series.map((p, i) => {
+            const barW = Math.max(4, stepX * 0.72)
+            const x = padL + stepX * i + (stepX - barW) / 2
+            const yTop = Math.min(yOf(p.value), zeroY)
+            const barH = Math.max(1, Math.abs(zeroY - yOf(p.value)))
+            return (
+              <rect
+                key={i}
+                x={x}
+                y={yTop}
+                width={barW}
+                height={barH}
+                rx="2"
+                fill={p.value >= 0 ? '#087f69' : '#dc2626'}
+                style={{ cursor: onSelectCategory && data.kind === 'bar' ? 'pointer' : 'default' }}
+                onClick={() => {
+                  if (onSelectCategory && data.kind === 'bar') onSelectCategory(p.label)
+                }}
+              >
+                <title>{`${p.label || '∅'}: ${fmtNum(p.value)}`}</title>
+              </rect>
+            )
+          })
+        )}
+        {data.series.map((p, i) => {
+          if (data.series.length > 16 && i % Math.ceil(data.series.length / 12) !== 0) return null
+          const cx = padL + stepX * (i + 0.5)
+          return (
+            <text
+              key={i}
+              x={cx}
+              y={padT + innerH + 16}
+              fontSize="10"
+              fill="#475569"
+              textAnchor="end"
+              transform={`rotate(-32 ${cx} ${padT + innerH + 16})`}
+              fontFamily="sans-serif"
+            >
+              {shortLabel(p.label || '∅', 14)}
+            </text>
+          )
+        })}
+      </svg>
+    </div>
+  )
+}
+
+export function PivotChartDialog({
+  doc,
+  hasView,
+  onFilterCategory,
+  close,
+}: {
+  doc: Doc
+  hasView: boolean
+  onFilterCategory: (column: number, value: string, filteredScope: boolean) => void
+  close: () => void
+}) {
+  const [tab, setTab] = useState<Tab>('pivot')
+  const [filtered, setFiltered] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [message, setMessage] = useState('')
+  const [copied, setCopied] = useState(false)
+
+  // Pivot state
+  const [rowCol, setRowCol] = useState(0)
+  const [colCol, setColCol] = useState<string>('')
+  const [valCol, setValCol] = useState<string>(() => {
+    const numIdx = doc.info.columns.findIndex((c) => c.kind === 'number')
+    return numIdx >= 0 ? String(numIdx) : '0'
+  })
+  const [agg, setAgg] = useState<PivotAgg>('count')
+  const [sortBy, setSortBy] = useState<PivotSort>('value_desc')
+  const [topRows, setTopRows] = useState('50')
+  const [topCols, setTopCols] = useState('15')
+  const [pivot, setPivot] = useState<PivotResult | null>(null)
+
+  // Chart state
+  const [chartKind, setChartKind] = useState<ChartKind>('bar')
+  const [xCol, setXCol] = useState(0)
+  const [yCol, setYCol] = useState<string>(() => {
+    const numIdx = doc.info.columns.findIndex((c) => c.kind === 'number')
+    return numIdx >= 0 ? String(numIdx) : '0'
+  })
+  const [chartAgg, setChartAgg] = useState<PivotAgg>('count')
+  const [maxItems, setMaxItems] = useState('12')
+  const [chart, setChart] = useState<ChartData | null>(null)
+  const svgRef = useRef<SVGSVGElement>(null)
+
+  const needsValue = (a: PivotAgg) => a !== 'count'
+
+  function buildPivotReq(): PivotRequest {
+    return {
+      rowColumn: rowCol,
+      colColumn: colCol === '' ? null : Number(colCol),
+      valueColumn: needsValue(agg) ? Number(valCol) : null,
+      agg,
+      filtered: hasView && filtered,
+      topRows: Number(topRows) || 50,
+      topCols: Number(topCols) || 15,
+      sortBy,
+    }
+  }
+
+  async function computePivot() {
+    if (busy) return
+    setError('')
+    setMessage('')
+    setPivot(null)
+    setBusy(true)
+    try {
+      const res = await request<PivotResult>('pivot', { id: doc.id, options: buildPivotReq() })
+      setPivot(res)
+    } catch (e) {
+      setError(String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function exportPivotCsv() {
+    if (busy || !pivot) return
+    setError('')
+    setMessage('')
+    setBusy(true)
+    try {
+      const res = await invoke<{ path: string; count: number } | null>('export_pivot', {
+        id: doc.id,
+        options: buildPivotReq(),
+        format: 'csv',
+      })
+      if (res) setMessage(`Tabla dinámica exportada a ${res.path} (${n(res.count)} filas).`)
+    } catch (e) {
+      setError(String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function copyPivotTsv() {
+    if (!pivot) return
+    const head = [pivot.rowHeader, ...pivot.colKeys, 'Total']
+    const lines = [tsvLine(head)]
+    for (const r of pivot.rows) {
+      lines.push(
+        tsvLine([
+          r.label,
+          ...r.cells.map((c) => (c === null ? '' : String(c))),
+          r.total === null ? '' : String(r.total),
+        ]),
+      )
+    }
+    lines.push(
+      tsvLine([
+        'Total',
+        ...pivot.colTotals.map((c) => (c === null ? '' : String(c))),
+        pivot.grandTotal === null ? '' : String(pivot.grandTotal),
+      ]),
+    )
+    try {
+      await navigator.clipboard.writeText(lines.join('\n'))
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1800)
+    } catch (e) {
+      setError(String(e))
+    }
+  }
+
+  async function computeChart() {
+    if (busy) return
+    setError('')
+    setMessage('')
+    setChart(null)
+    setBusy(true)
+    try {
+      const needY =
+        chartKind === 'scatter' ||
+        (chartKind !== 'histogram' && chartAgg !== 'count')
+      const res = await request<ChartData>('chart', {
+        id: doc.id,
+        options: {
+          kind: chartKind,
+          xColumn: xCol,
+          yColumn: needY ? Number(yCol) : null,
+          agg: chartAgg,
+          filtered: hasView && filtered,
+          maxItems: Number(maxItems) || 0,
+        },
+      })
+      setChart(res)
+    } catch (e) {
+      setError(String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function saveSvg() {
+    if (busy || !svgRef.current || !chart) return
+    setError('')
+    setMessage('')
+    setBusy(true)
+    try {
+      const markup = new XMLSerializer().serializeToString(svgRef.current)
+      const path = await invoke<string | null>('export_chart_svg', {
+        svg: markup,
+        name: `Grafico_${chart.kind}.svg`,
+      })
+      if (path) setMessage('Gráfico exportado a ' + path)
+    } catch (e) {
+      setError(String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Dialog
+      wide
+      title={'Tablas dinámicas y gráficos — «' + doc.info.name + '»'}
+      icon={<BarChart3 />}
+      close={close}
+    >
+      <div className="modalcontent formstack diffbody">
+        <div className="audittabs" role="tablist" aria-label="Tablas dinámicas y gráficos">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'pivot'}
+            className={'btn' + (tab === 'pivot' ? ' on' : '')}
+            disabled={busy}
+            onClick={() => {
+              setTab('pivot')
+              setError('')
+              setMessage('')
+            }}
+          >
+            Tabla dinámica
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'chart'}
+            className={'btn' + (tab === 'chart' ? ' on' : '')}
+            disabled={busy}
+            onClick={() => {
+              setTab('chart')
+              setError('')
+              setMessage('')
+            }}
+          >
+            Gráficos
+          </button>
+        </div>
+
+        {hasView && (
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={filtered}
+              disabled={busy}
+              onChange={(e) => {
+                setFiltered(e.target.checked)
+                setPivot(null)
+                setChart(null)
+              }}
+            />
+            Solo vista actual ({n(doc.info.status.count)} filas)
+          </label>
+        )}
+
+        {tab === 'pivot' ? (
+          <>
+            <div className="readoptions joinoptions">
+              <label>
+                Filas
+                <select
+                  aria-label="Columna de filas"
+                  disabled={busy}
+                  value={rowCol}
+                  onChange={(e) => setRowCol(Number(e.target.value))}
+                >
+                  {doc.info.columns.map((c, i) => (
+                    <option key={i} value={i}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Columnas
+                <select
+                  aria-label="Columna de columnas"
+                  disabled={busy}
+                  value={colCol}
+                  onChange={(e) => setColCol(e.target.value)}
+                >
+                  <option value="">Ninguna (1D)</option>
+                  {doc.info.columns.map((c, i) => (
+                    <option key={i} value={i}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Agregación
+                <select
+                  aria-label="Agregación"
+                  disabled={busy}
+                  value={agg}
+                  onChange={(e) => setAgg(e.target.value as PivotAgg)}
+                >
+                  {(Object.keys(aggLabels) as PivotAgg[]).map((k) => (
+                    <option key={k} value={k}>
+                      {aggLabels[k]}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {needsValue(agg) && (
+                <label>
+                  Valores
+                  <select
+                    aria-label="Columna de valores"
+                    disabled={busy}
+                    value={valCol}
+                    onChange={(e) => setValCol(e.target.value)}
+                  >
+                    {doc.info.columns.map((c, i) => (
+                      <option key={i} value={i}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              <label>
+                Ordenar filas
+                <select
+                  aria-label="Ordenar filas"
+                  disabled={busy}
+                  value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value as PivotSort)}
+                >
+                  <option value="value_desc">Total descendente</option>
+                  <option value="value_asc">Total ascendente</option>
+                  <option value="label_asc">Etiqueta A–Z</option>
+                  <option value="label_desc">Etiqueta Z–A</option>
+                </select>
+              </label>
+              <div className="readoptions joinoptions">
+                <label>
+                  Máx. filas
+                  <input
+                    aria-label="Máx. filas"
+                    type="number"
+                    min={1}
+                    max={500}
+                    value={topRows}
+                    onChange={(e) => setTopRows(e.target.value)}
+                  />
+                </label>
+                <label>
+                  Máx. col.
+                  <input
+                    aria-label="Máx. columnas"
+                    type="number"
+                    min={1}
+                    max={50}
+                    value={topCols}
+                    onChange={(e) => setTopCols(e.target.value)}
+                  />
+                </label>
+              </div>
+            </div>
+            <div className="replacechecks diffactions">
+              <button
+                type="button"
+                className="btn primary"
+                disabled={busy}
+                onClick={() => void computePivot()}
+              >
+                {busy ? 'Calculando…' : 'Calcular tabla'}
+              </button>
+              {pivot && (
+                <>
+                  <button type="button" className="btn" onClick={() => void copyPivotTsv()}>
+                    {copied ? 'Copiado' : 'Copiar TSV'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={busy}
+                    onClick={() => void exportPivotCsv()}
+                  >
+                    Exportar CSV
+                  </button>
+                </>
+              )}
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="readoptions joinoptions">
+              <label>
+                Tipo de gráfico
+                <select
+                  aria-label="Tipo de gráfico"
+                  disabled={busy}
+                  value={chartKind}
+                  onChange={(e) => {
+                    setChartKind(e.target.value as ChartKind)
+                    setChart(null)
+                  }}
+                >
+                  <option value="bar">Barras</option>
+                  <option value="line">Líneas</option>
+                  <option value="pie">Sectores</option>
+                  <option value="histogram">Histograma</option>
+                  <option value="scatter">Dispersión (X vs Y)</option>
+                </select>
+              </label>
+              <label>
+                {chartKind === 'histogram' ? 'Columna numérica' : 'Eje X / Categoría'}
+                <select
+                  aria-label="Eje X"
+                  disabled={busy}
+                  value={xCol}
+                  onChange={(e) => setXCol(Number(e.target.value))}
+                >
+                  {doc.info.columns.map((c, i) => (
+                    <option key={i} value={i}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {chartKind !== 'histogram' && chartKind !== 'scatter' && (
+                <label>
+                  Agregación
+                  <select
+                    aria-label="Agregación del gráfico"
+                    disabled={busy}
+                    value={chartAgg}
+                    onChange={(e) => setChartAgg(e.target.value as PivotAgg)}
+                  >
+                    {(Object.keys(aggLabels) as PivotAgg[]).map((k) => (
+                      <option key={k} value={k}>
+                        {aggLabels[k]}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              {(chartKind === 'scatter' ||
+                (chartKind !== 'histogram' && chartAgg !== 'count')) && (
+                <label>
+                  Eje Y / Valor
+                  <select
+                    aria-label="Eje Y"
+                    disabled={busy}
+                    value={yCol}
+                    onChange={(e) => setYCol(e.target.value)}
+                  >
+                    {doc.info.columns.map((c, i) => (
+                      <option key={i} value={i}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              <label>
+                {chartKind === 'histogram'
+                  ? 'Intervalos'
+                  : chartKind === 'scatter'
+                    ? 'Máx. puntos'
+                    : 'Máx. categorías'}
+                <input
+                  aria-label="Máx. elementos"
+                  type="number"
+                  min={2}
+                  max={2000}
+                  value={maxItems}
+                  onChange={(e) => setMaxItems(e.target.value)}
+                />
+              </label>
+            </div>
+            <div className="replacechecks diffactions">
+              <button
+                type="button"
+                className="btn primary"
+                disabled={busy}
+                onClick={() => void computeChart()}
+              >
+                {busy ? 'Generando…' : 'Generar gráfico'}
+              </button>
+              {chart && (
+                <button type="button" className="btn" disabled={busy} onClick={() => void saveSvg()}>
+                  Exportar SVG…
+                </button>
+              )}
+            </div>
+          </>
+        )}
+
+        {error && (
+          <div role="alert" className="validation">
+            {error}
+          </div>
+        )}
+        {message && (
+          <div role="status" className="replacepreview">
+            {message}
+          </div>
+        )}
+
+        {tab === 'pivot' && pivot && (
+          <>
+            {(pivot.omittedRows > 0 ||
+              pivot.omittedCols > 0 ||
+              pivot.rowsCapped ||
+              pivot.colsCapped) && (
+              <div className="readwarning" role="status">
+                <AlertTriangle />
+                {pivot.omittedRows > 0 && `Se omiten ${n(pivot.omittedRows)} filas. `}
+                {pivot.omittedCols > 0 &&
+                  `${n(pivot.omittedCols)} columnas agrupadas en «Otros». `}
+                {pivot.rowsCapped && 'Se alcanzó el límite de 100.000 claves de fila. '}
+                {pivot.colsCapped && 'Se alcanzó el límite de 2.000 claves de columna.'}
+              </div>
+            )}
+            <div className="grouptablewrap">
+              <table className="grouptable pivottable">
+                <thead>
+                  <tr>
+                    <th>{pivot.rowHeader}</th>
+                    {pivot.colKeys.map((ck) => (
+                      <th key={ck} style={{ textAlign: 'right' }}>
+                        {ck || '∅'}
+                      </th>
+                    ))}
+                    <th style={{ textAlign: 'right' }}>Total</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {pivot.rows.map((r) => (
+                    <tr key={r.label}>
+                      <td>
+                        <button
+                          type="button"
+                          className="link rowjump"
+                          onClick={() => onFilterCategory(rowCol, r.label, hasView && filtered)}
+                        >
+                          {r.label || '∅'}
+                        </button>
+                      </td>
+                      {r.cells.map((c, ci) => (
+                        <td key={ci} style={{ textAlign: 'right' }}>
+                          {fmtNum(c)}
+                        </td>
+                      ))}
+                      <td style={{ textAlign: 'right', fontWeight: 600 }}>{fmtNum(r.total)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+                <tfoot>
+                  <tr>
+                    <td>Total</td>
+                    {pivot.colTotals.map((ct, ci) => (
+                      <td key={ci} style={{ textAlign: 'right' }}>
+                        {fmtNum(ct)}
+                      </td>
+                    ))}
+                    <td style={{ textAlign: 'right' }}>{fmtNum(pivot.grandTotal)}</td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          </>
+        )}
+
+        {tab === 'chart' && chart && (
+          <>
+            <div className="statsgrid">
+              <div className="statcard">
+                <span>Puntos / categorías</span>
+                <b>{n(chart.series.length)}</b>
+              </div>
+              <div className="statcard">
+                <span>Filas analizadas</span>
+                <b>{n(chart.totalRows)}</b>
+              </div>
+              {chart.skippedRows > 0 && (
+                <div className="statcard">
+                  <span>Omitidas (no num.)</span>
+                  <b>{n(chart.skippedRows)}</b>
+                </div>
+              )}
+              {chart.correlation !== null && (
+                <div className="statcard">
+                  <span>Correlación r</span>
+                  <b>{chart.correlation.toFixed(3)}</b>
+                </div>
+              )}
+            </div>
+            {(chart.omitted > 0 || chart.sampled || chart.capped) && (
+              <div className="hint">
+                {chart.omitted > 0 &&
+                  `${n(chart.omitted)} categorías adicionales omitidas` +
+                    (chart.kind === 'pie' ? ' (agrupadas en «Otros»). ' : '. ')}
+                {chart.sampled && 'Muestreo determinístico aplicado para el dibujo (r usa el 100% de pares). '}
+                {chart.capped && 'Se alcanzó el límite de 100.000 grupos.'}
+              </div>
+            )}
+            <ChartSvg
+              data={chart}
+              svgRef={svgRef}
+              onSelectCategory={
+                chart.kind === 'bar' || chart.kind === 'pie'
+                  ? (label) => onFilterCategory(xCol, label, hasView && filtered)
+                  : undefined
+              }
+            />
+          </>
+        )}
+      </div>
+      <footer>
+        <button className="btn" onClick={close}>
+          Cerrar
+        </button>
+      </footer>
+    </Dialog>
+  )
+}

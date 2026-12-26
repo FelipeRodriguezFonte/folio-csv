@@ -120,6 +120,13 @@ Desde **Analizar → Automatización y recetas…** puedes encadenar hasta 50 pa
 - **Ejecución atómica con un único Deshacer**: si algún paso falla, revierte automáticamente todos los pasos previos; si termina bien, colapsa el flujo completo en una sola entrada de Deshacer/Rehacer.
 - **Ejecución por lotes**: procesa hasta 200 archivos en una carpeta de salida (CSV, TSV, Excel `.xlsx`, JSON o JSON Lines, con sufijo y BOM opcional), desambiguando nombres sin distinguir mayúsculas, rechazando enlaces simbólicos y respetando archivos existentes si no se activa «Sobrescribir».
 
+## Tablas dinámicas y gráficos (1.7.0)
+
+Desde **Analizar → Tablas dinámicas y gráficos…** puedes cruzar datos en matrices 1D/2D y generar gráficos SVG locales sin enviar datos fuera del equipo:
+
+- **Tabla dinámica**: filas, columnas opcionales, agregaciones (`recuento`, `no vacíos`, `suma`, `promedio` ponderado exacto, `mínimo`, `máximo`), ordenación, vista filtrada opcional, límites explícitos (`top_rows` / `top_cols`, hasta 500×50) con agrupación explícita de excedentes en **«Otros»**, clic para filtrar la tabla principal, copia TSV y exportación atómica CSV/TSV.
+- **Gráficos SVG interactivos**: **barras**, **líneas** (con orden cronológico real para fechas ISO y `DD/MM/AAAA`), **sectores** (rechaza valores negativos y agrupa excedentes en «Otros»), **histograma** (intervalos iguales y conteo de filas omitidas) y **dispersión** (correlación de Pearson `r` exacta sobre todos los pares válidos y muestreo determinístico para el dibujo). Permite filtrar al hacer clic en barras o sectores y exportar el gráfico como **SVG** validado.
+
 ## Editar filas, columnas y celdas
 
 - **Añadir → Añadir fila** permite elegir la posición en el archivo, rellenar los campos o dejarlos en blanco. En tablas anchas puedes buscar un campo por nombre. Si una fila nueva queda fuera del filtro, Folio te avisa.

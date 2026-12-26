@@ -57,6 +57,14 @@ test.beforeEach(async ({ page }, testInfo) => {
               },
             }
           }
+          if (method === 'export_pivot') {
+            ;(window as any).__pivotSave = args
+            return { path: 'Tabla_Dinamica.csv', count: 2 }
+          }
+          if (method === 'export_chart_svg') {
+            ;(window as any).__svgSave = args
+            return '/tmp/Grafico_bar.svg'
+          }
           if (method === 'export_concat') {
             ;(window as any).__concatSave = args
             return {
@@ -112,6 +120,14 @@ test.beforeEach(async ({ page }, testInfo) => {
                 ],
               },
             }
+          }
+          if (method === 'export_pivot') {
+            ;(window as any).__pivotSave = args
+            return { path: 'Tabla_Dinamica.csv', count: 2 }
+          }
+          if (method === 'export_chart_svg') {
+            ;(window as any).__svgSave = args
+            return '/tmp/Grafico_bar.svg'
           }
           const result = await (window as any).engine(args.request)
           if (result.error) throw new Error(result.error)
@@ -1288,4 +1304,38 @@ test('receta exporta JSON y ejecuta lote sobre archivos abiertos', async ({ page
   await dialog.getByRole('button', { name: 'Elegir carpeta y ejecutar lote…' }).click()
   await expect(dialog).toContainText('Separadores_procesado.csv')
   await expect(dialog).toContainText('1 OK, 0 con error')
+})
+
+test('tabla dinámica 2D calcula totales, exporta CSV y filtra al hacer clic', async ({ page }) => {
+  await openTable(page, 'Ciudad;Estado;Importe\nMadrid;OK;100\nMadrid;Pendiente;50\nVigo;OK;200\n')
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page.getByRole('button', { name: 'Tablas dinámicas y gráficos…' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Columna de columnas').selectOption({ label: 'Estado' })
+  await dialog.getByLabel('Agregación').selectOption('sum')
+  await dialog.getByLabel('Columna de valores').selectOption({ label: 'Importe' })
+  await dialog.getByRole('button', { name: 'Calcular tabla' }).click()
+  await expect(dialog.locator('.pivottable tfoot')).toContainText('350')
+  await dialog.getByRole('button', { name: 'Exportar CSV' }).click()
+  await expect(dialog).toContainText('Tabla_Dinamica.csv')
+  await dialog.locator('.pivottable tbody button').first().click()
+  await expect(dialog).toHaveCount(0)
+  await expect(page.locator('.resultcount')).toContainText('de 3 filas')
+})
+
+test('gráficos SVG dibujan barras, histograma y dispersión con exportación SVG', async ({ page }) => {
+  await openTable(page, 'Cat;X;Y\nA;1;2\nB;2;4\nC;3;6\nD;4;8\n')
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page.getByRole('button', { name: 'Tablas dinámicas y gráficos…' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('tab', { name: 'Gráficos' }).click()
+  await dialog.getByRole('button', { name: 'Generar gráfico' }).click()
+  await expect(dialog.locator('svg.chartsvg rect').first()).toBeVisible()
+  await dialog.getByRole('button', { name: 'Exportar SVG…' }).click()
+  await expect(dialog).toContainText('/tmp/Grafico_bar.svg')
+  await dialog.getByLabel('Tipo de gráfico').selectOption('scatter')
+  await dialog.getByLabel('Eje X').selectOption({ label: 'X' })
+  await dialog.getByLabel('Eje Y').selectOption({ label: 'Y' })
+  await dialog.getByRole('button', { name: 'Generar gráfico' }).click()
+  await expect(dialog).toContainText('1.000')
 })

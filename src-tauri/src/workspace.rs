@@ -1,12 +1,13 @@
 use crate::{
     engine::{
-        audit_document, concat_export, concat_preview, export_audit, export_validation,
-        join_export, join_preview, load_recipe, run_recipe_batch, save_recipe, split_export,
-        split_preview, validate_data, AdvancedTransformRequest, AuditRequest, BatchOptions,
-        BatchRunResult, ConcatRequest, ConcatResult, DiffArchive, DiffRequest, DiffRules, Document,
-        DuplicateRequest, Format, FormulaRequest, GroupRequest, JoinRequest, JoinResult, Recipe,
-        ReplaceRequest, Result, SaveOptions, Sort, SplitRequest, SplitResult, Structure,
-        TransformRequest, ValidationRequest, DIFF_PAGE_SIZE,
+        audit_document, chart_data, concat_export, concat_preview, export_audit, export_pivot,
+        export_svg, export_validation, join_export, join_preview, load_recipe, pivot_table,
+        run_recipe_batch, save_recipe, split_export, split_preview, validate_data,
+        AdvancedTransformRequest, AuditRequest, BatchOptions, BatchRunResult, ChartRequest,
+        ConcatRequest, ConcatResult, DiffArchive, DiffRequest, DiffRules, Document,
+        DuplicateRequest, Format, FormulaRequest, GroupRequest, JoinRequest, JoinResult,
+        PivotRequest, Recipe, ReplaceRequest, Result, SaveOptions, Sort, SplitRequest, SplitResult,
+        Structure, TransformRequest, ValidationRequest, DIFF_PAGE_SIZE,
     },
     filter::Query,
 };
@@ -178,6 +179,14 @@ pub enum Action {
         id: u32,
         recipe: Recipe,
     },
+    Pivot {
+        id: u32,
+        options: PivotRequest,
+    },
+    Chart {
+        id: u32,
+        options: ChartRequest,
+    },
     Query {
         id: u32,
         query: Query,
@@ -342,6 +351,21 @@ impl Workspace {
         run_recipe_batch(inputs, out_dir, recipe, options, |dest| {
             self.validate_destination(dest)
         })
+    }
+    pub fn export_pivot(
+        &self,
+        id: u32,
+        options: PivotRequest,
+        format: &str,
+        path: &Path,
+    ) -> Result<u64> {
+        self.validate_destination(path)?;
+        let doc = self.get(id)?;
+        export_pivot(&doc, &options, format, path)
+    }
+    pub fn export_svg(&self, svg: &str, path: &Path) -> Result<()> {
+        self.validate_destination(path)?;
+        export_svg(svg, path)
     }
     fn run_disk_diff(
         &self,
@@ -537,6 +561,14 @@ impl Workspace {
             Action::RunRecipe { id, recipe } => {
                 let doc = self.get(id)?;
                 json!(doc.run_recipe(recipe)?)
+            }
+            Action::Pivot { id, options } => {
+                let doc = self.get(id)?;
+                json!(pivot_table(&doc, &options)?)
+            }
+            Action::Chart { id, options } => {
+                let doc = self.get(id)?;
+                json!(chart_data(&doc, &options)?)
             }
             Action::Query {
                 id,

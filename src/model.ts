@@ -471,6 +471,65 @@ export type BatchRunResult = {
   failed: number
   files: BatchFileReport[]
 }
+export type PivotAgg = 'count' | 'count_non_empty' | 'sum' | 'avg' | 'min' | 'max'
+export type PivotSort = 'value_desc' | 'value_asc' | 'label_asc' | 'label_desc'
+export type PivotRequest = {
+  rowColumn: number
+  colColumn: number | null
+  valueColumn: number | null
+  agg: PivotAgg
+  filtered: boolean
+  topRows: number
+  topCols: number
+  sortBy: PivotSort
+}
+export type PivotRow = { label: string; cells: (number | null)[]; total: number | null }
+export type PivotResult = {
+  rowHeader: string
+  colHeader: string | null
+  valueHeader: string | null
+  agg: PivotAgg
+  colKeys: string[]
+  rows: PivotRow[]
+  colTotals: (number | null)[]
+  grandTotal: number | null
+  totalInputRows: number
+  totalRowGroups: number
+  totalColGroups: number
+  omittedRows: number
+  omittedCols: number
+  rowsCapped: boolean
+  colsCapped: boolean
+}
+export type ChartKind = 'bar' | 'line' | 'pie' | 'histogram' | 'scatter'
+export type ChartRequest = {
+  kind: ChartKind
+  xColumn: number
+  yColumn: number | null
+  agg: PivotAgg
+  filtered: boolean
+  maxItems: number
+}
+export type ChartPoint = {
+  label: string
+  value: number
+  count: number
+  x: number | null
+  y: number | null
+}
+export type ChartData = {
+  kind: ChartKind
+  xLabel: string
+  yLabel: string
+  totalRows: number
+  series: ChartPoint[]
+  totalGroups: number
+  omitted: number
+  skippedRows: number
+  capped: boolean
+  sampled: boolean
+  correlation: number | null
+}
 
 function parseExportNumber(raw: string): number | null {
   const s = raw.trim()

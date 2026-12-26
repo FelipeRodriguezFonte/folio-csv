@@ -2,8 +2,8 @@
 
 use folio_csv::{
     engine::{
-        AuditRequest, BatchOptions, ConcatRequest, JoinRequest, Recipe, Result, SaveOptions,
-        SplitRequest, ValidationRequest,
+        AuditRequest, BatchOptions, ConcatRequest, JoinRequest, PivotRequest, Recipe, Result,
+        SaveOptions, SplitRequest, ValidationRequest,
     },
     workspace::{Action, Workspace},
 };
@@ -323,6 +323,61 @@ async fn run_recipe_batch(
     .map_err(|e| e.to_string())?
 }
 #[tauri::command]
+async fn export_pivot(
+    id: u32,
+    options: PivotRequest,
+    format: String,
+    state: State<'_, Arc<Workspace>>,
+) -> Result<Option<serde_json::Value>> {
+    let ws = state.inner().clone();
+    let ext = if format == "tsv" { "tsv" } else { "csv" };
+    let dest = rfd::AsyncFileDialog::new()
+        .set_title("Exportar tabla dinámica")
+        .set_file_name(format!("Tabla_Dinamica.{ext}"))
+        .add_filter(ext.to_uppercase(), &[ext])
+        .save_file()
+        .await;
+    let Some(file) = dest else {
+        return Ok(None);
+    };
+    let path = file.path().to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let count = ws.export_pivot(id, options, &format, &path)?;
+        Ok(Some(serde_json::json!({ "path": path, "count": count })))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+async fn export_chart_svg(
+    svg: String,
+    name: Option<String>,
+    state: State<'_, Arc<Workspace>>,
+) -> Result<Option<PathBuf>> {
+    let ws = state.inner().clone();
+    let filename = name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Grafico.svg")
+        .to_owned();
+    let dest = rfd::AsyncFileDialog::new()
+        .set_title("Exportar gráfico SVG")
+        .set_file_name(filename)
+        .add_filter("SVG", &["svg"])
+        .save_file()
+        .await;
+    let Some(file) = dest else {
+        return Ok(None);
+    };
+    let path = file.path().to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        ws.export_svg(&svg, &path)?;
+        Ok(Some(path))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
 fn quit(app: tauri::AppHandle) {
     app.exit(0);
 }
@@ -350,6 +405,8 @@ fn main() {
             save_recipe_file,
             load_recipe_file,
             run_recipe_batch,
+            export_pivot,
+            export_chart_svg,
             quit
         ])
         .build(tauri::generate_context!())
