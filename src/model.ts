@@ -110,9 +110,60 @@ export type Doc = {
   timing?: QueryTiming
 }
 export type Row = { id: number; added: boolean; cells: string[]; changed: number[]; truncated: number[] }
+export type ThemeId =
+  'system' | 'light' | 'paper' | 'nord-light' | 'contrast-light' | 'dark' | 'nord' | 'espresso' | 'midnight'
+export type ThemeMeta = {
+  id: ThemeId
+  name: string
+  group: 'auto' | 'light' | 'dark'
+  swatches: [string, string, string, string]
+}
+export const themes: ThemeMeta[] = [
+  {
+    id: 'system',
+    name: 'Como el sistema',
+    group: 'auto',
+    swatches: ['#ffffff', '#181e24', '#087f69', '#647080'],
+  },
+  { id: 'light', name: 'Claro', group: 'light', swatches: ['#ffffff', '#f5f7f8', '#087f69', '#19232e'] },
+  { id: 'paper', name: 'Papel', group: 'light', swatches: ['#fbf8f1', '#f2ece0', '#a9511f', '#2b241d'] },
+  {
+    id: 'nord-light',
+    name: 'Glaciar',
+    group: 'light',
+    swatches: ['#f8fafc', '#edf2f7', '#2d5fa8', '#1e293b'],
+  },
+  {
+    id: 'contrast-light',
+    name: 'Alto contraste',
+    group: 'light',
+    swatches: ['#ffffff', '#efefef', '#005a46', '#0a0f14'],
+  },
+  { id: 'dark', name: 'Oscuro', group: 'dark', swatches: ['#181e24', '#13191e', '#63d7b8', '#f3f6f7'] },
+  {
+    id: 'nord',
+    name: 'Noche nórdica',
+    group: 'dark',
+    swatches: ['#222732', '#1b202a', '#7eb6e6', '#e2e8f0'],
+  },
+  {
+    id: 'espresso',
+    name: 'Grafito cálido',
+    group: 'dark',
+    swatches: ['#1d1a18', '#161412', '#e39a54', '#ebe5dd'],
+  },
+  {
+    id: 'midnight',
+    name: 'Medianoche',
+    group: 'dark',
+    swatches: ['#0e1116', '#090b0f', '#8b9cf7', '#e6ebf5'],
+  },
+]
+export const isValidTheme = (v: unknown): v is ThemeId =>
+  typeof v === 'string' && themes.some((t) => t.id === v)
 export type Prefs = {
   density: 'compact' | 'normal' | 'wide'
-  theme: 'light' | 'dark' | 'system'
+  theme: ThemeId
   sample: boolean
 }
 export const clean = (): Query => ({ search: '', caseSensitive: false, mode: 'all', groups: [] })

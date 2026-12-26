@@ -21,7 +21,7 @@ Folio se ejecuta desde una carpeta del usuario sin instalar servicios ni solicit
 4. Abre **Guardar vista** para recordar la búsqueda, los grupos y el orden en este equipo. Las vistas se asocian a la ruta y las cabeceras. El programa guarda los criterios de esas vistas y las preferencias en el almacenamiento local de la aplicación.
 5. Haz doble clic o pulsa Intro para editar. Confirma con Intro, añade un salto de línea con Mayús + Intro o cancela con Esc. Una esquina ámbar identifica las celdas que han cambiado. Las ediciones se mantienen en memoria hasta guardar una copia.
 6. **Guardar como** permite guardar el archivo completo en su orden original o exportar los resultados en el orden de la vista en formato **CSV**, **JSON** (array de objetos) o **JSON Lines (`.jsonl`)**, añadir **BOM UTF-8** para abrir CSV sin problemas en Excel en Windows y elegir si exportar **solo las columnas visibles**. En JSON/JSONL las celdas se exportan con su tipo JSON (`null`, booleanos, números RFC 8259 estrictos y objetos/arrays válidos, preservando códigos con ceros a la izquierda como texto). El original permanece intacto.
-7. Si la barra lateral está oculta, usa el icono del panel en la parte superior para acceder a las vistas, al tema oscuro y a los atajos.
+7. Si la barra lateral está oculta, usa el icono del panel en la parte superior para acceder a las vistas, a los **8 temas visuales** (claro, papel, glaciar, alto contraste, oscuro, noche nórdica, grafito cálido y medianoche, además de automático) y a los atajos.
 
 ## Separadores y vista previa
 

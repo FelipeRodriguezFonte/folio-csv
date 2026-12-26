@@ -49,6 +49,7 @@ import {
   mac,
   persist,
   persisted,
+  isValidTheme,
   separatorLabel,
   defaultFormat,
   demoViews,
@@ -293,8 +294,9 @@ function App() {
     persist('prefs', prefs)
     const media = matchMedia('(prefers-color-scheme: dark)')
     function setTheme() {
+      const active = isValidTheme(prefs.theme) ? prefs.theme : 'light'
       document.documentElement.dataset.theme =
-        prefs.theme === 'system' ? (media.matches ? 'dark' : 'light') : prefs.theme
+        active === 'system' ? (media.matches ? 'dark' : 'light') : active
     }
     setTheme()
     media.addEventListener('change', setTheme)

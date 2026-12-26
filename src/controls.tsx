@@ -25,6 +25,7 @@ import {
   type Sort,
   type SaveOptions,
   type Prefs,
+  themes,
   request,
   ops,
   newRule,
@@ -459,7 +460,7 @@ export function Preferences({
   close: () => void
 }) {
   return (
-    <Dialog title="Preferencias" icon={<Settings2 />} close={close}>
+    <Dialog wide title="Preferencias" icon={<Settings2 />} close={close}>
       <div className="modalcontent formstack">
         <label>
           Apariencia
@@ -467,11 +468,47 @@ export function Preferences({
             value={prefs.theme}
             onChange={(e) => set({ ...prefs, theme: e.target.value as Prefs['theme'] })}
           >
-            <option value="light">Clara</option>
-            <option value="dark">Oscura</option>
             <option value="system">Como el sistema</option>
+            <optgroup label="Temas claros">
+              {themes
+                .filter((t) => t.group === 'light')
+                .map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                  </option>
+                ))}
+            </optgroup>
+            <optgroup label="Temas oscuros">
+              {themes
+                .filter((t) => t.group === 'dark')
+                .map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                  </option>
+                ))}
+            </optgroup>
           </select>
         </label>
+        <div className="themegrid" role="group" aria-label="Temas visuales">
+          {themes.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              className="themecard"
+              aria-pressed={prefs.theme === t.id}
+              onClick={() => set({ ...prefs, theme: t.id })}
+            >
+              <span className="themeswatch" aria-hidden="true">
+                <i style={{ background: t.swatches[1] }} />
+                <span style={{ background: t.swatches[0] }}>
+                  <b style={{ background: t.swatches[2] }} />
+                  <em style={{ background: t.swatches[3] }} />
+                </span>
+              </span>
+              <span className="ellipsis">{t.name}</span>
+            </button>
+          ))}
+        </div>
         <label>
           Altura de las filas
           <select

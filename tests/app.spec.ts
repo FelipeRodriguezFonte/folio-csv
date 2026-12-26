@@ -560,3 +560,27 @@ test('vista previa y opciones de guardado para JSON anidado con límite de 3 niv
   await expect(dialog).not.toContainText('Añadir BOM UTF-8')
   await dialog.getByRole('button', { name: 'Cancelar' }).click()
 })
+
+test('cambia entre temas visuales y persiste el tema elegido', async ({ page }) => {
+  const initialBg = await page.evaluate(() => getComputedStyle(document.documentElement).backgroundColor)
+  await page.getByText('Preferencias', { exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('button', { name: 'Papel', exact: true }).click()
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'paper')
+  const paperBg = await page.evaluate(() => getComputedStyle(document.documentElement).backgroundColor)
+  expect(paperBg).not.toBe(initialBg)
+
+  await dialog.getByRole('button', { name: 'Noche nórdica', exact: true }).click()
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'nord')
+  await expect(dialog.getByRole('button', { name: 'Noche nórdica', exact: true })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  )
+
+  await dialog.getByLabel('Apariencia').selectOption('midnight')
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'midnight')
+  await dialog.getByText('Listo', { exact: true }).click()
+
+  await page.reload()
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'midnight')
+})
