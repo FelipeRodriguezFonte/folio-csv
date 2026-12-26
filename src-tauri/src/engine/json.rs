@@ -755,12 +755,15 @@ pub(super) fn preview_json(
             no_header: false,
             kind: Some(kind.label().into()),
             flatten: Some(flatten),
+            sheet: None,
+            compressed: false,
         },
         columns: shown_cols,
         rows,
         width,
         uneven: false,
         incomplete,
+        sheets: Vec::new(),
     })
 }
 

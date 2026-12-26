@@ -13,6 +13,7 @@ pub struct Preview {
     pub width: usize,
     pub uneven: bool,
     pub incomplete: bool,
+    pub sheets: Vec<String>,
 }
 
 fn compact(value: &str) -> String {
@@ -37,8 +38,23 @@ impl Document {
             .take((SAMPLE_BYTES + 1) as u64)
             .read_to_end(&mut bytes)
             .map_err(err)?;
-        let more = bytes.len() > SAMPLE_BYTES;
-        bytes.truncate(SAMPLE_BYTES);
+        if let Some(p) = path.as_deref() {
+            if formats::is_excel(Some(p), &bytes, &format) {
+                return formats::preview_excel(p, &format);
+            }
+            if formats::is_parquet(Some(p), &bytes, &format) {
+                return formats::preview_parquet(p);
+            }
+        }
+        let (compressed, bytes, more, logical_path) = if formats::is_gzip(&bytes) {
+            let (gz_bytes, gz_more) =
+                formats::read_gzip_sample(source(&path, &sample, &None)?, SAMPLE_BYTES)?;
+            (true, gz_bytes, gz_more, formats::strip_gz_path(path.as_deref()))
+        } else {
+            let more = bytes.len() > SAMPLE_BYTES;
+            bytes.truncate(SAMPLE_BYTES);
+            (false, bytes, more, path.clone())
+        };
         let encoding = Encoding::detect(&bytes, format.encoding.as_deref())?;
         let decoded;
         let bytes = if encoding.is_utf16() {
@@ -47,20 +63,26 @@ impl Document {
         } else {
             bytes.as_slice()
         };
-        if let Some(jkind) = json::detect_json(path.as_deref(), bytes, &format) {
-            return json::preview_json(bytes, jkind, encoding, &format, more);
+        if let Some(jkind) = json::detect_json(logical_path.as_deref(), bytes, &format) {
+            let mut p = json::preview_json(bytes, jkind, encoding, &format, more)?;
+            p.format.compressed = compressed;
+            return Ok(p);
         }
         let latin = encoding.is_latin();
         let delimiter = Delimiter::resolve(bytes, &format, encoding)?;
         let mut csv = DataReader::new(bytes, &delimiter, 32 * 1024);
         let mut row = ByteRecord::new();
         let mut preview = Preview {
-            format: delimiter.format(encoding, format.no_header),
+            format: Format {
+                compressed,
+                ..delimiter.format(encoding, format.no_header)
+            },
             columns: vec![],
             rows: vec![],
             width: 0,
             uneven: false,
             incomplete: false,
+            sheets: vec![],
         };
         while preview.rows.len() < ROWS && csv.read_byte_record(&mut row).map_err(err)? {
             if more && csv.position().byte() >= bytes.len() as u64 {

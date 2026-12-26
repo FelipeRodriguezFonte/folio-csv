@@ -1,6 +1,7 @@
 use crate::filter::{self, Query};
 mod analytics;
 mod delimited;
+mod formats;
 mod indexing;
 mod json;
 mod preview;
@@ -59,6 +60,8 @@ pub struct Format {
     pub no_header: bool,
     pub kind: Option<String>,
     pub flatten: Option<bool>,
+    pub sheet: Option<String>,
+    pub compressed: bool,
 }
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -201,6 +204,9 @@ pub struct Document {
     latin: bool,
     json_kind: Option<JsonKind>,
     flatten: bool,
+    source_kind: Option<String>,
+    sheet: Option<String>,
+    compressed: bool,
     header: Option<ByteRecord>,
     columns: Vec<Column>,
     index: RwLock<Index>,
@@ -399,63 +405,143 @@ impl Document {
         let mut bytes = vec![0; source_size.min(SAMPLE_BYTES as u64) as usize];
         file.read_exact(&mut bytes).map_err(err)?;
         file.rewind().map_err(err)?;
-        let encoding = Encoding::detect(&bytes, format.encoding.as_deref())?;
-        let decoded_probe;
-        let probe_bytes = if encoding.is_utf16() {
-            decoded_probe = delimited::decode_utf16_sample(
-                &bytes,
-                encoding,
-                source_size > bytes.len() as u64,
-            );
-            decoded_probe.as_slice()
-        } else {
-            bytes.as_slice()
-        };
-        let detected_json = json::detect_json(path.as_deref(), probe_bytes, &format);
-        let (backing, size, delimiter, latin, no_header, json_kind, flatten) =
-            if let Some(jkind) = detected_json {
-                let flatten = format.flatten.unwrap_or(true);
-                let (tmp, utf8_size) = json::transcode_json(
-                    || source(&path, &sample, &None),
-                    jkind,
-                    encoding,
-                    flatten,
-                )?;
+        let (backing, size, delimiter, encoding, latin, no_header, json_kind, flatten, source_kind, sheet, compressed) =
+            if formats::is_excel(path.as_deref(), &bytes, &format) {
+                let p = path
+                    .as_deref()
+                    .ok_or("Selecciona un archivo de Excel válido.")?;
+                let (tmp, csv_size, chosen_sheet) =
+                    formats::transcode_excel(p, format.sheet.as_deref())?;
                 (
                     Some(Arc::new(tmp)),
-                    utf8_size,
+                    csv_size,
                     Delimiter::from_raw(",".into(), vec![b','], false),
+                    Encoding::Utf8,
                     false,
+                    format.no_header,
+                    None,
                     false,
-                    Some(jkind),
-                    flatten,
+                    Some("xlsx".into()),
+                    Some(chosen_sheet),
+                    false,
                 )
-            } else if encoding.is_utf16() {
-                let (tmp, utf8_size) = delimited::transcode_utf16(file, encoding)?;
-                let mut probe = vec![0; utf8_size.min(SAMPLE_BYTES as u64) as usize];
-                let mut reopened = tmp.reopen().map_err(err)?;
-                reopened.read_exact(&mut probe).map_err(err)?;
-                let delimiter = Delimiter::resolve(&probe, &format, encoding)?;
+            } else if formats::is_parquet(path.as_deref(), &bytes, &format) {
+                let p = path
+                    .as_deref()
+                    .ok_or("Selecciona un archivo Parquet válido.")?;
+                let (tmp, csv_size) = formats::transcode_parquet(p)?;
                 (
                     Some(Arc::new(tmp)),
-                    utf8_size,
-                    delimiter,
-                    encoding.is_latin(),
-                    format.no_header,
+                    csv_size,
+                    Delimiter::from_raw(",".into(), vec![b','], false),
+                    Encoding::Utf8,
+                    false,
+                    false,
+                    None,
+                    false,
+                    Some("parquet".into()),
                     None,
                     false,
                 )
             } else {
-                let delimiter = Delimiter::resolve(&bytes, &format, encoding)?;
-                (
-                    None,
-                    source_size,
-                    delimiter,
-                    encoding.is_latin(),
-                    format.no_header,
-                    None,
-                    false,
-                )
+                let (gz_tmp, logical_size, logical_bytes, logical_path, compressed) =
+                    if formats::is_gzip(&bytes) {
+                        let (tmp, gz_size) = formats::decompress_gzip(file)?;
+                        let mut head = vec![0; gz_size.min(SAMPLE_BYTES as u64) as usize];
+                        let mut reopened = tmp.reopen().map_err(err)?;
+                        reopened.read_exact(&mut head).map_err(err)?;
+                        (
+                            Some(tmp),
+                            gz_size,
+                            head,
+                            formats::strip_gz_path(path.as_deref()),
+                            true,
+                        )
+                    } else {
+                        (None, source_size, bytes, path.clone(), false)
+                    };
+                let encoding = Encoding::detect(&logical_bytes, format.encoding.as_deref())?;
+                let decoded_probe;
+                let probe_bytes = if encoding.is_utf16() {
+                    decoded_probe = delimited::decode_utf16_sample(
+                        &logical_bytes,
+                        encoding,
+                        logical_size > logical_bytes.len() as u64,
+                    );
+                    decoded_probe.as_slice()
+                } else {
+                    logical_bytes.as_slice()
+                };
+                let detected_json =
+                    json::detect_json(logical_path.as_deref(), probe_bytes, &format);
+                if let Some(jkind) = detected_json {
+                    let flatten = format.flatten.unwrap_or(true);
+                    let gz_arc = gz_tmp.map(Arc::new);
+                    let (tmp, utf8_size) = json::transcode_json(
+                        || {
+                            if let Some(g) = &gz_arc {
+                                Ok(Box::new(g.reopen().map_err(err)?) as Box<dyn Source>)
+                            } else {
+                                source(&path, &sample, &None)
+                            }
+                        },
+                        jkind,
+                        encoding,
+                        flatten,
+                    )?;
+                    (
+                        Some(Arc::new(tmp)),
+                        utf8_size,
+                        Delimiter::from_raw(",".into(), vec![b','], false),
+                        encoding,
+                        false,
+                        false,
+                        Some(jkind),
+                        flatten,
+                        Some(jkind.label().into()),
+                        None,
+                        compressed,
+                    )
+                } else if encoding.is_utf16() {
+                    let reader: Box<dyn Source> = if let Some(g) = gz_tmp {
+                        Box::new(g.reopen().map_err(err)?)
+                    } else {
+                        source(&path, &sample, &None)?
+                    };
+                    let (tmp, utf8_size) = delimited::transcode_utf16(reader, encoding)?;
+                    let mut probe = vec![0; utf8_size.min(SAMPLE_BYTES as u64) as usize];
+                    let mut reopened = tmp.reopen().map_err(err)?;
+                    reopened.read_exact(&mut probe).map_err(err)?;
+                    let delimiter = Delimiter::resolve(&probe, &format, encoding)?;
+                    (
+                        Some(Arc::new(tmp)),
+                        utf8_size,
+                        delimiter,
+                        encoding,
+                        encoding.is_latin(),
+                        format.no_header,
+                        None,
+                        false,
+                        None,
+                        None,
+                        compressed,
+                    )
+                } else {
+                    let delimiter = Delimiter::resolve(&logical_bytes, &format, encoding)?;
+                    (
+                        gz_tmp.map(Arc::new),
+                        logical_size,
+                        delimiter,
+                        encoding,
+                        encoding.is_latin(),
+                        format.no_header,
+                        None,
+                        false,
+                        None,
+                        None,
+                        compressed,
+                    )
+                }
             };
         let file = source(&path, &sample, &backing)?;
         let mut csv = Reader::new(file, &delimiter, 32 * 1024);
@@ -536,6 +622,9 @@ impl Document {
             latin,
             json_kind,
             flatten,
+            source_kind,
+            sheet,
+            compressed,
             header,
             columns,
             index: RwLock::new(ix),
@@ -674,9 +763,25 @@ impl Document {
                     no_header: false,
                     kind: Some(jk.label().into()),
                     flatten: Some(self.flatten),
+                    sheet: None,
+                    compressed: self.compressed,
+                }
+            } else if let Some(kind) = &self.source_kind {
+                Format {
+                    separator: Some(",".into()),
+                    collapse_spaces: false,
+                    encoding: Some(self.encoding.label().into()),
+                    no_header: self.header.is_none(),
+                    kind: Some(kind.clone()),
+                    flatten: None,
+                    sheet: self.sheet.clone(),
+                    compressed: self.compressed,
                 }
             } else {
-                self.delimiter.format(self.encoding, self.header.is_none())
+                Format {
+                    compressed: self.compressed,
+                    ..self.delimiter.format(self.encoding, self.header.is_none())
+                }
             },
             columns,
             status,
@@ -1035,7 +1140,7 @@ impl Document {
             }
         }
         let export_format = options.format.as_deref().unwrap_or("csv");
-        if !matches!(export_format, "csv" | "json" | "jsonl") {
+        if !matches!(export_format, "csv" | "json" | "jsonl" | "xlsx") {
             return Err("Formato de exportación no válido.".into());
         }
         // Row numbers and column keys must refer to the same revision as the view.
@@ -1068,7 +1173,44 @@ impl Document {
             tempfile::NamedTempFile::new_in(path.parent().ok_or("Ruta de destino no válida.")?)
                 .map_err(err)?;
         {
-            if export_format == "json" || export_format == "jsonl" {
+            if export_format == "xlsx" {
+                let all_headers: Vec<String> = if layout.live() {
+                    layout.metadata()
+                } else {
+                    self.base_columns(width)
+                }
+                .into_iter()
+                .map(|c| c.name)
+                .collect();
+                let header_vec = self.header.as_ref().map(|_| {
+                    options.columns.as_ref().map_or_else(
+                        || all_headers.clone(),
+                        |cols| {
+                            cols.iter()
+                                .map(|&c| all_headers.get(c).cloned().unwrap_or_default())
+                                .collect()
+                        },
+                    )
+                });
+                let mut next = None;
+                let mut row = ByteRecord::new();
+                let selected_cols = options.columns.as_deref();
+                let iter = (0..count).map(|pos| {
+                    if pos.is_multiple_of(4096) {
+                        self.active(token)?;
+                        self.work.store(pos, Relaxed);
+                    }
+                    let id = ids.as_ref().map_or(pos, |v| v[pos as usize]);
+                    self.read_logical(&mut r, &mut next, id, &mut row, &layout, &edits)?;
+                    let cells: Vec<String> = match selected_cols {
+                        Some(cols) => cols.iter().map(|&c| text(&row, c).to_owned()).collect(),
+                        None => (0..width).map(|c| text(&row, c).to_owned()).collect(),
+                    };
+                    Ok(cells)
+                });
+                // Write Excel workbook directly into temp file path, then persist atomically.
+                formats::export_xlsx(tmp.path(), header_vec.as_deref(), iter)?;
+            } else if export_format == "json" || export_format == "jsonl" {
                 let headers: Vec<String> = if layout.live() {
                     layout.metadata()
                 } else {

@@ -695,3 +695,23 @@ test('transformar columna previsualiza, aplica y deshace', async ({ page }) => {
     /MADRID|BARCELONA|VALENCIA|SEVILLA|BILBAO|MÁLAGA|ZARAGOZA|VIGO/,
   )
 })
+
+test('vista previa y apertura de archivo .gz y opción de exportar a Excel (.xlsx)', async ({ page }) => {
+  const { gzipSync } = await import('node:zlib')
+  // Comprobar que el diálogo Guardar como incluye Excel (.xlsx)
+  await page.getByRole('button', { name: 'Guardar como', exact: true }).click()
+  const saveDlg = page.getByRole('dialog')
+  await saveDlg.getByLabel('Formato', { exact: true }).selectOption('xlsx')
+  await expect(saveDlg).toContainText('Excel (.xlsx)')
+  await saveDlg.getByRole('button', { name: 'Cancelar', exact: true }).click()
+
+  // Comprobar vista previa y apertura de archivo comprimido con gzip
+  writeFileSync(delimited, gzipSync(Buffer.from('Ciudad;Importe\nMadrid;120,5\nVigo;80\n', 'utf8')))
+  await page.getByRole('button', { name: 'Abrir con vista previa' }).click()
+  const prevDlg = page.getByRole('dialog')
+  await expect(prevDlg.locator('.previewsummary')).toContainText('GZ')
+  await expect(prevDlg.locator('table')).toContainText('Madrid')
+  await prevDlg.getByRole('button', { name: 'Abrir archivo', exact: true }).click()
+  await expect(page.locator('.statusbar')).toContainText('GZ')
+  await expect(page.locator('.resultcount')).toHaveText('2 filas')
+})

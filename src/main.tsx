@@ -585,14 +585,17 @@ function App() {
     const ticket = startTask(id, 'Guardando', filtered ? info.status.count : info.status.total)
     try {
       const ext =
-        format === 'json'
-          ? '.json'
-          : format === 'jsonl'
-            ? '.jsonl'
-            : info.format.separator === '\t'
-              ? '.tsv'
-              : '.csv'
-      const name = info.name.replace(/\.[^.]*$/, '') + (filtered ? '-vista' : '-copia') + ext
+        format === 'xlsx'
+          ? '.xlsx'
+          : format === 'json'
+            ? '.json'
+            : format === 'jsonl'
+              ? '.jsonl'
+              : info.format.separator === '\t'
+                ? '.tsv'
+                : '.csv'
+      const name =
+        info.name.replace(/\.gz$/i, '').replace(/\.[^.]*$/, '') + (filtered ? '-vista' : '-copia') + ext
       const visualOrder =
         doc.order.length > 0
           ? [
@@ -1269,7 +1272,9 @@ function App() {
               <FileUp />
             </div>
             <h1>{opening ? 'Abriendo archivo…' : 'Abre un archivo CSV'}</h1>
-            <p>Arrastra aquí un CSV, TSV o JSON para explorar y editar sus datos.</p>
+            <p>
+              Arrastra aquí un CSV, TSV, JSON, Excel (.xlsx), Parquet o .gz para explorar y editar sus datos.
+            </p>
             <button className="btn primary" onClick={() => pick()}>
               <FolderOpen />
               Seleccionar archivo

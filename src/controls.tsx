@@ -889,6 +889,7 @@ export function SaveDialog({
             onChange={(e) => setFormat(e.target.value as SaveOptions['format'])}
           >
             <option value="csv">CSV (valores delimitados)</option>
+            <option value="xlsx">Excel (.xlsx)</option>
             <option value="json">JSON (array de objetos)</option>
             <option value="jsonl">JSON Lines (.jsonl)</option>
           </select>
@@ -914,9 +915,11 @@ export function SaveDialog({
           </label>
         )}
         <div className="hint">
-          {format === 'csv'
-            ? 'La copia incluye las ediciones y conserva el separador en UTF-8. El original permanece intacto.'
-            : 'Los números, booleanos, vacíos y objetos/arrays se exportan con su tipo JSON. El original permanece intacto.'}
+          {format === 'xlsx'
+            ? 'Genera un libro de Excel (.xlsx) con cabecera en negrita y números tipados. El original permanece intacto.'
+            : format === 'csv'
+              ? 'La copia incluye las ediciones y conserva el separador en UTF-8. El original permanece intacto.'
+              : 'Los números, booleanos, vacíos y objetos/arrays se exportan con su tipo JSON. El original permanece intacto.'}
         </div>
       </div>
       <footer>

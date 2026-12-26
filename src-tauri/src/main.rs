@@ -23,8 +23,11 @@ async fn pick(preview: Option<bool>) -> Vec<PathBuf> {
     let picker = rfd::AsyncFileDialog::new()
         .set_title("Abrir archivos de datos")
         .add_filter(
-            "Datos delimitados y JSON",
-            &["csv", "tsv", "txt", "psv", "dat", "json", "jsonl", "ndjson"],
+            "Datos (CSV, JSON, Excel, Parquet, GZ)",
+            &[
+                "csv", "tsv", "txt", "psv", "dat", "json", "jsonl", "ndjson", "gz", "xlsx", "xlsm",
+                "xls", "ods", "parquet",
+            ],
         )
         .add_filter("Todos los archivos", &["*"]);
     if preview.unwrap_or_default() {

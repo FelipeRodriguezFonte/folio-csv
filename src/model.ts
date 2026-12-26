@@ -4,8 +4,10 @@ export type Format = {
   collapseSpaces?: boolean
   encoding: string | null
   noHeader: boolean
-  kind?: 'csv' | 'json' | 'jsonl' | null
+  kind?: 'csv' | 'json' | 'jsonl' | 'xlsx' | 'parquet' | null
   flatten?: boolean
+  sheet?: string | null
+  compressed?: boolean
 }
 export function isJsonFormat(f: Format) {
   return f.kind === 'json' || f.kind === 'jsonl'
@@ -92,7 +94,7 @@ export type SaveOptions = {
   filtered: boolean
   bom: boolean
   onlyVisible: boolean
-  format: 'csv' | 'json' | 'jsonl'
+  format: 'csv' | 'json' | 'jsonl' | 'xlsx'
 }
 export type ColumnStats = {
   column: number
@@ -259,13 +261,16 @@ export const formats: Record<string, string> = {
   '::': 'Doble dos puntos',
 }
 export function separatorLabel(f: Format) {
-  if (f.kind === 'json') return 'JSON' + (f.flatten === false ? ' · 1 nivel' : ' · Aplanado')
-  if (f.kind === 'jsonl') return 'JSON Lines' + (f.flatten === false ? ' · 1 nivel' : ' · Aplanado')
-  if (f.collapseSpaces) return 'Uno o más espacios'
+  const gz = f.compressed ? ' · GZ' : ''
+  if (f.kind === 'xlsx') return 'Excel' + (f.sheet ? ' · ' + f.sheet : '')
+  if (f.kind === 'parquet') return 'Parquet'
+  if (f.kind === 'json') return 'JSON' + (f.flatten === false ? ' · 1 nivel' : ' · Aplanado') + gz
+  if (f.kind === 'jsonl') return 'JSON Lines' + (f.flatten === false ? ' · 1 nivel' : ' · Aplanado') + gz
+  if (f.collapseSpaces) return 'Uno o más espacios' + gz
   const sep = f.separator
-  if (sep === null) return 'Automático'
+  if (sep === null) return 'Automático' + gz
   const name = Object.hasOwn(formats, sep) ? formats[sep] : 'Personalizado'
-  return sep === '\t' || sep === ' ' ? name : name + ' (' + sep.replaceAll(' ', '␣') + ')'
+  return (sep === '\t' || sep === ' ' ? name : name + ' (' + sep.replaceAll(' ', '␣') + ')') + gz
 }
 export const ops: Record<string, string> = {
   contains: 'contiene',

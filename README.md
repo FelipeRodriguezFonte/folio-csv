@@ -35,9 +35,13 @@ Pulsa el icono de la lupa junto a **Abrir archivo** o usa **⌘ Mayús O** en Ma
 - La vista previa se actualiza al cambiar el separador, la cabecera o la codificación. Lee una muestra de 128 KiB del original y enseña hasta seis filas y 48 columnas. Avisa si encuentra una sola columna, registros de anchura desigual o una fila que no cabe en la muestra. El lector respeta los separadores y saltos de línea dentro de las comillas.
 - **Cancelar** conserva la tabla, los filtros y las ediciones. **Volver a leer** abre de nuevo el original con los ajustes elegidos y pide confirmación si se perderían cambios. Las copias se escriben en UTF-8 con el separador elegido. En el modo de espacios agrupados, la separación se normaliza a un espacio.
 
-## Soporte de JSON y JSON Lines
+## Soporte de JSON, Excel, Parquet y Gzip
 
-Folio abre archivos `.json` (arrays de objetos, contenedores de API como `{"total": 50, "data": [...]}` y objetos únicos) y `.jsonl` / `.ndjson` (un objeto JSON por línea), también en UTF-16LE/BE.
+Folio abre archivos `.json` (arrays de objetos, contenedores de API como `{"total": 50, "data": [...]}` y objetos únicos) y `.jsonl` / `.ndjson` (un objeto JSON por línea), también en UTF-16LE/BE y comprimidos con gzip (`.gz`).
+
+- **Gzip (`.csv.gz`, `.tsv.gz`, `.json.gz`, `.jsonl.gz`)**: detección por cabecera mágica, vista previa de la muestra descomprimida y lectura completa en streaming (incluido gzip multi-miembro).
+- **Excel (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods`)**: lectura nativa con selector de hoja en la vista previa (`Abrir con vista previa`) y opción de primera fila como cabecera. Desde **Guardar como** también puedes exportar cualquier tabla a **Excel (`.xlsx`)** con cabecera en negrita y números tipados (preservando códigos con ceros a la izquierda como `"08001"` como texto y rechazando sin truncar si se superan los límites de Excel: `1.048.576` filas / `16.384` columnas).
+- **Apache Parquet (`.parquet`)**: lectura nativa de archivos Parquet (Snappy, Brotli, Gzip, LZ4) con vista previa, filtros, agrupación y exportación a CSV, Excel o JSON. Los archivos con compresión Zstd muestran un aviso explícito.
 
 - La vista previa muestra las primeras filas y permite alternar el formato (`JSON` / `JSON Lines`) y el aplanado de objetos.
 - El **aplanado de objetos anidados** llega hasta **3 niveles** (`cliente.dir.ciudad`). Los objetos a mayor profundidad y los arrays se conservan como texto JSON compacto para evitar una explosión de columnas. Puedes desactivarlo para mantener únicamente el primer nivel.

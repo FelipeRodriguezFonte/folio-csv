@@ -10,6 +10,7 @@ type Preview = {
   width: number
   uneven: boolean
   incomplete: boolean
+  sheets?: string[]
 }
 
 export function ImportDialog({
@@ -33,8 +34,12 @@ export function ImportDialog({
   const lastRows = result?.preview?.rows.length ?? 6
   const error = result?.forFormat === f ? result.error : undefined
   const name = path?.split(/[\\/]/).at(-1) ?? 'Pedidos.csv'
+  const kind = preview?.format.kind ?? result?.preview?.format.kind ?? f.kind
   const isJson = isJsonFormat(preview?.format ?? result?.preview?.format ?? f)
-  const invalid = !isJson && custom && !literal
+  const isExcel = kind === 'xlsx'
+  const isParquet = kind === 'parquet'
+  const sheets = preview?.sheets ?? result?.preview?.sheets ?? []
+  const invalid = !isJson && !isExcel && !isParquet && custom && !literal
   const value = custom ? 'custom' : f.collapseSpaces ? 'spaces' : (f.separator ?? '')
   useEffect(() => {
     if (invalid) return
@@ -80,101 +85,135 @@ export function ImportDialog({
         }}
       >
         <div className="modalcontent formstack importsettings">
-          <div className={'readoptions' + (!isJson && custom ? ' custom' : '')}>
-            {isJson ? (
-              <label>
-                Formato
-                <select
-                  data-initial
-                  aria-label="Formato"
-                  value={(preview?.format.kind ?? f.kind) || 'json'}
-                  onChange={(e) =>
-                    set({
-                      ...f,
-                      kind: e.target.value as 'json' | 'jsonl',
-                      flatten: f.flatten ?? true,
-                    })
-                  }
-                >
-                  <option value="json">JSON (array u objeto)</option>
-                  <option value="jsonl">JSON Lines (.jsonl)</option>
-                </select>
-              </label>
-            ) : (
-              <>
+          {isExcel ? (
+            <>
+              <div className="readoptions">
                 <label>
-                  Separador
+                  Hoja
                   <select
                     data-initial
-                    aria-label="Separador"
-                    value={value}
-                    onChange={(e) => choose(e.target.value)}
+                    aria-label="Hoja"
+                    value={f.sheet ?? preview?.format.sheet ?? sheets[0] ?? ''}
+                    onChange={(e) => set({ ...f, kind: 'xlsx', sheet: e.target.value })}
                   >
-                    <option value="">Detectar automáticamente</option>
-                    {Object.keys(formats).map((v) => (
-                      <option key={v} value={v}>
-                        {separatorLabel({ ...f, separator: v, collapseSpaces: false })}
+                    {sheets.map((s) => (
+                      <option key={s} value={s}>
+                        {s}
                       </option>
                     ))}
-                    <option value="spaces">Uno o más espacios</option>
-                    <option value="custom">Personalizado…</option>
                   </select>
                 </label>
-                {custom && (
-                  <label>
-                    Separador personalizado
-                    <input
-                      autoFocus
-                      value={literal}
-                      placeholder="Ej. &lt;|&gt; o %%"
-                      spellCheck={false}
-                      onChange={(e) => {
-                        setLiteral(e.target.value)
-                        set({ ...f, separator: e.target.value })
-                      }}
-                    />
-                  </label>
-                )}
-              </>
-            )}
-            <label>
-              Codificación
-              <select
-                value={f.encoding ?? ''}
-                onChange={(e) => set({ ...f, encoding: e.target.value || null })}
-              >
-                <option value="">Detectar automáticamente</option>
-                <option>UTF-8</option>
-                <option>Windows-1252</option>
-                <option>UTF-16LE</option>
-                <option>UTF-16BE</option>
-              </select>
-            </label>
-          </div>
-          {isJson ? (
-            <label className="check">
-              <input
-                type="checkbox"
-                checked={f.flatten !== false}
-                onChange={(e) =>
-                  set({
-                    ...f,
-                    kind: (preview?.format.kind ?? f.kind) || 'json',
-                    flatten: e.target.checked,
-                  })
-                }
-              />
-              Aplanar objetos anidados (hasta 3 niveles)
-            </label>
+              </div>
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={!f.noHeader}
+                  onChange={(e) => set({ ...f, kind: 'xlsx', noHeader: !e.target.checked })}
+                />
+                Usar la primera fila como cabecera
+              </label>
+            </>
+          ) : isParquet ? (
+            <div className="hint">Formato Apache Parquet (columnas tipadas).</div>
           ) : (
-            <label className="check">
-              <input
-                type="checkbox"
-                checked={!f.noHeader}
-                onChange={(e) => set({ ...f, noHeader: !e.target.checked })}
-              />
-              Usar la primera fila como cabecera
-            </label>
+            <>
+              <div className={'readoptions' + (!isJson && custom ? ' custom' : '')}>
+                {isJson ? (
+                  <label>
+                    Formato
+                    <select
+                      data-initial
+                      aria-label="Formato"
+                      value={(preview?.format.kind ?? f.kind) || 'json'}
+                      onChange={(e) =>
+                        set({
+                          ...f,
+                          kind: e.target.value as 'json' | 'jsonl',
+                          flatten: f.flatten ?? true,
+                        })
+                      }
+                    >
+                      <option value="json">JSON (array u objeto)</option>
+                      <option value="jsonl">JSON Lines (.jsonl)</option>
+                    </select>
+                  </label>
+                ) : (
+                  <>
+                    <label>
+                      Separador
+                      <select
+                        data-initial
+                        aria-label="Separador"
+                        value={value}
+                        onChange={(e) => choose(e.target.value)}
+                      >
+                        <option value="">Detectar automáticamente</option>
+                        {Object.keys(formats).map((v) => (
+                          <option key={v} value={v}>
+                            {separatorLabel({ ...f, separator: v, collapseSpaces: false })}
+                          </option>
+                        ))}
+                        <option value="spaces">Uno o más espacios</option>
+                        <option value="custom">Personalizado…</option>
+                      </select>
+                    </label>
+                    {custom && (
+                      <label>
+                        Separador personalizado
+                        <input
+                          autoFocus
+                          value={literal}
+                          placeholder="Ej. &lt;|&gt; o %%"
+                          spellCheck={false}
+                          onChange={(e) => {
+                            setLiteral(e.target.value)
+                            set({ ...f, separator: e.target.value })
+                          }}
+                        />
+                      </label>
+                    )}
+                  </>
+                )}
+                <label>
+                  Codificación
+                  <select
+                    value={f.encoding ?? ''}
+                    onChange={(e) => set({ ...f, encoding: e.target.value || null })}
+                  >
+                    <option value="">Detectar automáticamente</option>
+                    <option>UTF-8</option>
+                    <option>Windows-1252</option>
+                    <option>UTF-16LE</option>
+                    <option>UTF-16BE</option>
+                  </select>
+                </label>
+              </div>
+              {isJson ? (
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    checked={f.flatten !== false}
+                    onChange={(e) =>
+                      set({
+                        ...f,
+                        kind: (preview?.format.kind ?? f.kind) || 'json',
+                        flatten: e.target.checked,
+                      })
+                    }
+                  />
+                  Aplanar objetos anidados (hasta 3 niveles)
+                </label>
+              ) : (
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    checked={!f.noHeader}
+                    onChange={(e) => set({ ...f, noHeader: !e.target.checked })}
+                  />
+                  Usar la primera fila como cabecera
+                </label>
+              )}
+            </>
           )}
           <section
             className="previewarea"

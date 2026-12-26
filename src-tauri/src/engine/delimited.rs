@@ -225,6 +225,8 @@ impl Delimiter {
             no_header,
             kind: None,
             flatten: None,
+            sheet: None,
+            compressed: false,
         }
     }
 }
