@@ -1,5 +1,5 @@
 use crate::{
-    engine::{Document, Format, Result, SaveOptions, Sort, Structure},
+    engine::{Document, Format, ReplaceRequest, Result, SaveOptions, Sort, Structure},
     filter::Query,
 };
 use serde::Deserialize;
@@ -85,10 +85,17 @@ pub enum Action {
         id: u32,
         column: usize,
     },
+    Replace {
+        id: u32,
+        options: ReplaceRequest,
+    },
     Query {
         id: u32,
         query: Query,
+        #[serde(default)]
         sort: Option<Sort>,
+        #[serde(default)]
+        sorts: Vec<Sort>,
     },
 }
 #[derive(Default)]
@@ -198,7 +205,20 @@ impl Workspace {
             }
             Action::Suggestions { id, column } => json!(self.get(id)?.suggestions(column)?),
             Action::Stats { id, column } => json!(self.get(id)?.stats(column)?),
-            Action::Query { id, query, sort } => json!(self.get(id)?.query(query, sort)?),
+            Action::Replace { id, options } => json!(self.get(id)?.replace_all(options)?),
+            Action::Query {
+                id,
+                query,
+                sort,
+                sorts,
+            } => {
+                let list = if sorts.is_empty() {
+                    sort.into_iter().collect()
+                } else {
+                    sorts
+                };
+                json!(self.get(id)?.query_multi(query, list)?)
+            }
         })
     }
 }

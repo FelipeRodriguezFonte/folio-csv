@@ -15,11 +15,13 @@ import {
   ArrowDownUp,
   BarChart3,
   AlertTriangle,
+  ReplaceAll,
 } from 'lucide-react'
 import {
   type Column,
   type ColumnStats,
   type Query,
+  type ReplaceResult,
   type Rule,
   type Mode,
   type Sort,
@@ -384,51 +386,83 @@ export function Filters({
 }
 
 export function SortDialog({
-  sort,
+  sorts,
   cols,
   apply,
   close,
 }: {
-  sort: Sort | null
+  sorts: Sort[]
   cols: Column[]
-  apply: (s: Sort | null) => void
+  apply: (s: Sort[]) => void
   close: () => void
 }) {
-  const [state, set] = useState(sort ?? { column: 0, desc: false })
+  const [list, setList] = useState<Sort[]>(() => (sorts.length ? sorts : [{ column: 0, desc: false }]))
+  const updateAt = (index: number, patch: Partial<Sort>) =>
+    setList((prev) => prev.map((item, i) => (i === index ? { ...item, ...patch } : item)))
+  const available = cols.findIndex((_, i) => !list.some((s) => s.column === i))
   return (
-    <Dialog title="Ordenar filas" icon={<ArrowDownUp />} close={close}>
+    <Dialog wide title="Ordenar filas" icon={<ArrowDownUp />} close={close}>
       <div className="modalcontent formstack">
-        <label>
-          Columna
-          <select
-            data-initial
-            value={state.column}
-            onChange={(e) => set({ ...state, column: Number(e.target.value) })}
-          >
-            {cols.map((c, i) => (
-              <option key={i} value={i}>
-                {c.name}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          Orden
-          <select
-            value={state.desc ? 'desc' : 'asc'}
-            onChange={(e) => set({ ...state, desc: e.target.value === 'desc' })}
-          >
-            <option value="asc">Ascendente</option>
-            <option value="desc">Descendente</option>
-          </select>
-        </label>
+        {list.map((state, i) => (
+          <div className="sortrow" key={i}>
+            <span className="sortlabel">{i === 0 ? 'Ordenar por' : 'Luego por'}</span>
+            <label>
+              {i === 0 && 'Columna'}
+              <select
+                data-initial={i === 0 ? '' : undefined}
+                aria-label={i === 0 ? 'Columna' : `Columna ${i + 1}`}
+                value={state.column}
+                onChange={(e) => updateAt(i, { column: Number(e.target.value) })}
+              >
+                {cols.map((c, idx) => (
+                  <option key={idx} value={idx}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              {i === 0 && 'Orden'}
+              <select
+                aria-label={i === 0 ? 'Orden' : `Orden ${i + 1}`}
+                value={state.desc ? 'desc' : 'asc'}
+                onChange={(e) => updateAt(i, { desc: e.target.value === 'desc' })}
+              >
+                <option value="asc">Ascendente</option>
+                <option value="desc">Descendente</option>
+              </select>
+            </label>
+            {list.length > 1 && (
+              <button
+                type="button"
+                className="icon"
+                title="Quitar criterio"
+                onClick={() => setList((prev) => prev.filter((_, idx) => idx !== i))}
+              >
+                <X />
+              </button>
+            )}
+          </div>
+        ))}
+        {available !== -1 && (
+          <div>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setList((prev) => [...prev, { column: available, desc: false }])}
+            >
+              <Plus />
+              Añadir criterio
+            </button>
+          </div>
+        )}
       </div>
       <footer>
-        {sort && (
+        {sorts.length > 0 && (
           <button
             className="link"
             onClick={() => {
-              apply(null)
+              apply([])
               close()
             }}
           >
@@ -439,13 +473,211 @@ export function SortDialog({
         <button
           className="btn primary"
           onClick={() => {
-            apply(state)
+            const seen = new Set<number>()
+            const dedup = list.filter((s) => {
+              if (seen.has(s.column)) return false
+              seen.add(s.column)
+              return true
+            })
+            apply(dedup)
             close()
           }}
         >
           Ordenar
         </button>
       </footer>
+    </Dialog>
+  )
+}
+
+export function ReplaceDialog({
+  id,
+  cols,
+  hasFilter,
+  onApplied,
+  close,
+}: {
+  id: number
+  cols: Column[]
+  hasFilter: boolean
+  onApplied: (result: ReplaceResult) => void
+  close: () => void
+}) {
+  const [find, setFind] = useState('')
+  const [replace, setReplace] = useState('')
+  const [column, setColumn] = useState<string>('')
+  const [caseSensitive, setCaseSensitive] = useState(false)
+  const [regex, setRegex] = useState(false)
+  const [filteredOnly, setFilteredOnly] = useState(hasFilter)
+  const [preview, setPreview] = useState<ReplaceResult | null>(null)
+  const [error, setError] = useState('')
+  const [running, setRunning] = useState(false)
+
+  useEffect(() => {
+    if (!find) {
+      setPreview(null)
+      setError('')
+      return
+    }
+    let stale = false
+    const timer = window.setTimeout(() => {
+      request<ReplaceResult>('replace', {
+        id,
+        options: {
+          find,
+          replace,
+          column: column === '' ? null : Number(column),
+          caseSensitive,
+          regex,
+          filteredOnly: hasFilter && filteredOnly,
+          dryRun: true,
+        },
+      })
+        .then((res) => {
+          if (!stale) {
+            setPreview(res)
+            setError('')
+          }
+        })
+        .catch((e) => {
+          if (!stale) {
+            setPreview(null)
+            setError(String(e))
+          }
+        })
+    }, 180)
+    return () => {
+      stale = true
+      window.clearTimeout(timer)
+    }
+  }, [id, find, replace, column, caseSensitive, regex, filteredOnly, hasFilter])
+
+  async function submit() {
+    if (!find || running || preview?.capped) return
+    setRunning(true)
+    setError('')
+    try {
+      const res = await request<ReplaceResult>('replace', {
+        id,
+        options: {
+          find,
+          replace,
+          column: column === '' ? null : Number(column),
+          caseSensitive,
+          regex,
+          filteredOnly: hasFilter && filteredOnly,
+          dryRun: false,
+        },
+      })
+      onApplied(res)
+      close()
+    } catch (e) {
+      setError(String(e))
+      setRunning(false)
+    }
+  }
+
+  return (
+    <Dialog wide title="Buscar y reemplazar" icon={<ReplaceAll />} close={() => !running && close()}>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault()
+          void submit()
+        }}
+      >
+        <div className="modalcontent formstack">
+          <div className="readoptions">
+            <label>
+              Buscar
+              <input
+                data-initial
+                required
+                value={find}
+                placeholder={regex ? 'Expresión regular…' : 'Texto a buscar…'}
+                onChange={(e) => setFind(e.target.value)}
+              />
+            </label>
+            <label>
+              Reemplazar por
+              <input
+                value={replace}
+                placeholder="Nuevo texto (vacío para borrar)"
+                onChange={(e) => setReplace(e.target.value)}
+              />
+            </label>
+          </div>
+          <label>
+            Columna
+            <select aria-label="Columna" value={column} onChange={(e) => setColumn(e.target.value)}>
+              <option value="">Todas las columnas</option>
+              {cols.map((c, i) => (
+                <option key={i} value={String(i)}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <div className="replacechecks">
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={caseSensitive}
+                onChange={(e) => setCaseSensitive(e.target.checked)}
+              />
+              Distinguir mayúsculas
+            </label>
+            <label className="check">
+              <input type="checkbox" checked={regex} onChange={(e) => setRegex(e.target.checked)} />
+              Expresión regular
+            </label>
+            {hasFilter && (
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={filteredOnly}
+                  onChange={(e) => setFilteredOnly(e.target.checked)}
+                />
+                Solo en la vista actual
+              </label>
+            )}
+          </div>
+          {error && (
+            <div role="alert" className="validation">
+              {error}
+            </div>
+          )}
+          {preview && !error && (
+            <div className={preview.capped ? 'readwarning' : 'replacepreview'} role="status">
+              {preview.capped ? (
+                <>
+                  <AlertTriangle />
+                  Supera el límite de 200.000 celdas en memoria. Filtra primero la tabla para acotarlo.
+                </>
+              ) : preview.cells === 0 ? (
+                'No hay cambios que aplicar con ese criterio.'
+              ) : (
+                `${n(preview.matches)} ${preview.matches === 1 ? 'coincidencia' : 'coincidencias'} en ${n(preview.cells)} ${preview.cells === 1 ? 'celda' : 'celdas'} (${n(preview.rows)} ${preview.rows === 1 ? 'fila' : 'filas'}).`
+              )}
+            </div>
+          )}
+          <div className="hint">
+            Todos los cambios se aplican juntos y pueden revertirse con un solo Deshacer. El archivo original
+            permanece intacto.
+          </div>
+        </div>
+        <footer>
+          <button type="button" className="btn" disabled={running} onClick={close}>
+            Cancelar
+          </button>
+          <button
+            type="submit"
+            className="btn primary"
+            disabled={!find || running || !!preview?.capped || (preview !== null && preview.cells === 0)}
+          >
+            Reemplazar todo
+          </button>
+        </footer>
+      </form>
     </Dialog>
   )
 }
@@ -545,7 +777,9 @@ export function Shortcuts({ close }: { close: () => void }) {
           ['Abrir archivo', mod + ' O'],
           ['Abrir con vista previa', mod + ' ⇧ O'],
           ['Buscar', mod + ' F'],
+          ['Buscar y reemplazar', mod + ' H'],
           ['Filtros avanzados', mod + ' ⇧ F'],
+          ['Ordenar por varias columnas', '⇧ Clic en cabecera'],
           ['Ir a una fila', mod + ' G'],
           ['Editar celda', 'Intro o doble clic'],
           ['Salto de línea', '⇧ Intro'],

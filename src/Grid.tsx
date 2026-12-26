@@ -14,10 +14,24 @@ import {
   EyeOff,
   Filter,
   BarChart3,
+  Pin,
+  PinOff,
+  ArrowLeft,
+  ArrowRight,
   SearchX,
   X,
 } from 'lucide-react'
-import { type Doc, type Row, type Sort, type Prefs, request, n } from './model'
+import {
+  type Doc,
+  type Row,
+  type Sort,
+  type Prefs,
+  type SelectionSummary,
+  getSorts,
+  parseCellNumber,
+  request,
+  n,
+} from './model'
 import type { StructureAction } from './Structure'
 import { ColIcon } from './controls'
 
@@ -49,9 +63,10 @@ type Props = {
   manage: (action: StructureAction) => void
   editFields: (row: number, values: [number, string][]) => void
   edit: (row: number, col: number, value: string) => void
-  sort: (s: Sort | null) => void
+  sort: (s: Sort[]) => void
   filter: (column: number) => void
   stats: (column: number) => void
+  onSummary: (summary: SelectionSummary | null) => void
   patch: (p: Partial<Doc>) => void
   clear: () => void
   report: (error: string) => void
@@ -78,36 +93,54 @@ export function Grid({
   sort,
   filter,
   stats,
+  onSummary,
   patch,
   clear,
   report,
   position,
 }: Props) {
-  const { id, info, hidden, widths } = doc
+  const { id, info, hidden, widths, order } = doc
+  const sorts = getSorts(doc)
   const { count, revision } = info.status
   const rh = { compact: 31, normal: 40, wide: 49 }[density]
   const root = useRef<HTMLDivElement>(null)
   const [vp, setVp] = useState({ w: 0, h: 0, x: 0, y: 0, top: 0 })
   const [selected, select] = useState<Selection | null>(null)
+  const [anchor, setAnchor] = useState<Point | null>(null)
+  const dragging = useRef(false)
+  const [dragCol, setDragCol] = useState<number | null>(null)
+  const [dropTarget, setDropTarget] = useState<{ col: number; after: boolean } | null>(null)
   const [editor, setEditor] = useState<Editor | null>(null)
   const [menu, setMenu] = useState<{ col: number; x: number; y: number; row?: number } | null>(null)
   const [data, setData] = useState<Data | null>(null)
   const [message, setMessage] = useState('')
   const gutter = Math.max(54, String(n(info.status.total)).length * 7 + 16)
+  const fullOrder = useMemo(() => {
+    const valid = order.filter((i) => i >= 0 && i < info.columns.length)
+    const seen = new Set(valid)
+    const result = [...valid]
+    for (let i = 0; i < info.columns.length; i++) {
+      if (!seen.has(i)) result.push(i)
+    }
+    return result
+  }, [order, info.columns.length])
   const { cols, width } = useMemo(() => {
     const omit = new Set(hidden)
-    const shown = info.columns
-      .map((c, i) => ({
-        ...c,
-        i,
-        w:
-          widths[i] ??
-          (info.path
-            ? Math.max(c.width, c.kind === 'date' ? 126 : 0)
-            : ([114, 126, 163, 120, 181, 125, 124, 134][info.columnKeys[i]] ?? c.width)),
-        left: 0,
-      }))
-      .filter((c) => !omit.has(c.i))
+    const shown = fullOrder
+      .filter((i) => !omit.has(i))
+      .map((i) => {
+        const c = info.columns[i]
+        return {
+          ...c,
+          i,
+          w:
+            widths[i] ??
+            (info.path
+              ? Math.max(c.width, c.kind === 'date' ? 126 : 0)
+              : ([114, 126, 163, 120, 181, 125, 124, 134][info.columnKeys[i]] ?? c.width)),
+          left: 0,
+        }
+      })
     const extra = Math.max(0, vp.w - shown.reduce((sum, c) => sum + c.w, gutter))
     let left = gutter
     shown.forEach((c, j) => {
@@ -119,7 +152,8 @@ export function Grid({
       left += c.w
     })
     return { cols: shown, width: left }
-  }, [info.columns, info.columnKeys, info.path, hidden, widths, vp.w, gutter])
+  }, [info.columns, info.columnKeys, info.path, fullOrder, hidden, widths, vp.w, gutter])
+  const frozen = Math.min(doc.frozen ?? 0, Math.max(0, cols.length - 1))
   const stageH = Math.min(CAP, count * rh)
   const h = Math.max(1, vp.h - HEAD)
   const maxY = Math.max(0, count * rh - h)
@@ -163,9 +197,11 @@ export function Grid({
   const first = Math.min(Math.max(0, count - 1), Math.floor(vp.y / rh))
   const base = Math.max(0, Math.floor(first / STEP) * STEP - 16)
   const limit = Math.min(256, Math.ceil(h / rh) + 2 * STEP)
-  const visible = cols.filter((c) => c.left + c.w >= vp.x + gutter - 150 && c.left <= vp.x + vp.w + 150)
-  const from = visible[0]?.i ?? 0,
-    to = (visible.at(-1)?.i ?? 0) + 1
+  const visible = cols.filter(
+    (c, j) => j < frozen || (c.left + c.w >= vp.x + gutter - 150 && c.left <= vp.x + vp.w + 150),
+  )
+  const from = visible.length ? Math.min(...visible.map((c) => c.i)) : 0
+  const to = visible.length ? Math.max(...visible.map((c) => c.i)) + 1 : 0
   const available = Math.max(0, Math.min(limit, count - base))
   useEffect(() => {
     if (!available || !visible.length) return
@@ -194,10 +230,18 @@ export function Grid({
       return () => window.removeEventListener('pointerdown', hide)
     }
   }, [menu])
+  useEffect(() => {
+    const stopDrag = () => {
+      dragging.current = false
+    }
+    window.addEventListener('mouseup', stopDrag)
+    return () => window.removeEventListener('mouseup', stopDrag)
+  }, [])
   useLayoutEffect(() => {
     api.current = {
       resetSelection() {
         select(null)
+        setAnchor(null)
         setMenu(null)
       },
       reveal(index, col) {
@@ -213,6 +257,7 @@ export function Grid({
       go(index) {
         scroll(index * rh)
         select(null)
+        setAnchor(null)
         root.current?.focus({ preventScroll: true })
       },
     }
@@ -221,6 +266,64 @@ export function Grid({
     }
   })
   const getRow = (i: number) => (data?.rev === revision ? data.rows[i - data.base] : undefined)
+  const range = useMemo(() => {
+    if (!selected) return null
+    const a = anchor ?? { index: selected.index, col: selected.col }
+    const ciA = cols.findIndex((c) => c.i === a.col)
+    const ciB = cols.findIndex((c) => c.i === selected.col)
+    if (ciA < 0 || ciB < 0) return null
+    return {
+      r0: Math.min(a.index, selected.index),
+      r1: Math.max(a.index, selected.index),
+      c0: Math.min(ciA, ciB),
+      c1: Math.max(ciA, ciB),
+    }
+  }, [selected, anchor, cols])
+  const selectionSummary = useMemo<SelectionSummary | null>(() => {
+    if (!range || !data || data.rev !== revision) return null
+    const totalCells = (range.r1 - range.r0 + 1) * (range.c1 - range.c0 + 1)
+    if (totalCells < 2) return null
+    let nonEmpty = 0
+    let numericCount = 0
+    let sum = 0
+    let partial = false
+    const rowLimit = Math.min(range.r1, range.r0 + 499)
+    if (rowLimit < range.r1) partial = true
+    for (let r = range.r0; r <= rowLimit; r++) {
+      const row = data.rows[r - data.base]
+      if (!row) {
+        partial = true
+        continue
+      }
+      for (let cj = range.c0; cj <= range.c1; cj++) {
+        const colIdx = cols[cj].i
+        if (colIdx < data.from || colIdx >= data.to) {
+          partial = true
+          continue
+        }
+        const val = row.cells[colIdx - data.from] ?? ''
+        if (val.length > 0) {
+          nonEmpty++
+          const num = parseCellNumber(val)
+          if (num !== null) {
+            numericCount++
+            sum += num
+          }
+        }
+      }
+    }
+    return {
+      cells: totalCells,
+      nonEmpty,
+      numericCount,
+      sum,
+      avg: numericCount ? sum / numericCount : 0,
+      partial,
+    }
+  }, [range, data, revision, cols])
+  useEffect(() => {
+    onSummary(selectionSummary)
+  }, [selectionSummary])
   // Filtering or sorting can move a row after the user edits a cell.
   // Never leave destructive keyboard actions pointing at its replacement.
   useLayoutEffect(() => {
@@ -230,19 +333,54 @@ export function Grid({
       selected.index >= count ||
       !cols.some((c) => c.i === selected.col) ||
       (row && selected.id !== -1 && selected.id !== row.id)
-    )
+    ) {
       select(null)
-    else if (row && selected.id === -1) select({ ...selected, id: row.id })
+      setAnchor(null)
+    } else if (row && selected.id === -1) select({ ...selected, id: row.id })
   }, [selected, data, revision, count, cols])
-  function move(index: number, col: number) {
+  function moveColumn(col: number, targetCol: number, after: boolean) {
+    if (col === targetCol) return
+    const next = fullOrder.filter((i) => i !== col)
+    const idx = next.indexOf(targetCol)
+    if (idx < 0) return
+    next.splice(idx + (after ? 1 : 0), 0, col)
+    patch({ order: next })
+  }
+  function shiftColumn(col: number, delta: -1 | 1) {
+    const j = cols.findIndex((c) => c.i === col)
+    const target = cols[j + delta]
+    if (!target) return
+    moveColumn(col, target.i, delta > 0)
+  }
+  function toggleSort(col: number, append: boolean, desc?: boolean) {
+    const idx = sorts.findIndex((s) => s.column === col)
+    if (!append) {
+      sort([{ column: col, desc: desc ?? (idx >= 0 ? !sorts[idx].desc : false) }])
+      return
+    }
+    if (idx >= 0) {
+      const next = [...sorts]
+      next[idx] = { column: col, desc: desc ?? !sorts[idx].desc }
+      sort(next)
+    } else {
+      sort([...sorts, { column: col, desc: desc ?? false }])
+    }
+  }
+  function move(index: number, col: number, extend = false) {
     const el = root.current!,
       c = cols.find((c) => c.i === col)
     if (!c || !count) return
     index = Math.max(0, Math.min(count - 1, index))
     if (index * rh < vp.y) scroll(index * rh)
     if ((index + 1) * rh > vp.y + h) scroll((index + 1) * rh - h)
-    if (c.left < el.scrollLeft + gutter) el.scrollLeft = c.left - gutter
-    if (c.left + c.w > el.scrollLeft + vp.w) el.scrollLeft = c.left + c.w - vp.w
+    const colPos = cols.findIndex((x) => x.i === col)
+    if (colPos >= frozen) {
+      const frozenRight = frozen > 0 ? cols[frozen - 1].left + cols[frozen - 1].w : gutter
+      if (c.left < el.scrollLeft + frozenRight) el.scrollLeft = Math.max(0, c.left - frozenRight)
+      if (c.left + c.w > el.scrollLeft + vp.w) el.scrollLeft = c.left + c.w - vp.w
+    }
+    if (extend && selected && !anchor) setAnchor({ index: selected.index, col: selected.col })
+    else if (!extend) setAnchor(null)
     select({ index, col, id: getRow(index)?.id ?? -1 })
     el.focus({ preventScroll: true })
   }
@@ -334,30 +472,61 @@ export function Grid({
         </div>
         {row &&
           visible.map((c) => {
-            const col = c.i,
-              display = row.cells[col - data!.from] ?? ''
+            const col = c.i
+            const ci = cols.findIndex((x) => x.i === col)
+            const isFrozen = ci >= 0 && ci < frozen
+            const isFreezeEdge = frozen > 0 && ci === frozen - 1
+            const display = row.cells[col - data!.from] ?? ''
             const active = selected?.index === i && selected.col === col
+            const inRange =
+              !!range &&
+              (range.r1 > range.r0 || range.c1 > range.c0) &&
+              i >= range.r0 &&
+              i <= range.r1 &&
+              ci >= range.c0 &&
+              ci <= range.c1
             const status = c.kind === 'status' ? stateColor[display.toLowerCase()] : undefined
             return (
               <div
                 key={col}
                 role="gridcell"
-                aria-selected={active}
+                aria-selected={active || inRange}
                 style={{ width: c.w, left: c.left }}
                 className={
-                  'td ' + c.kind + (active ? ' selected' : '') + (row.changed.includes(col) ? ' changed' : '')
+                  'td ' +
+                  c.kind +
+                  (isFrozen ? ' frozen' : '') +
+                  (isFreezeEdge ? ' freeze-edge' : '') +
+                  (inRange ? ' inrange' : '') +
+                  (active ? ' selected' : '') +
+                  (row.changed.includes(col) ? ' changed' : '')
                 }
                 title={display.length > 18 ? display : undefined}
                 onMouseDown={(e) => {
                   if (e.button === 0) {
                     e.preventDefault()
                     root.current?.focus({ preventScroll: true })
+                    if (e.shiftKey && selected) {
+                      if (!anchor) setAnchor({ index: selected.index, col: selected.col })
+                      select({ index: i, col, id: row.id })
+                    } else {
+                      dragging.current = true
+                      setAnchor({ index: i, col })
+                      select({ index: i, col, id: row.id })
+                    }
+                  }
+                }}
+                onMouseEnter={() => {
+                  if (dragging.current) {
                     select({ index: i, col, id: row.id })
                   }
                 }}
                 onContextMenu={(e) => {
                   e.preventDefault()
-                  select({ index: i, col, id: row.id })
+                  if (!inRange) {
+                    setAnchor(null)
+                    select({ index: i, col, id: row.id })
+                  }
                   rowMenu(row, e.clientX, e.clientY, col)
                 }}
                 onDoubleClick={() => begin(i, col)}
@@ -412,9 +581,35 @@ export function Grid({
         }
       }}
       onCopy={(e) => {
-        if (!editor && selected) {
+        if (!editor && selected && data) {
+          if (range && (range.r1 > range.r0 || range.c1 > range.c0)) {
+            const totalCells = (range.r1 - range.r0 + 1) * (range.c1 - range.c0 + 1)
+            if (totalCells > 5000) {
+              report('La selección supera las 5.000 celdas para copiar.')
+              return
+            }
+            const lines: string[] = []
+            for (let r = range.r0; r <= range.r1; r++) {
+              const row = data.rows[r - data.base]
+              if (!row) {
+                report('Desplázate para cargar el rango completo antes de copiar.')
+                return
+              }
+              const vals: string[] = []
+              for (let cj = range.c0; cj <= range.c1; cj++) {
+                const colIdx = cols[cj].i
+                vals.push(
+                  colIdx >= data.from && colIdx < data.to ? (row.cells[colIdx - data.from] ?? '') : '',
+                )
+              }
+              lines.push(vals.join('\t'))
+            }
+            e.preventDefault()
+            e.clipboardData.setData('text/plain', lines.join('\n'))
+            return
+          }
           const row = getRow(selected.index)
-          if (row && data && selected.col >= data.from && selected.col < data.to) {
+          if (row && selected.col >= data.from && selected.col < data.to) {
             e.preventDefault()
             if (row.truncated.includes(selected.col)) {
               const load = full(row, selected.col)
@@ -443,6 +638,7 @@ export function Grid({
         if (editor || e.target !== root.current) return
         if (e.key === 'Escape') {
           select(null)
+          setAnchor(null)
           setMenu(null)
           return
         }
@@ -463,25 +659,25 @@ export function Grid({
           case 'ArrowRight':
           case 'Tab':
             j += e.key === 'ArrowLeft' || (e.key === 'Tab' && e.shiftKey) ? -1 : 1
-            move(index, cols[Math.max(0, Math.min(cols.length - 1, j))].i)
+            move(index, cols[Math.max(0, Math.min(cols.length - 1, j))].i, e.shiftKey && e.key !== 'Tab')
             break
           case 'ArrowDown':
-            move(index + 1, col)
+            move(index + 1, col, e.shiftKey)
             break
           case 'ArrowUp':
-            move(index - 1, col)
+            move(index - 1, col, e.shiftKey)
             break
           case 'PageDown':
-            move(index + Math.floor(h / rh), col)
+            move(index + Math.floor(h / rh), col, e.shiftKey)
             break
           case 'PageUp':
-            move(index - Math.floor(h / rh), col)
+            move(index - Math.floor(h / rh), col, e.shiftKey)
             break
           case 'Home':
-            move(0, col)
+            move(0, col, e.shiftKey)
             break
           case 'End':
-            move(count - 1, col)
+            move(count - 1, col, e.shiftKey)
             break
           case 'Backspace':
           case 'Delete':
@@ -501,54 +697,101 @@ export function Grid({
         <div style={{ width: gutter }} className="index sticky">
           #
         </div>
-        {visible.map((c) => (
-          <div
-            role="columnheader"
-            key={c.i}
-            className={'th' + (doc.sort?.column === c.i ? ' sorted' : '')}
-            style={{ width: c.w, left: c.left }}
-          >
-            <button
-              onContextMenu={(e) => {
+        {visible.map((c) => {
+          const ci = cols.findIndex((x) => x.i === c.i)
+          const isFrozen = ci >= 0 && ci < frozen
+          const isFreezeEdge = frozen > 0 && ci === frozen - 1
+          const sortIdx = sorts.findIndex((s) => s.column === c.i)
+          const sortEntry = sortIdx >= 0 ? sorts[sortIdx] : undefined
+          const dropClass = dropTarget?.col === c.i ? (dropTarget.after ? ' drop-after' : ' drop-before') : ''
+          return (
+            <div
+              role="columnheader"
+              key={c.i}
+              draggable
+              onDragStart={(e) => {
+                setDragCol(c.i)
+                e.dataTransfer.effectAllowed = 'move'
+              }}
+              onDragEnd={() => {
+                setDragCol(null)
+                setDropTarget(null)
+              }}
+              onDragOver={(e) => {
+                if (dragCol === null || dragCol === c.i) return
                 e.preventDefault()
-                e.currentTarget.click()
+                const box = e.currentTarget.getBoundingClientRect()
+                setDropTarget({ col: c.i, after: e.clientX > box.left + box.width / 2 })
               }}
-              onClick={(e) => {
-                const r = e.currentTarget.getBoundingClientRect()
-                setMenu({
-                  col: c.i,
-                  x: Math.min(window.innerWidth - 241, r.left),
-                  y: Math.min(window.innerHeight - 336, r.bottom + 4),
-                })
+              onDrop={(e) => {
+                if (dragCol === null) return
+                e.preventDefault()
+                const box = e.currentTarget.getBoundingClientRect()
+                moveColumn(dragCol, c.i, e.clientX > box.left + box.width / 2)
+                setDragCol(null)
+                setDropTarget(null)
               }}
+              className={
+                'th' +
+                (sortEntry ? ' sorted' : '') +
+                (isFrozen ? ' frozen' : '') +
+                (isFreezeEdge ? ' freeze-edge' : '') +
+                dropClass
+              }
+              style={{ width: c.w, left: c.left }}
             >
-              <ColIcon kind={c.kind} />
-              <span className="ellipsis">{c.name}</span>
-              {doc.sort?.column === c.i ? (
-                doc.sort.desc ? (
-                  <ArrowDown />
+              <button
+                onContextMenu={(e) => {
+                  e.preventDefault()
+                  const r = e.currentTarget.getBoundingClientRect()
+                  setMenu({
+                    col: c.i,
+                    x: Math.min(window.innerWidth - 241, r.left),
+                    y: Math.min(window.innerHeight - 420, r.bottom + 4),
+                  })
+                }}
+                onClick={(e) => {
+                  if (e.shiftKey && !busy && info.status.ready) {
+                    toggleSort(c.i, true)
+                    return
+                  }
+                  const r = e.currentTarget.getBoundingClientRect()
+                  setMenu({
+                    col: c.i,
+                    x: Math.min(window.innerWidth - 241, r.left),
+                    y: Math.min(window.innerHeight - 420, r.bottom + 4),
+                  })
+                }}
+              >
+                <ColIcon kind={c.kind} />
+                <span className="ellipsis">{c.name}</span>
+                {sortEntry ? (
+                  <>
+                    {sortEntry.desc ? <ArrowDown /> : <ArrowUp />}
+                    {sorts.length > 1 && <span className="sortorder">{sortIdx + 1}</span>}
+                  </>
                 ) : (
-                  <ArrowUp />
-                )
-              ) : (
-                <ChevronDown className="chev" />
-              )}
-            </button>
-            <span
-              className="resize"
-              title="Arrastra para cambiar el ancho"
-              onDoubleClick={() => adjust(c.i, c.width)}
-              onPointerDown={(e) => {
-                const x = e.clientX
-                const move = (ev: PointerEvent) => adjust(c.i, c.w + ev.clientX - x)
-                window.addEventListener('pointermove', move)
-                window.addEventListener('pointerup', () => window.removeEventListener('pointermove', move), {
-                  once: true,
-                })
-              }}
-            />
-          </div>
-        ))}
+                  <ChevronDown className="chev" />
+                )}
+              </button>
+              <span
+                className="resize"
+                title="Arrastra para cambiar el ancho"
+                onDoubleClick={() => adjust(c.i, c.width)}
+                onPointerDown={(e) => {
+                  const x = e.clientX
+                  const move = (ev: PointerEvent) => adjust(c.i, c.w + ev.clientX - x)
+                  window.addEventListener('pointermove', move)
+                  window.addEventListener(
+                    'pointerup',
+                    () => window.removeEventListener('pointermove', move),
+                    { once: true },
+                  )
+                }}
+              />
+            </div>
+          )
+        })}
       </div>
       <div className="stage" style={{ height: stageH, width }}>
         {rowViews}
@@ -653,20 +896,26 @@ export function Grid({
             <>
               <button
                 disabled={busy || !info.status.ready}
-                onClick={() => sort({ column: menu.col, desc: false })}
+                onClick={() => toggleSort(menu.col, false, false)}
               >
                 <ArrowDownAZ />
                 Orden ascendente
               </button>
-              <button
-                disabled={busy || !info.status.ready}
-                onClick={() => sort({ column: menu.col, desc: true })}
-              >
+              <button disabled={busy || !info.status.ready} onClick={() => toggleSort(menu.col, false, true)}>
                 <ArrowUpZA />
                 Orden descendente
               </button>
-              {doc.sort && (
-                <button disabled={busy || !info.status.ready} onClick={() => sort(null)}>
+              {sorts.length > 0 && !sorts.some((s) => s.column === menu.col) && (
+                <button
+                  disabled={busy || !info.status.ready}
+                  onClick={() => toggleSort(menu.col, true, false)}
+                >
+                  <ArrowDownAZ />
+                  Añadir al orden (asc)
+                </button>
+              )}
+              {sorts.length > 0 && (
+                <button disabled={busy || !info.status.ready} onClick={() => sort([])}>
                   <X />
                   Quitar orden
                 </button>
@@ -679,6 +928,33 @@ export function Grid({
               <button disabled={busy || !info.status.ready} onClick={() => stats(menu.col)}>
                 <BarChart3 />
                 Estadísticas de columna
+              </button>
+              <button
+                disabled={cols.length <= 1}
+                onClick={() => patch({ frozen: cols.findIndex((c) => c.i === menu.col) + 1 })}
+              >
+                <Pin />
+                Fijar hasta aquí
+              </button>
+              {frozen > 0 && (
+                <button onClick={() => patch({ frozen: 0 })}>
+                  <PinOff />
+                  Desfijar columnas
+                </button>
+              )}
+              <button
+                disabled={cols.findIndex((c) => c.i === menu.col) <= 0}
+                onClick={() => shiftColumn(menu.col, -1)}
+              >
+                <ArrowLeft />
+                Mover a la izquierda
+              </button>
+              <button
+                disabled={cols.findIndex((c) => c.i === menu.col) >= cols.length - 1}
+                onClick={() => shiftColumn(menu.col, 1)}
+              >
+                <ArrowRight />
+                Mover a la derecha
               </button>
               <button disabled={cols.length === 1} onClick={() => patch({ hidden: [...hidden, menu.col] })}>
                 <EyeOff />

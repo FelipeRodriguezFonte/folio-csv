@@ -950,3 +950,131 @@ fn column_stats_covers_numeric_filtered_edited_projected_and_unique_cap() {
     assert_eq!(capped.unique, 100_000);
     assert!(capped.top.is_empty());
 }
+
+#[test]
+fn multi_column_sort_ties_edit_reposition_and_remove_column() {
+    let (_f, d) = open(
+        b"id;ciudad;importe\n1;Vigo;10\n2;Madrid;50\n3;Vigo;30\n4;Madrid;20\n5;Vigo;20\n",
+        Format::default(),
+    );
+    let sorts = vec![
+        Sort {
+            column: 1,
+            desc: false,
+        },
+        Sort {
+            column: 2,
+            desc: true,
+        },
+    ];
+    let s = d.query_multi(Query::default(), sorts).unwrap();
+    assert_eq!(s.count, 5);
+    let ids = || {
+        d.page(0, 10, 0, 1)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.cells[0].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(), ["2", "4", "3", "5", "1"]);
+
+    // Edit row id=1 (logical index 0) importe from 10 -> 100; moves ahead of row 3 in Vigo group.
+    d.edit(0, 2, "100".into()).unwrap();
+    assert_eq!(ids(), ["2", "4", "1", "3", "5"]);
+    d.history(false).unwrap();
+    assert_eq!(ids(), ["2", "4", "3", "5", "1"]);
+    d.history(true).unwrap();
+    assert_eq!(ids(), ["2", "4", "1", "3", "5"]);
+
+    // Removing the secondary sorted column cleanly resets the sort view.
+    d.structure(RemoveColumn { at: 2 }).unwrap();
+    assert!(d.info().sorts.is_empty());
+    assert!(d.info().sort.is_none());
+}
+
+#[test]
+fn replace_all_literal_regex_filtered_atomic_undo_and_no_dollar_expansion() {
+    use folio_csv::engine::ReplaceRequest;
+    let (_f, d) = open(
+        b"id;ciudad;nota\n1;Madrid;PED-10\n2;Vigo;PED-20\n3;Madrid;PED-30\n4;Madrid;PED-40\n",
+        Format::default(),
+    );
+
+    // Dry run must report exact counts without mutating.
+    let dry = d
+        .replace_all(ReplaceRequest {
+            find: "PED-".into(),
+            replace: "$1".into(),
+            column: Some(2),
+            dry_run: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(dry.matches, 4);
+    assert_eq!(dry.cells, 4);
+    assert_eq!(dry.rows, 4);
+    assert!(!dry.capped);
+    assert_eq!(d.status().changes, 0);
+
+    // Plain replacement with "$1" must NOT expand regex capture groups.
+    let lit = d
+        .replace_all(ReplaceRequest {
+            find: "PED-".into(),
+            replace: "$1-".into(),
+            column: Some(2),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(lit.cells, 4);
+    assert_eq!(d.cell(0, 2).unwrap(), "$1-10");
+    assert_eq!(d.cell(1, 2).unwrap(), "$1-20");
+
+    // Single Undo reverts all 4 rows at once.
+    d.history(false).unwrap();
+    assert_eq!(d.cell(0, 2).unwrap(), "PED-10");
+    assert_eq!(d.cell(1, 2).unwrap(), "PED-20");
+    assert_eq!(d.status().changes, 0);
+
+    // Filtered regex replacement only touches matching rows and supports capture groups.
+    d.query(
+        q(r#"{"groups":[{"rules":[{"column":1,"op":"eq","value":"Madrid"}]}]}"#),
+        Some(Sort {
+            column: 0,
+            desc: true,
+        }),
+    )
+    .unwrap();
+    let rx = d
+        .replace_all(ReplaceRequest {
+            find: r"PED-(\d+)".into(),
+            replace: "M-$1".into(),
+            column: Some(2),
+            regex: true,
+            filtered_only: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(rx.cells, 3);
+    assert_eq!(d.cell(0, 2).unwrap(), "M-10");
+    assert_eq!(d.cell(1, 2).unwrap(), "PED-20"); // Vigo untouched
+    assert_eq!(d.cell(2, 2).unwrap(), "M-30");
+    assert_eq!(d.cell(3, 2).unwrap(), "M-40");
+
+    // Undo reverts all 3 Madrid rows atomically.
+    d.history(false).unwrap();
+    assert_eq!(d.cell(0, 2).unwrap(), "PED-10");
+    assert_eq!(d.cell(2, 2).unwrap(), "PED-30");
+    assert_eq!(d.cell(3, 2).unwrap(), "PED-40");
+
+    // Reverting a cell back to its original value via replace clears its change marker.
+    d.edit(0, 2, "TEMP".into()).unwrap();
+    assert_eq!(d.status().changes, 1);
+    d.replace_all(ReplaceRequest {
+        find: "TEMP".into(),
+        replace: "PED-10".into(),
+        column: Some(2),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(d.status().changes, 0);
+}

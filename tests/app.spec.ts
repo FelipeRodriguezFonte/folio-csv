@@ -584,3 +584,53 @@ test('cambia entre temas visuales y persiste el tema elegido', async ({ page }) 
   await page.reload()
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'midnight')
 })
+
+test('ordenación por varias columnas, fijar y reordenar columnas', async ({ page }) => {
+  await page.getByRole('button', { name: 'Ordenar', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Columna', { exact: true }).selectOption({ label: 'Ciudad' })
+  await dialog.getByLabel('Orden', { exact: true }).selectOption('asc')
+  await dialog.getByRole('button', { name: 'Añadir criterio' }).click()
+  await dialog.getByLabel('Columna 2', { exact: true }).selectOption({ label: 'Importe' })
+  await dialog.getByLabel('Orden 2', { exact: true }).selectOption('desc')
+  await dialog.getByRole('button', { name: 'Ordenar', exact: true }).click()
+
+  await expect(page.locator('.activebar')).toContainText('Ciudad ↑ · Importe ↓')
+  await expect(page.getByRole('columnheader', { name: /Ciudad/ }).locator('.sortorder')).toHaveText('1')
+  await expect(page.getByRole('columnheader', { name: /Importe/ }).locator('.sortorder')).toHaveText('2')
+
+  await page.getByRole('button', { name: 'Pedido', exact: true }).click()
+  await page.getByRole('button', { name: 'Fijar hasta aquí' }).click()
+  await expect(page.getByRole('columnheader', { name: /Pedido/ })).toHaveClass(/frozen/)
+
+  await page.getByRole('button', { name: 'Fecha', exact: true }).click()
+  await page.getByRole('button', { name: 'Mover a la derecha' }).click()
+  const thirdHeader = page.getByRole('columnheader').nth(2)
+  await expect(thirdHeader).toContainText('Fecha')
+})
+
+test('buscar y reemplazar con vista previa y deshacer atómico', async ({ page }) => {
+  await page.getByRole('button', { name: 'Reemplazar', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Buscar', { exact: true }).fill('En tránsito')
+  await dialog.getByLabel('Reemplazar por', { exact: true }).fill('En reparto')
+  await dialog.getByLabel('Columna', { exact: true }).selectOption({ label: 'Estado' })
+  await expect(dialog.locator('.replacepreview')).toContainText('coincidencias')
+  await dialog.getByRole('button', { name: 'Reemplazar todo' }).click()
+  await expect(page.locator('.toast')).toContainText('Reemplazadas')
+
+  await page.getByLabel('Buscar en la tabla').fill('En reparto')
+  await expect(page.locator('.resultcount')).toHaveText('5.878 de 24.850 filas')
+  await page.getByTitle(/Deshacer/).click()
+  await expect(page.locator('.resultcount')).toHaveText('0 de 24.850 filas')
+})
+
+test('selección de rango muestra resumen instantáneo en la barra inferior', async ({ page }) => {
+  const firstAmount = page.locator('.tr').nth(0).locator('.td.number').nth(1)
+  const thirdAmount = page.locator('.tr').nth(2).locator('.td.number').nth(1)
+  await firstAmount.click()
+  await thirdAmount.click({ modifiers: ['Shift'] })
+  await expect(page.locator('.statusbar .selsummary')).toContainText('3 celdas')
+  await expect(page.locator('.statusbar .selsummary')).toContainText('Suma')
+  await expect(page.locator('.statusbar .selsummary')).toContainText('Media')
+})

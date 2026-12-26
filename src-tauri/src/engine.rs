@@ -4,6 +4,7 @@ mod indexing;
 mod json;
 mod preview;
 mod query;
+mod replace;
 mod stats;
 mod structure;
 use csv::{ByteRecord, ReaderBuilder};
@@ -13,6 +14,7 @@ use json::JsonKind;
 pub use preview::Preview;
 use query::Cache;
 pub use query::Execution;
+pub use replace::{ReplaceRequest, ReplaceResult};
 use serde::{Deserialize, Serialize};
 pub use stats::ColumnStats;
 use std::collections::{BTreeMap, HashMap};
@@ -85,9 +87,10 @@ pub struct Info {
     pub defaults: Vec<String>,
     pub query: Query,
     pub sort: Option<Sort>,
+    pub sorts: Vec<Sort>,
     pub status: Status,
 }
-#[derive(Serialize, Debug)]
+#[derive(Clone, Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
     pub total: u64,
@@ -178,7 +181,7 @@ struct View {
     query: Option<Query>,
     execution: Option<Execution>,
     filter: Option<filter::Filter>,
-    sort: Option<Sort>,
+    sorts: Vec<Sort>,
     ids: Option<Arc<Vec<u64>>>,
     revision: u64,
 }
@@ -649,7 +652,8 @@ impl Document {
                 .collect(),
             column_keys: (0..status.width).map(|i| h.layout.key(i)).collect(),
             query: v.query.clone().unwrap_or_default(),
-            sort: v.sort.clone(),
+            sort: v.sorts.first().cloned(),
+            sorts: v.sorts.clone(),
             name: self
                 .path
                 .as_ref()
@@ -912,17 +916,17 @@ impl Document {
         let mut next = None;
         self.read_logical(&mut r, &mut next, id, &mut row, &h.layout, &h.edits)?;
         let matches = view.filter.as_ref().is_none_or(|f| f.matches(&row));
-        if let Some(sort) = &view.sort {
+        if !view.sorts.is_empty() {
             let old = ids.iter().position(|v| *v == id);
             let mut left = 0;
             if matches {
-                let key = self.sort_key(&row, id, sort, &h.layout);
+                let key = self.sort_key(&row, id, &view.sorts, &h.layout);
                 let mut right = ids.len() - usize::from(old.is_some());
                 while left < right {
                     let mid = left + (right - left) / 2;
                     let other = ids[mid + usize::from(old.is_some_and(|p| mid >= p))];
                     self.read_logical(&mut r, &mut next, other, &mut row, &h.layout, &h.edits)?;
-                    if self.sort_key(&row, other, sort, &h.layout) < key {
+                    if self.sort_key(&row, other, &view.sorts, &h.layout) < key {
                         left = mid + 1;
                     } else {
                         right = mid;
@@ -950,9 +954,15 @@ impl Document {
         Ok(())
     }
 
-    fn sort_key(&self, row: &ByteRecord, id: u64, sort: &Sort, layout: &Layout) -> Key {
-        let numeric = layout.is_numeric(sort.column, &self.columns);
-        Key::new(text(row, sort.column), id, numeric, sort.desc)
+    fn sort_key(&self, row: &ByteRecord, id: u64, sorts: &[Sort], layout: &Layout) -> Key {
+        let parts = sorts
+            .iter()
+            .map(|sort| {
+                let numeric = layout.is_numeric(sort.column, &self.columns);
+                KeyPart::new(text(row, sort.column), numeric, sort.desc)
+            })
+            .collect();
+        Key { id, parts }
     }
     fn start(&self) -> u64 {
         self.work.store(0, Relaxed);
@@ -1148,14 +1158,13 @@ impl Document {
 
 // Sorted runs keep long strings and variable-width sort keys off the heap for large files.
 #[derive(Debug)]
-struct Key {
-    id: u64,
+struct KeyPart {
     numeric: Option<f64>,
     text: String,
     desc: bool,
 }
-impl Key {
-    fn new(s: &str, id: u64, numeric: bool, desc: bool) -> Self {
+impl KeyPart {
+    fn new(s: &str, numeric: bool, desc: bool) -> Self {
         let n = if numeric { number(s) } else { None };
         let text = if n.is_some() {
             String::new()
@@ -1165,11 +1174,38 @@ impl Key {
             s.to_lowercase()
         };
         Self {
-            id,
             numeric: n,
             text,
             desc,
         }
+    }
+    fn cmp_part(&self, other: &Self) -> std::cmp::Ordering {
+        let o = match (self.numeric, other.numeric) {
+            (Some(a), Some(b)) => a.total_cmp(&b),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => self.text.cmp(&other.text),
+        };
+        if self.desc {
+            o.reverse()
+        } else {
+            o
+        }
+    }
+}
+#[derive(Debug)]
+struct Key {
+    id: u64,
+    parts: Vec<KeyPart>,
+}
+impl Key {
+    fn mem_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self
+                .parts
+                .iter()
+                .map(|p| size_of::<KeyPart>() + p.text.len())
+                .sum::<usize>()
     }
 }
 impl PartialEq for Key {
@@ -1185,36 +1221,38 @@ impl PartialOrd for Key {
 }
 impl Ord for Key {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        let o = match (self.numeric, other.numeric) {
-            (Some(a), Some(b)) => a.total_cmp(&b),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => self.text.cmp(&other.text),
-        };
-        (if self.desc { o.reverse() } else { o }).then(self.id.cmp(&other.id))
+        for (a, b) in self.parts.iter().zip(&other.parts) {
+            let ord = a.cmp_part(b);
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        self.id.cmp(&other.id)
     }
 }
 struct Run {
     file: std::io::BufReader<File>,
     remain: usize,
-    desc: bool,
+    descs: Vec<bool>,
 }
 fn spill(keys: &mut Vec<Key>) -> Result<Run> {
     keys.sort_unstable();
-    let desc = keys[0].desc;
+    let descs: Vec<bool> = keys[0].parts.iter().map(|p| p.desc).collect();
     let remain = keys.len();
     let mut file = tempfile::tempfile().map_err(err)?;
     {
         let mut w = BufWriter::with_capacity(128 * 1024, &mut file);
         for k in keys.drain(..) {
             w.write_all(&k.id.to_le_bytes()).map_err(err)?;
-            if let Some(n) = k.numeric {
-                w.write_all(&u64::MAX.to_le_bytes()).map_err(err)?;
-                w.write_all(&n.to_le_bytes()).map_err(err)?;
-            } else {
-                w.write_all(&(k.text.len() as u64).to_le_bytes())
-                    .map_err(err)?;
-                w.write_all(k.text.as_bytes()).map_err(err)?;
+            for p in k.parts {
+                if let Some(n) = p.numeric {
+                    w.write_all(&u64::MAX.to_le_bytes()).map_err(err)?;
+                    w.write_all(&n.to_le_bytes()).map_err(err)?;
+                } else {
+                    w.write_all(&(p.text.len() as u64).to_le_bytes())
+                        .map_err(err)?;
+                    w.write_all(p.text.as_bytes()).map_err(err)?;
+                }
             }
         }
         w.flush().map_err(err)?;
@@ -1223,7 +1261,7 @@ fn spill(keys: &mut Vec<Key>) -> Result<Run> {
     Ok(Run {
         file: std::io::BufReader::new(file),
         remain,
-        desc,
+        descs,
     })
 }
 impl Run {
@@ -1235,21 +1273,24 @@ impl Run {
         let mut b = [0; 8];
         self.file.read_exact(&mut b).map_err(err)?;
         let id = u64::from_le_bytes(b);
-        self.file.read_exact(&mut b).map_err(err)?;
-        let len = u64::from_le_bytes(b);
-        let (numeric, text) = if len == u64::MAX {
+        let mut parts = Vec::with_capacity(self.descs.len());
+        for &desc in &self.descs {
             self.file.read_exact(&mut b).map_err(err)?;
-            (Some(f64::from_le_bytes(b)), String::new())
-        } else {
-            let mut bytes = vec![0; len as usize];
-            self.file.read_exact(&mut bytes).map_err(err)?;
-            (None, String::from_utf8(bytes).map_err(err)?)
-        };
-        Ok(Some(Key {
-            id,
-            numeric,
-            text,
-            desc: self.desc,
-        }))
+            let len = u64::from_le_bytes(b);
+            let (numeric, text) = if len == u64::MAX {
+                self.file.read_exact(&mut b).map_err(err)?;
+                (Some(f64::from_le_bytes(b)), String::new())
+            } else {
+                let mut bytes = vec![0; len as usize];
+                self.file.read_exact(&mut bytes).map_err(err)?;
+                (None, String::from_utf8(bytes).map_err(err)?)
+            };
+            parts.push(KeyPart {
+                numeric,
+                text,
+                desc,
+            });
+        }
+        Ok(Some(Key { id, parts }))
     }
 }

@@ -38,10 +38,12 @@ import {
   FileDown,
   SlidersHorizontal,
   CheckCircle2,
+  ReplaceAll,
 } from 'lucide-react'
 import {
   clean,
   newRule,
+  getSorts,
   request,
   sizeText,
   n,
@@ -60,6 +62,7 @@ import {
   type Doc,
   type Format,
   type Info,
+  type SelectionSummary,
   type Status,
   type Sort,
   type SaveOptions,
@@ -73,6 +76,7 @@ import {
   Filters,
   NameDialog,
   Preferences,
+  ReplaceDialog,
   SaveDialog,
   Shortcuts,
   SortDialog,
@@ -86,7 +90,8 @@ import { QueryTime } from './QueryTime'
 import '@fontsource-variable/inter/index.css'
 import './styles.css'
 
-type Modal = 'filters' | 'sort' | 'settings' | 'shortcuts' | 'save' | 'name' | 'goto' | 'format' | 'rename'
+type Modal =
+  'filters' | 'sort' | 'replace' | 'settings' | 'shortcuts' | 'save' | 'name' | 'goto' | 'format' | 'rename'
 type Menu = 'insert' | 'columns' | 'density' | 'view' | 'file'
 type Notice = { message: string; error?: boolean }
 type Task = { label: string; total: number; queryStartedAt?: number }
@@ -107,6 +112,7 @@ function App() {
   const [previewPath, setPreviewPath] = useState<string | null>(null)
   const [structure, setStructure] = useState<StructureAction | null>(null)
   const [columnStats, setColumnStats] = useState<ColumnStats | null>(null)
+  const [selectionSummary, setSelectionSummary] = useState<SelectionSummary | null>(null)
   const [viewIndex, setViewIndex] = useState(0)
   const [filterColumn, setFilterColumn] = useState<number>()
   const [drag, setDrag] = useState(false)
@@ -143,6 +149,7 @@ function App() {
     setPreviewPath(null)
     setStructure(null)
     setColumnStats(null)
+    setSelectionSummary(null)
     setActive(d.id)
     setSearch(d.query.search)
     setPendingSearch(false)
@@ -202,7 +209,19 @@ function App() {
         return
       }
       const views = persisted<View[]>(keyFor(info), info.path ? [] : demoViews)
-      const d: Doc = { id, info, query: clean(), sort: null, views, hidden: [], widths: {}, saved: -1 }
+      const d: Doc = {
+        id,
+        info,
+        query: clean(),
+        sort: null,
+        sorts: [],
+        order: [],
+        frozen: 0,
+        views,
+        hidden: [],
+        widths: {},
+        saved: -1,
+      }
       setDocs((a) => [...a.filter((x) => x.id !== replaces), d])
       switchTo(d)
       if (replaces) {
@@ -358,25 +377,26 @@ function App() {
   function finishTask(id: number, number: number) {
     if (job.current[id] === number) setTasks((a) => ({ ...a, [id]: undefined }))
   }
-  async function run(d: Doc, q: Query, sort: Sort | null) {
+  async function run(d: Doc, q: Query, sorts: Sort[]) {
     const { id } = d
     if (!d.info.status.ready) {
       error('El archivo aún se está leyendo.')
       return
     }
     const filtered = hasFilters(q)
-    const label: QueryTiming['label'] = filtered ? (sort ? 'Filtro y orden' : 'Filtro') : 'Orden'
+    const sorted = sorts.length > 0
+    const label: QueryTiming['label'] = filtered ? (sorted ? 'Filtro y orden' : 'Filtro') : 'Orden'
     const activity = filtered
-      ? sort
+      ? sorted
         ? 'Filtrando y ordenando'
         : 'Filtrando'
-      : sort
+      : sorted
         ? 'Ordenando'
         : 'Restableciendo'
-    const startedAt = filtered || sort ? performance.now() : undefined
+    const startedAt = filtered || sorted ? performance.now() : undefined
     const ticket = startTask(id, activity, d.info.status.total, startedAt)
     try {
-      const status = await request<Status>('query', { id, query: q, sort })
+      const status = await request<Status>('query', { id, query: q, sort: sorts[0] ?? null, sorts })
       if (job.current[id] !== ticket) return
       const timing =
         startedAt === undefined
@@ -384,7 +404,8 @@ function App() {
           : { label, elapsedMs: performance.now() - startedAt, execution: status.execution }
       patch(id, (cur) => ({
         query: q,
-        sort,
+        sort: sorts[0] ?? null,
+        sorts,
         timing,
         info: { ...cur.info, status },
         saved: cur.saved === cur.info.status.revision ? status.revision : cur.saved,
@@ -399,28 +420,32 @@ function App() {
       finishTask(id, ticket)
     }
   }
-  function apply(q: Query, sort = doc?.sort ?? null) {
+  function apply(q: Query, sorts: Sort[] = doc ? getSorts(doc) : []) {
     if (!doc) return
     setPendingSearch(false)
     setMenu(null)
     setSearch(q.search)
-    void run(doc, q, sort)
+    void run(doc, q, sorts)
   }
   useEffect(() => {
     if (!doc || !pendingSearch || !doc.info.status.ready) return
     const t = setTimeout(() => {
       setPendingSearch(false)
-      void run(doc, { ...doc.query, search }, doc.sort)
+      void run(doc, { ...doc.query, search }, getSorts(doc))
     }, 260)
     return () => clearTimeout(t)
   }, [search, active, pendingSearch, doc?.info.status.ready])
   function changedInfo(d: Doc, info: Info, op?: StructureAction) {
     const changedSchema = keyFor(info) !== keyFor(d.info)
-    const reset = (hasFilters(d.query) || !!d.sort) && !hasFilters(info.query) && !info.sort
+    const prevSorts = getSorts(d)
+    const nextSorts = getSorts(info)
+    const reset =
+      (hasFilters(d.query) || prevSorts.length > 0) && !hasFilters(info.query) && nextSorts.length === 0
     const next: Partial<Doc> = {
       info,
       query: info.query.mode ? info.query : { ...info.query, mode: 'all' },
-      sort: info.sort,
+      sort: nextSorts[0] ?? null,
+      sorts: nextSorts,
       timing: reset ? undefined : d.timing,
     }
     if (changedSchema) {
@@ -428,25 +453,36 @@ function App() {
       const map = (i: number) => ids.get(d.info.columnKeys[i]) ?? -1
       next.hidden = d.hidden.map(map).filter((i) => i >= 0)
       if (next.hidden.length === info.columns.length) next.hidden = []
+      const mappedOrder = d.order.map(map).filter((i) => i >= 0)
+      next.order = d.order.length
+        ? [...mappedOrder, ...info.columns.map((_, i) => i).filter((i) => !mappedOrder.includes(i))]
+        : []
+      next.frozen = Math.min(d.frozen, Math.max(0, info.columns.length - next.hidden.length - 1))
       next.widths = Object.fromEntries(
         Object.entries(d.widths)
           .map(([i, w]) => [map(Number(i)), w])
           .filter(([i]) => i >= 0),
       )
       const migrated = d.views
-        .map((v) => ({
-          ...v,
-          query: {
-            ...v.query,
-            groups: v.query.groups.map((g) => ({
-              ...g,
-              rules: g.rules.map((r) => ({ ...r, column: map(r.column) })),
-            })),
-          },
-          sort: v.sort ? { ...v.sort, column: map(v.sort.column) } : null,
-        }))
+        .map((v) => {
+          const vSorts = getSorts(v).map((s) => ({ ...s, column: map(s.column) }))
+          return {
+            ...v,
+            query: {
+              ...v.query,
+              groups: v.query.groups.map((g) => ({
+                ...g,
+                rules: g.rules.map((r) => ({ ...r, column: map(r.column) })),
+              })),
+            },
+            sort: vSorts[0] ?? null,
+            sorts: vSorts,
+          }
+        })
         .filter(
-          (v) => v.sort?.column !== -1 && v.query.groups.every((g) => g.rules.every((r) => r.column >= 0)),
+          (v) =>
+            v.sorts.every((s) => s.column >= 0) &&
+            v.query.groups.every((g) => g.rules.every((r) => r.column >= 0)),
         )
       next.views = persisted<View[]>(
         keyFor(info),
@@ -538,10 +574,14 @@ function App() {
               ? '.tsv'
               : '.csv'
       const name = info.name.replace(/\.[^.]*$/, '') + (filtered ? '-vista' : '-copia') + ext
-      const columns =
-        onlyVisible && hidden.length > 0
-          ? info.columns.map((_, i) => i).filter((i) => !hidden.includes(i))
-          : null
+      const visualOrder =
+        doc.order.length > 0
+          ? [
+              ...doc.order.filter((i) => i >= 0 && i < info.columns.length),
+              ...info.columns.map((_, i) => i).filter((i) => !doc.order.includes(i)),
+            ]
+          : info.columns.map((_, i) => i)
+      const columns = onlyVisible && hidden.length > 0 ? visualOrder.filter((i) => !hidden.includes(i)) : null
       const path = await invoke<string | null>('export', { id, name, filtered, bom, columns, format })
       if (path) {
         if ((!filtered || info.status.total === info.status.count) && !columns)
@@ -602,6 +642,9 @@ function App() {
         searchRef.current?.focus()
         searchRef.current?.select()
       }
+    } else if (k === 'h' && doc && !busy) {
+      e.preventDefault()
+      show('replace')
     } else if (k === 'g' && doc && doc.info.status.count) {
       e.preventDefault()
       setJump('')
@@ -688,7 +731,7 @@ function App() {
                 </button>
               </div>
               <div className={'sideitem' + (!hasView ? ' chosen' : '')}>
-                <button className="sideentry" disabled={busy} onClick={() => apply(clean(), null)}>
+                <button className="sideentry" disabled={busy} onClick={() => apply(clean(), [])}>
                   <Table2 />
                   Todas las filas
                 </button>
@@ -697,7 +740,7 @@ function App() {
                 <div
                   className={
                     'sideitem' +
-                    (JSON.stringify([v.query, v.sort]) === JSON.stringify([doc.query, doc.sort])
+                    (JSON.stringify([v.query, getSorts(v)]) === JSON.stringify([doc.query, getSorts(doc)])
                       ? ' chosen'
                       : '')
                   }
@@ -707,7 +750,7 @@ function App() {
                     className="sideentry"
                     disabled={busy}
                     title={v.name}
-                    onClick={() => apply(v.query, v.sort)}
+                    onClick={() => apply(v.query, getSorts(v))}
                   >
                     <Bookmark style={{ color: viewColors[i % viewColors.length] }} fill="currentColor" />
                     <span className="ellipsis">{v.name}</span>
@@ -903,13 +946,23 @@ function App() {
                 Filtros{rules.length > 0 && <strong>{rules.length}</strong>}
               </button>
               <button
-                className={'btn tooltext' + (doc.sort ? ' on' : '')}
+                className={'btn tooltext' + (getSorts(doc).length > 0 ? ' on' : '')}
                 disabled={busy}
                 title="Ordenar"
                 onClick={() => show('sort')}
               >
                 <ArrowDownUp />
                 <span>Ordenar</span>
+                {getSorts(doc).length > 1 && <strong>{getSorts(doc).length}</strong>}
+              </button>
+              <button
+                className="btn tooltext"
+                disabled={busy}
+                title={'Buscar y reemplazar (' + mod + ' H)'}
+                onClick={() => show('replace')}
+              >
+                <ReplaceAll />
+                <span>Reemplazar</span>
               </button>
               <div className="grow" />
               <div className="addwrap">
@@ -1020,7 +1073,7 @@ function App() {
                 </div>
               )}
             </div>
-            {(rules.length > 0 || doc.sort) && (
+            {(rules.length > 0 || getSorts(doc).length > 0) && (
               <div className="activebar">
                 {rules.length > 0 && (
                   <button className="chip" onClick={() => show('filters')}>
@@ -1040,18 +1093,17 @@ function App() {
                     </span>
                   </button>
                 )}
-                {doc.sort && (
+                {getSorts(doc).length > 0 && (
                   <button className="chip" onClick={() => show('sort')}>
                     <ArrowDownUp />
                     <span className="ellipsis">
-                      {info.columns[doc.sort.column]?.name} · {doc.sort.desc ? 'Descendente' : 'Ascendente'}
+                      {getSorts(doc)
+                        .map((s) => `${info.columns[s.column]?.name} ${s.desc ? '↓' : '↑'}`)
+                        .join(' · ')}
                     </span>
                   </button>
                 )}
-                <button
-                  className="link"
-                  onClick={() => apply({ ...clean(), search: doc.query.search }, null)}
-                >
+                <button className="link" onClick={() => apply({ ...clean(), search: doc.query.search }, [])}>
                   Limpiar
                 </button>
                 <span className="grow" />
@@ -1106,13 +1158,26 @@ function App() {
                 setModal('filters')
               }}
               stats={(column) => void inspectColumn(column)}
-              clear={() => apply(clean(), null)}
+              onSummary={setSelectionSummary}
+              clear={() => apply(clean(), [])}
             />
             <div className="statusbar">
               <span className="resultcount">
                 <i className={'dot' + (status.error ? ' alert' : '')} />
                 {n(status.count)} {hasFilters(doc.query) ? 'de ' + n(status.total) + ' ' : ''}filas
               </span>
+              {selectionSummary && (
+                <>
+                  <em />
+                  <span className="selsummary" role="status">
+                    {n(selectionSummary.cells)} celdas
+                    {selectionSummary.numericCount > 0
+                      ? ` · Suma ${selectionSummary.sum.toLocaleString('es-ES', { maximumFractionDigits: 2 })} · Media ${selectionSummary.avg.toLocaleString('es-ES', { maximumFractionDigits: 2 })}`
+                      : ` · ${n(selectionSummary.nonEmpty)} con valor`}
+                    {selectionSummary.partial ? ' (parcial)' : ''}
+                  </span>
+                </>
+              )}
               <QueryTime startedAt={task?.queryStartedAt} timing={doc.timing} />
               <em />
               <button
@@ -1211,15 +1276,31 @@ function App() {
           {modal === 'sort' && (
             <SortDialog
               cols={info.columns}
-              sort={doc.sort}
+              sorts={getSorts(doc)}
               apply={(s) => apply(doc.query, s)}
               close={close}
+            />
+          )}
+          {modal === 'replace' && (
+            <ReplaceDialog
+              id={doc.id}
+              cols={info.columns}
+              hasFilter={hasFilters(doc.query)}
+              close={close}
+              onApplied={(res) => {
+                if (res.status) updateStatus(doc.id, res.status)
+                notify({
+                  message: `Reemplazadas ${n(res.matches)} coincidencias en ${n(res.cells)} ${res.cells === 1 ? 'celda' : 'celdas'} (${n(res.rows)} ${res.rows === 1 ? 'fila' : 'filas'}).`,
+                })
+              }}
             />
           )}
           {modal === 'name' && (
             <NameDialog
               close={close}
-              apply={(name) => setViews([...doc.views, { name, query: doc.query, sort: doc.sort }])}
+              apply={(name) =>
+                setViews([...doc.views, { name, query: doc.query, sort: doc.sort, sorts: getSorts(doc) }])
+              }
             />
           )}
           {modal === 'rename' && menuView && (

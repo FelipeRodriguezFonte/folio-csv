@@ -40,6 +40,7 @@ export type Info = {
   defaults: string[]
   query: Query
   sort: Sort | null
+  sorts?: Sort[]
   status: Status
 }
 export type Rule = { column: number; op: string; value: string; value2: string }
@@ -47,6 +48,46 @@ export type Mode = 'all' | 'any'
 export type Group = { mode: Mode; rules: Rule[] }
 export type Query = { search: string; caseSensitive: boolean; groups: Group[]; mode: Mode }
 export type Sort = { column: number; desc: boolean }
+export function getSorts(item: { sort?: Sort | null; sorts?: Sort[] }): Sort[] {
+  if (item.sorts && item.sorts.length > 0) return item.sorts
+  return item.sort ? [item.sort] : []
+}
+export type ReplaceRequest = {
+  find: string
+  replace: string
+  column: number | null
+  caseSensitive: boolean
+  regex: boolean
+  filteredOnly: boolean
+  dryRun: boolean
+}
+export type ReplaceResult = {
+  matches: number
+  cells: number
+  rows: number
+  capped: boolean
+  status: Status | null
+}
+export type SelectionSummary = {
+  cells: number
+  nonEmpty: number
+  numericCount: number
+  sum: number
+  avg: number
+  partial: boolean
+}
+export function parseCellNumber(raw: string): number | null {
+  const s = raw.trim()
+  if (!s) return null
+  const comma = s.indexOf(',')
+  let normalized = s
+  if (comma !== -1) {
+    if (s.includes('.')) return null
+    normalized = s.slice(0, comma) + '.' + s.slice(comma + 1)
+  }
+  const num = Number(normalized)
+  return Number.isFinite(num) ? num : null
+}
 export type SaveOptions = {
   filtered: boolean
   bom: boolean
@@ -92,7 +133,7 @@ export function splitList(input: string): string[] {
 export function joinList(values: string[]): string {
   return values.map((v) => v.replaceAll('\\', '\\\\').replaceAll('|', '\\|')).join('|')
 }
-export type View = { name: string; query: Query; sort: Sort | null }
+export type View = { name: string; query: Query; sort: Sort | null; sorts?: Sort[] }
 export type QueryTiming = {
   label: 'Filtro' | 'Filtro y orden' | 'Orden'
   elapsedMs: number
@@ -103,6 +144,9 @@ export type Doc = {
   info: Info
   query: Query
   sort: Sort | null
+  sorts: Sort[]
+  order: number[]
+  frozen: number
   views: View[]
   hidden: number[]
   widths: Record<number, number>

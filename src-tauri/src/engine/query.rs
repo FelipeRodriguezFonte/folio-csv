@@ -32,7 +32,7 @@ impl Matches {
 
 struct Entry {
     query: Query,
-    sort: Option<Sort>,
+    sorts: Vec<Sort>,
     rows: Matches,
 }
 #[derive(Default)]
@@ -47,7 +47,7 @@ impl Cache {
             return;
         }
         self.0
-            .retain(|e| e.query != entry.query || e.sort != entry.sort);
+            .retain(|e| e.query != entry.query || e.sorts != entry.sorts);
         let mut used = size + self.0.iter().map(|e| e.rows.bytes()).sum::<usize>();
         while self.0.len() >= CACHE_ENTRIES || used > CACHE_BYTES {
             let removed = self.0.pop_back().unwrap();
@@ -103,7 +103,7 @@ fn refines(new: &Query, old: &Query) -> bool {
 }
 
 impl View {
-    fn plan(&self, query: &Query, sort: &Option<Sort>, total: u64) -> Plan {
+    fn plan(&self, query: &Query, sorts: &[Sort], total: u64) -> Plan {
         let mut best = Plan::Full;
         let mut count = total;
         // The current view is reusable even if too large for the LRU.
@@ -115,7 +115,7 @@ impl View {
             .map(|(q, ids)| {
                 (
                     q,
-                    &self.sort,
+                    self.sorts.as_slice(),
                     Matches {
                         ids: ids.clone(),
                         positions: None,
@@ -126,17 +126,17 @@ impl View {
             .cache
             .0
             .iter()
-            .map(|e| (&e.query, &e.sort, e.rows.clone()))
+            .map(|e| (&e.query, e.sorts.as_slice(), e.rows.clone()))
             .chain(current)
         {
-            if query == prev && order == sort {
+            if query == prev && order == sorts {
                 return Plan::Reuse(rows);
             }
             if (rows.ids.len() as u64) < count && refines(query, prev) {
                 count = rows.ids.len() as u64;
                 best = Plan::Refine {
                     rows,
-                    sorted: order.is_some(),
+                    sorted: !order.is_empty(),
                 };
             }
         }
@@ -188,7 +188,7 @@ struct Scan<'a> {
     doc: &'a Document,
     filter: &'a filter::Filter,
     prefix: Option<usize>,
-    sort: Option<&'a Sort>,
+    sorts: &'a [Sort],
     edits: &'a Edits,
     layout: &'a Layout,
     edited_rows: Vec<u64>,
@@ -404,7 +404,7 @@ impl Scan<'_> {
                 start,
                 ..Default::default()
             };
-            let keep_offsets = self.sort.is_none() && self.offset_budget.load(Relaxed) > 0;
+            let keep_offsets = self.sorts.is_empty() && self.offset_budget.load(Relaxed) > 0;
             if let Some(p) = &mut projection {
                 if p.scan(
                     self,
@@ -474,9 +474,9 @@ impl Scan<'_> {
                 if !filter.matches(&row) {
                     continue;
                 }
-                if let Some(sort) = self.sort {
-                    let key = self.doc.sort_key(&row, id, sort, self.layout);
-                    out.used += size_of::<Key>() + key.text.len();
+                if !self.sorts.is_empty() {
+                    let key = self.doc.sort_key(&row, id, self.sorts, self.layout);
+                    out.used += key.mem_bytes();
                     out.keys.push(key);
                     if out.used >= SORT_BYTES / self.workers {
                         out.runs.push(spill(&mut out.keys)?);
@@ -545,7 +545,7 @@ impl Scan<'_> {
             })?
         };
         self.doc.active(self.token)?;
-        if self.sort.is_some() {
+        if !self.sorts.is_empty() {
             return self.merge_sorted(&mut outputs);
         }
         let mut parts: Vec<_> = outputs.into_iter().flat_map(|out| out.parts).collect();
@@ -610,6 +610,9 @@ impl Scan<'_> {
 
 impl Document {
     pub fn query(&self, query: Query, sort: Option<Sort>) -> Result<Status> {
+        self.query_multi(query, sort.into_iter().collect())
+    }
+    pub fn query_multi(&self, query: Query, sorts: Vec<Sort>) -> Result<Status> {
         let token = self.start();
         let (total, width, layout, edits) = {
             let h = self.history.lock().unwrap();
@@ -618,14 +621,21 @@ impl Document {
         };
         self.check_source()?;
         let filter = filter::compile(&query, width)?;
-        if sort.as_ref().is_some_and(|s| s.column >= width) {
-            return Err("Columna de ordenación no válida.".into());
+        let mut dedup_sorts: Vec<Sort> = Vec::with_capacity(sorts.len());
+        for s in sorts {
+            if s.column >= width {
+                return Err("Columna de ordenación no válida.".into());
+            }
+            if !dedup_sorts.iter().any(|existing| existing.column == s.column) {
+                dedup_sorts.push(s);
+            }
         }
-        let empty = filter.is_empty() && sort.is_none();
+        let sorts = dedup_sorts;
+        let empty = filter.is_empty() && sorts.is_empty();
         let (rows, execution) = if empty {
             (None, None)
         } else {
-            let plan = self.view.read().unwrap().plan(&query, &sort, total);
+            let plan = self.view.read().unwrap().plan(&query, &sorts, total);
             let (rows, execution) = match plan {
                 Plan::Reuse(rows) => (
                     rows,
@@ -648,7 +658,7 @@ impl Document {
                     let len = candidates.as_ref().map_or(total, |c| c.ids.len() as u64);
                     self.active(token)?;
                     let prefix = if candidates.is_none()
-                        && sort.is_none()
+                        && sorts.is_empty()
                         && query.search.is_empty()
                         && !self.latin
                         && !self.delimiter.spaces
@@ -691,7 +701,7 @@ impl Document {
                         filter: &filter,
                         prefix,
                         edits: &edits,
-                        sort: sort.as_ref(),
+                        sorts: &sorts,
                         token,
                         total,
                         len,
@@ -735,7 +745,7 @@ impl Document {
             view.ids = Some(rows.ids.clone());
             view.cache.put(Entry {
                 query: query.clone(),
-                sort: sort.clone(),
+                sorts: sorts.clone(),
                 rows,
             });
         } else {
@@ -744,7 +754,7 @@ impl Document {
         view.reusable = true;
         view.query = (!empty).then_some(query);
         view.filter = (!empty).then_some(filter);
-        view.sort = sort;
+        view.sorts = sorts;
         view.execution = execution;
         view.revision += 1;
         self.work.store(total, Relaxed);

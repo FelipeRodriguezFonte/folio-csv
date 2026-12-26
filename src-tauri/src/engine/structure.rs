@@ -328,7 +328,16 @@ impl Document {
                 for c in changes {
                     h.apply(c, forward);
                 }
-                if let Err(e) = self.reposition(&mut v, h, changes[0].id) {
+                let unique_ids: std::collections::BTreeSet<u64> =
+                    changes.iter().map(|c| c.id).collect();
+                let res = if v.ids.is_some() && unique_ids.len() > 256 {
+                    self.rebuild_view(&mut v, h)
+                } else {
+                    unique_ids
+                        .into_iter()
+                        .try_for_each(|id| self.reposition(&mut v, h, id))
+                };
+                if let Err(e) = res {
                     for c in changes {
                         h.apply(c, !forward);
                     }
@@ -399,20 +408,46 @@ impl Document {
         v.revision += 1;
         Ok(())
     }
+
+    fn rebuild_view(&self, view: &mut View, h: &History) -> Result<()> {
+        let total = h.layout.count(self.index.read().unwrap().total);
+        let mut r = self.new_reader()?;
+        let mut row = ByteRecord::new();
+        let mut next = None;
+        let mut ids = Vec::new();
+        let mut keys = Vec::new();
+        for id in 0..total {
+            self.read_logical(&mut r, &mut next, id, &mut row, &h.layout, &h.edits)?;
+            if view.filter.as_ref().is_some_and(|f| !f.matches(&row)) {
+                continue;
+            }
+            if !view.sorts.is_empty() {
+                keys.push(self.sort_key(&row, id, &view.sorts, &h.layout));
+            } else {
+                ids.push(id);
+            }
+        }
+        if !view.sorts.is_empty() {
+            keys.sort_unstable();
+            ids = keys.into_iter().map(|k| k.id).collect();
+        }
+        view.ids = Some(Arc::new(ids));
+        Ok(())
+    }
 }
 impl View {
     fn remap_columns(&mut self, at: usize, adding: bool, width: usize) {
         let Some(mut q) = self.query.clone() else {
             return;
         };
-        let mut sort = self.sort.clone();
+        let mut sorts = self.sorts.clone();
         let mut valid = q.search.is_empty();
         for col in q
             .groups
             .iter_mut()
             .flat_map(|g| &mut g.rules)
             .map(|r| &mut r.column)
-            .chain(sort.iter_mut().map(|s| &mut s.column))
+            .chain(sorts.iter_mut().map(|s| &mut s.column))
         {
             if !adding && *col == at {
                 valid = false;
@@ -426,13 +461,13 @@ impl View {
             if let Ok(filter) = filter::compile(&q, width) {
                 self.filter = Some(filter);
                 self.query = Some(q);
-                self.sort = sort;
+                self.sorts = sorts;
                 return;
             }
         }
         self.filter = None;
         self.query = None;
-        self.sort = None;
+        self.sorts.clear();
         self.ids = None;
         self.execution = None;
     }
