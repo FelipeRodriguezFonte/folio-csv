@@ -47,7 +47,7 @@ jobs:
           workspaces: src-tauri
       - run: npm ci
       - run: npm run build
-      - run: cargo build --locked --release --manifest-path src-tauri/Cargo.toml --features custom-protocol --bin folio-csv
+      - run: cargo build --locked --release --manifest-path src-tauri/Cargo.toml --features custom-protocol --bin folio-csv --bin folio-cli
       - name: Package portable Windows zip
         shell: pwsh
         run: |
@@ -55,6 +55,7 @@ jobs:
           Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $dest, "release/Folio-CSV-Windows-x64.zip"
           New-Item -ItemType Directory -Force -Path $dest | Out-Null
           Copy-Item "src-tauri/target/release/folio-csv.exe" "$dest/Folio CSV.exe"
+          Copy-Item "src-tauri/target/release/folio-cli.exe" "$dest/folio-cli.exe"
           $loader = Get-ChildItem -Path "src-tauri/target/release/build" -Filter "WebView2Loader.dll" -Recurse | Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1
           if (!$loader) { throw "WebView2Loader.dll (x64) not found" }
           Copy-Item $loader.FullName "$dest/WebView2Loader.dll"
