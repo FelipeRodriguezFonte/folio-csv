@@ -178,7 +178,7 @@ pub(super) struct Delimiter {
     pub(super) spaces: bool,
 }
 impl Delimiter {
-    fn from_raw(text: String, raw: Vec<u8>, spaces: bool) -> Self {
+    pub(super) fn from_raw(text: String, raw: Vec<u8>, spaces: bool) -> Self {
         let finder = Arc::new(memmem::Finder::new(&raw).into_owned());
         Self {
             text,
@@ -223,6 +223,8 @@ impl Delimiter {
             collapse_spaces: self.spaces,
             encoding: Some(encoding.label().into()),
             no_header,
+            kind: None,
+            flatten: None,
         }
     }
 }

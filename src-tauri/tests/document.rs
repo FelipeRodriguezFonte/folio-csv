@@ -871,6 +871,7 @@ fn save_with_bom_and_visible_columns_subset_and_validation() {
                 filtered: true,
                 bom: true,
                 columns: Some(vec![3, 1]),
+                ..Default::default()
             }
         )
         .unwrap(),

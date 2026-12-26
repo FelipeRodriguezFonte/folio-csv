@@ -20,7 +20,7 @@ Folio se ejecuta desde una carpeta del usuario sin instalar servicios ni solicit
 3. Usa el buscador para localizar una cadena en cualquier columna. **Filtros** permite combinar grupos mediante **Y** u **O**. La búsqueda se aplica junto con las reglas. Cada cabecera ofrece ordenación, filtro, **estadísticas rápidas de columna** (conteo, vacías, valores únicos, suma/media/mín/máx y top 5 con filtro en un clic) y ocultación. Arrastra el borde derecho para ajustar el ancho.
 4. Abre **Guardar vista** para recordar la búsqueda, los grupos y el orden en este equipo. Las vistas se asocian a la ruta y las cabeceras. El programa guarda los criterios de esas vistas y las preferencias en el almacenamiento local de la aplicación.
 5. Haz doble clic o pulsa Intro para editar. Confirma con Intro, añade un salto de línea con Mayús + Intro o cancela con Esc. Una esquina ámbar identifica las celdas que han cambiado. Las ediciones se mantienen en memoria hasta guardar una copia.
-6. **Guardar como** permite guardar el archivo completo en su orden original o exportar los resultados en el orden de la vista, añadir **BOM UTF-8** para abrirlo sin problemas en Excel en Windows y elegir si exportar **solo las columnas visibles**. La aplicación conserva el separador y escribe en UTF-8. El entrecomillado y los finales de línea pueden cambiar. Elige un destino distinto del original.
+6. **Guardar como** permite guardar el archivo completo en su orden original o exportar los resultados en el orden de la vista en formato **CSV**, **JSON** (array de objetos) o **JSON Lines (`.jsonl`)**, añadir **BOM UTF-8** para abrir CSV sin problemas en Excel en Windows y elegir si exportar **solo las columnas visibles**. En JSON/JSONL las celdas se exportan con su tipo JSON (`null`, booleanos, números RFC 8259 estrictos y objetos/arrays válidos, preservando códigos con ceros a la izquierda como texto). El original permanece intacto.
 7. Si la barra lateral está oculta, usa el icono del panel en la parte superior para acceder a las vistas, al tema oscuro y a los atajos.
 
 ## Separadores y vista previa
@@ -34,6 +34,15 @@ Pulsa el icono de la lupa junto a **Abrir archivo** o usa **⌘ Mayús O** en Ma
 - **Personalizado** acepta uno o varios caracteres literales, como `<|>`, `%%` o `§`. Se respetan los espacios escritos. Las comillas dobles, los saltos de línea y el carácter nulo están reservados. El separador debe poder representarse en la codificación elegida.
 - La vista previa se actualiza al cambiar el separador, la cabecera o la codificación. Lee una muestra de 128 KiB del original y enseña hasta seis filas y 48 columnas. Avisa si encuentra una sola columna, registros de anchura desigual o una fila que no cabe en la muestra. El lector respeta los separadores y saltos de línea dentro de las comillas.
 - **Cancelar** conserva la tabla, los filtros y las ediciones. **Volver a leer** abre de nuevo el original con los ajustes elegidos y pide confirmación si se perderían cambios. Las copias se escriben en UTF-8 con el separador elegido. En el modo de espacios agrupados, la separación se normaliza a un espacio.
+
+## Soporte de JSON y JSON Lines
+
+Folio abre archivos `.json` (arrays de objetos, contenedores de API como `{"total": 50, "data": [...]}` y objetos únicos) y `.jsonl` / `.ndjson` (un objeto JSON por línea), también en UTF-16LE/BE.
+
+- La vista previa muestra las primeras filas y permite alternar el formato (`JSON` / `JSON Lines`) y el aplanado de objetos.
+- El **aplanado de objetos anidados** llega hasta **3 niveles** (`cliente.dir.ciudad`). Los objetos a mayor profundidad y los arrays se conservan como texto JSON compacto para evitar una explosión de columnas. Puedes desactivarlo para mantener únicamente el primer nivel.
+- La lectura en streaming descubre todas las columnas presentes en el archivo (incluidas claves tardías) y reutiliza el mismo motor paralelo de filtros, ordenación, edición y estadísticas.
+- Desde **Guardar como** puedes exportar cualquier tabla (CSV o JSON) a **CSV**, **JSON** o **JSON Lines**, conservando tipos JSON válidos (números, booleanos, `null`, objetos y arrays) sin alterar códigos con ceros iniciales como `"08001"`.
 
 ## Editar filas, columnas y celdas
 

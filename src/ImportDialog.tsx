@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { AlertTriangle, FileSpreadsheet, LoaderCircle, Table2 } from 'lucide-react'
 import { Dialog } from './controls'
-import { formats, n, request, separatorLabel, type Format } from './model'
+import { formats, isJsonFormat, n, request, separatorLabel, type Format } from './model'
 
 type Preview = {
   format: Format
@@ -33,7 +33,8 @@ export function ImportDialog({
   const lastRows = result?.preview?.rows.length ?? 6
   const error = result?.forFormat === f ? result.error : undefined
   const name = path?.split(/[\\/]/).at(-1) ?? 'Pedidos.csv'
-  const invalid = custom && !literal
+  const isJson = isJsonFormat(preview?.format ?? result?.preview?.format ?? f)
+  const invalid = !isJson && custom && !literal
   const value = custom ? 'custom' : f.collapseSpaces ? 'spaces' : (f.separator ?? '')
   useEffect(() => {
     if (invalid) return
@@ -79,39 +80,62 @@ export function ImportDialog({
         }}
       >
         <div className="modalcontent formstack importsettings">
-          <div className={'readoptions' + (custom ? ' custom' : '')}>
-            <label>
-              Separador
-              <select
-                data-initial
-                aria-label="Separador"
-                value={value}
-                onChange={(e) => choose(e.target.value)}
-              >
-                <option value="">Detectar automáticamente</option>
-                {Object.keys(formats).map((v) => (
-                  <option key={v} value={v}>
-                    {separatorLabel({ ...f, separator: v, collapseSpaces: false })}
-                  </option>
-                ))}
-                <option value="spaces">Uno o más espacios</option>
-                <option value="custom">Personalizado…</option>
-              </select>
-            </label>
-            {custom && (
+          <div className={'readoptions' + (!isJson && custom ? ' custom' : '')}>
+            {isJson ? (
               <label>
-                Separador personalizado
-                <input
-                  autoFocus
-                  value={literal}
-                  placeholder="Ej. &lt;|&gt; o %%"
-                  spellCheck={false}
-                  onChange={(e) => {
-                    setLiteral(e.target.value)
-                    set({ ...f, separator: e.target.value })
-                  }}
-                />
+                Formato
+                <select
+                  data-initial
+                  aria-label="Formato"
+                  value={(preview?.format.kind ?? f.kind) || 'json'}
+                  onChange={(e) =>
+                    set({
+                      ...f,
+                      kind: e.target.value as 'json' | 'jsonl',
+                      flatten: f.flatten ?? true,
+                    })
+                  }
+                >
+                  <option value="json">JSON (array u objeto)</option>
+                  <option value="jsonl">JSON Lines (.jsonl)</option>
+                </select>
               </label>
+            ) : (
+              <>
+                <label>
+                  Separador
+                  <select
+                    data-initial
+                    aria-label="Separador"
+                    value={value}
+                    onChange={(e) => choose(e.target.value)}
+                  >
+                    <option value="">Detectar automáticamente</option>
+                    {Object.keys(formats).map((v) => (
+                      <option key={v} value={v}>
+                        {separatorLabel({ ...f, separator: v, collapseSpaces: false })}
+                      </option>
+                    ))}
+                    <option value="spaces">Uno o más espacios</option>
+                    <option value="custom">Personalizado…</option>
+                  </select>
+                </label>
+                {custom && (
+                  <label>
+                    Separador personalizado
+                    <input
+                      autoFocus
+                      value={literal}
+                      placeholder="Ej. &lt;|&gt; o %%"
+                      spellCheck={false}
+                      onChange={(e) => {
+                        setLiteral(e.target.value)
+                        set({ ...f, separator: e.target.value })
+                      }}
+                    />
+                  </label>
+                )}
+              </>
             )}
             <label>
               Codificación
@@ -127,14 +151,31 @@ export function ImportDialog({
               </select>
             </label>
           </div>
-          <label className="check">
-            <input
-              type="checkbox"
-              checked={!f.noHeader}
-              onChange={(e) => set({ ...f, noHeader: !e.target.checked })}
-            />
-            Usar la primera fila como cabecera
-          </label>
+          {isJson ? (
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={f.flatten !== false}
+                onChange={(e) =>
+                  set({
+                    ...f,
+                    kind: (preview?.format.kind ?? f.kind) || 'json',
+                    flatten: e.target.checked,
+                  })
+                }
+              />
+              Aplanar objetos anidados (hasta 3 niveles)
+            </label>
+          ) : (
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={!f.noHeader}
+                onChange={(e) => set({ ...f, noHeader: !e.target.checked })}
+              />
+              Usar la primera fila como cabecera
+            </label>
+          )}
           <section
             className="previewarea"
             aria-label="Vista previa del archivo"
@@ -191,7 +232,7 @@ export function ImportDialog({
                 </div>
                 <div className="previewsummary" role="status">
                   <span className="ellipsis" title={separatorLabel(preview.format)}>
-                    {!f.separator && 'Detectado · '}
+                    {!(isJson ? f.kind : f.separator) && 'Detectado · '}
                     {separatorLabel(preview.format)}
                   </span>
                   <span>{preview.format.encoding}</span>

@@ -517,3 +517,46 @@ test('estadísticas de columna, filtro desde top, opciones de guardado y Enter e
   await expect(page.locator('.resultcount')).toHaveText('2 filas')
   await expect(page.locator('.separator-info')).toContainText('Personalizado (%%)')
 })
+
+test('vista previa y opciones de guardado para JSON anidado con límite de 3 niveles', async ({ page }) => {
+  writeFileSync(
+    delimited,
+    JSON.stringify([
+      {
+        id: 1,
+        cliente: { dir: { ciudad: 'Madrid', cp: { num: 28001 } } },
+        tags: ['vip', 'web'],
+      },
+      {
+        id: 2,
+        cliente: { dir: { ciudad: 'Vigo', cp: { num: 36201 } } },
+        tags: ['nuevo'],
+      },
+    ]),
+  )
+  await page.getByRole('button', { name: 'Abrir con vista previa' }).click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog.locator('.previewsummary')).toContainText('JSON · Aplanado')
+  await expect(dialog.getByRole('columnheader', { name: 'cliente.dir.ciudad' })).toBeVisible()
+  await expect(dialog.getByRole('cell', { name: '{"num":28001}' })).toBeVisible()
+
+  await dialog.getByLabel('Aplanar objetos anidados (hasta 3 niveles)').uncheck()
+  await expect(dialog.locator('.previewsummary')).toContainText('JSON · 1 nivel')
+  await expect(dialog.getByRole('columnheader', { name: 'cliente' })).toBeVisible()
+
+  await dialog.getByLabel('Aplanar objetos anidados (hasta 3 niveles)').check()
+  await expect(dialog.getByRole('columnheader', { name: 'cliente.dir.ciudad' })).toBeVisible()
+  await dialog.getByRole('button', { name: 'Abrir archivo' }).click()
+
+  await expect(page.locator('.resultcount')).toHaveText('2 filas')
+  await expect(page.locator('.separator-info')).toContainText('JSON · Aplanado')
+  await page.getByRole('button', { name: 'Guardar como' }).click()
+  const format = dialog.getByLabel('Formato', { exact: true })
+  await expect(format).toHaveValue('json')
+  await expect(dialog).not.toContainText('Añadir BOM UTF-8')
+  await format.selectOption('csv')
+  await expect(dialog).toContainText('Añadir BOM UTF-8')
+  await format.selectOption('jsonl')
+  await expect(dialog).not.toContainText('Añadir BOM UTF-8')
+  await dialog.getByRole('button', { name: 'Cancelar' }).click()
+})

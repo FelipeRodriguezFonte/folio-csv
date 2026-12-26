@@ -47,6 +47,9 @@ impl Document {
         } else {
             bytes.as_slice()
         };
+        if let Some(jkind) = json::detect_json(path.as_deref(), bytes, &format) {
+            return json::preview_json(bytes, jkind, encoding, &format, more);
+        }
         let latin = encoding.is_latin();
         let delimiter = Delimiter::resolve(bytes, &format, encoding)?;
         let mut csv = DataReader::new(bytes, &delimiter, 32 * 1024);

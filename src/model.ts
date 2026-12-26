@@ -4,6 +4,11 @@ export type Format = {
   collapseSpaces?: boolean
   encoding: string | null
   noHeader: boolean
+  kind?: 'csv' | 'json' | 'jsonl' | null
+  flatten?: boolean
+}
+export function isJsonFormat(f: Format) {
+  return f.kind === 'json' || f.kind === 'jsonl'
 }
 export type Column = { name: string; kind: 'text' | 'date' | 'number' | 'status'; width: number }
 export type Execution = {
@@ -42,7 +47,12 @@ export type Mode = 'all' | 'any'
 export type Group = { mode: Mode; rules: Rule[] }
 export type Query = { search: string; caseSensitive: boolean; groups: Group[]; mode: Mode }
 export type Sort = { column: number; desc: boolean }
-export type SaveOptions = { filtered: boolean; bom: boolean; onlyVisible: boolean }
+export type SaveOptions = {
+  filtered: boolean
+  bom: boolean
+  onlyVisible: boolean
+  format: 'csv' | 'json' | 'jsonl'
+}
 export type ColumnStats = {
   column: number
   total: number
@@ -127,6 +137,8 @@ export const formats: Record<string, string> = {
   '::': 'Doble dos puntos',
 }
 export function separatorLabel(f: Format) {
+  if (f.kind === 'json') return 'JSON' + (f.flatten === false ? ' · 1 nivel' : ' · Aplanado')
+  if (f.kind === 'jsonl') return 'JSON Lines' + (f.flatten === false ? ' · 1 nivel' : ' · Aplanado')
   if (f.collapseSpaces) return 'Uno o más espacios'
   const sep = f.separator
   if (sep === null) return 'Automático'

@@ -1,6 +1,7 @@
 use crate::filter::{self, Query};
 mod delimited;
 mod indexing;
+mod json;
 mod preview;
 mod query;
 mod stats;
@@ -8,6 +9,7 @@ mod structure;
 use csv::{ByteRecord, ReaderBuilder};
 use delimited::{DataReader, Delimiter, Encoding, RecordWriter, SAMPLE_BYTES};
 use encoding_rs::WINDOWS_1252;
+use json::JsonKind;
 pub use preview::Preview;
 use query::Cache;
 pub use query::Execution;
@@ -49,6 +51,8 @@ pub struct Format {
     pub collapse_spaces: bool,
     pub encoding: Option<String>,
     pub no_header: bool,
+    pub kind: Option<String>,
+    pub flatten: Option<bool>,
 }
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -56,6 +60,7 @@ pub struct SaveOptions {
     pub filtered: bool,
     pub bom: bool,
     pub columns: Option<Vec<usize>>,
+    pub format: Option<String>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Sort {
@@ -187,6 +192,8 @@ pub struct Document {
     delimiter: Delimiter,
     encoding: Encoding,
     latin: bool,
+    json_kind: Option<JsonKind>,
+    flatten: bool,
     header: Option<ByteRecord>,
     columns: Vec<Column>,
     index: RwLock<Index>,
@@ -386,22 +393,67 @@ impl Document {
         file.read_exact(&mut bytes).map_err(err)?;
         file.rewind().map_err(err)?;
         let encoding = Encoding::detect(&bytes, format.encoding.as_deref())?;
-        let (backing, size, delimiter) = if encoding.is_utf16() {
-            let (tmp, utf8_size) = delimited::transcode_utf16(file, encoding)?;
-            let mut probe = vec![0; utf8_size.min(SAMPLE_BYTES as u64) as usize];
-            let mut reopened = tmp.reopen().map_err(err)?;
-            reopened.read_exact(&mut probe).map_err(err)?;
-            let delimiter = Delimiter::resolve(&probe, &format, encoding)?;
-            (Some(Arc::new(tmp)), utf8_size, delimiter)
+        let decoded_probe;
+        let probe_bytes = if encoding.is_utf16() {
+            decoded_probe = delimited::decode_utf16_sample(
+                &bytes,
+                encoding,
+                source_size > bytes.len() as u64,
+            );
+            decoded_probe.as_slice()
         } else {
-            let delimiter = Delimiter::resolve(&bytes, &format, encoding)?;
-            (None, source_size, delimiter)
+            bytes.as_slice()
         };
-        let latin = encoding.is_latin();
+        let detected_json = json::detect_json(path.as_deref(), probe_bytes, &format);
+        let (backing, size, delimiter, latin, no_header, json_kind, flatten) =
+            if let Some(jkind) = detected_json {
+                let flatten = format.flatten.unwrap_or(true);
+                let (tmp, utf8_size) = json::transcode_json(
+                    || source(&path, &sample, &None),
+                    jkind,
+                    encoding,
+                    flatten,
+                )?;
+                (
+                    Some(Arc::new(tmp)),
+                    utf8_size,
+                    Delimiter::from_raw(",".into(), vec![b','], false),
+                    false,
+                    false,
+                    Some(jkind),
+                    flatten,
+                )
+            } else if encoding.is_utf16() {
+                let (tmp, utf8_size) = delimited::transcode_utf16(file, encoding)?;
+                let mut probe = vec![0; utf8_size.min(SAMPLE_BYTES as u64) as usize];
+                let mut reopened = tmp.reopen().map_err(err)?;
+                reopened.read_exact(&mut probe).map_err(err)?;
+                let delimiter = Delimiter::resolve(&probe, &format, encoding)?;
+                (
+                    Some(Arc::new(tmp)),
+                    utf8_size,
+                    delimiter,
+                    encoding.is_latin(),
+                    format.no_header,
+                    None,
+                    false,
+                )
+            } else {
+                let delimiter = Delimiter::resolve(&bytes, &format, encoding)?;
+                (
+                    None,
+                    source_size,
+                    delimiter,
+                    encoding.is_latin(),
+                    format.no_header,
+                    None,
+                    false,
+                )
+            };
         let file = source(&path, &sample, &backing)?;
         let mut csv = Reader::new(file, &delimiter, 32 * 1024);
         let mut first = ByteRecord::new();
-        let header = if !format.no_header && csv.read_byte_record(&mut first).map_err(err)? {
+        let header = if !no_header && csv.read_byte_record(&mut first).map_err(err)? {
             decode(&mut first, latin)?;
             Some(first)
         } else {
@@ -475,6 +527,8 @@ impl Document {
             delimiter,
             encoding,
             latin,
+            json_kind,
+            flatten,
             header,
             columns,
             index: RwLock::new(ix),
@@ -604,7 +658,18 @@ impl Document {
                 .unwrap_or("Pedidos.csv".into()),
             path: self.path.clone(),
             size: self.source_size,
-            format: self.delimiter.format(self.encoding, self.header.is_none()),
+            format: if let Some(jk) = self.json_kind {
+                Format {
+                    separator: Some(",".into()),
+                    collapse_spaces: false,
+                    encoding: Some(self.encoding.label().into()),
+                    no_header: false,
+                    kind: Some(jk.label().into()),
+                    flatten: Some(self.flatten),
+                }
+            } else {
+                self.delimiter.format(self.encoding, self.header.is_none())
+            },
             columns,
             status,
         }
@@ -955,6 +1020,10 @@ impl Document {
                 return Err("Elige otro nombre para conservar el original.".into());
             }
         }
+        let export_format = options.format.as_deref().unwrap_or("csv");
+        if !matches!(export_format, "csv" | "json" | "jsonl") {
+            return Err("Formato de exportación no válido.".into());
+        }
         // Row numbers and column keys must refer to the same revision as the view.
         let (token, total, width, ids, layout, edits) = {
             let h = self.history.lock().unwrap();
@@ -985,48 +1054,86 @@ impl Document {
             tempfile::NamedTempFile::new_in(path.parent().ok_or("Ruta de destino no válida.")?)
                 .map_err(err)?;
         {
-            if options.bom {
-                tmp.as_file_mut().write_all(b"\xef\xbb\xbf").map_err(err)?;
-            }
-            let mut w = RecordWriter::new(tmp.as_file_mut(), &self.delimiter);
-            let mut projected = ByteRecord::new();
-            let select = |src: &ByteRecord, dst: &mut ByteRecord, cols: &[usize]| {
-                dst.clear();
-                for &col in cols {
-                    dst.push_field(src.get(col).unwrap_or_default());
-                }
-            };
-            if let Some(h) = &self.header {
-                let header_row = if layout.column_changed() {
-                    Some(layout.header(h))
+            if export_format == "json" || export_format == "jsonl" {
+                let headers: Vec<String> = if layout.live() {
+                    layout.metadata()
                 } else {
-                    None
+                    self.base_columns(width)
+                }
+                .into_iter()
+                .map(|c| c.name)
+                .collect();
+                let mut w = BufWriter::with_capacity(128 * 1024, tmp.as_file_mut());
+                let is_array = export_format == "json";
+                if is_array {
+                    w.write_all(if count == 0 { b"[]\n" } else { b"[\n" })
+                        .map_err(err)?;
+                }
+                let mut next = None;
+                let mut row = ByteRecord::new();
+                for pos in 0..count {
+                    if pos.is_multiple_of(4096) {
+                        self.active(token)?;
+                        self.work.store(pos, Relaxed);
+                    }
+                    if is_array && pos > 0 {
+                        w.write_all(b",\n").map_err(err)?;
+                    }
+                    let id = ids.as_ref().map_or(pos, |v| v[pos as usize]);
+                    self.read_logical(&mut r, &mut next, id, &mut row, &layout, &edits)?;
+                    json::write_json_row(&mut w, &headers, &row, options.columns.as_deref())?;
+                    if !is_array {
+                        w.write_all(b"\n").map_err(err)?;
+                    }
+                }
+                if is_array && count > 0 {
+                    w.write_all(b"\n]\n").map_err(err)?;
+                }
+                w.flush().map_err(err)?;
+            } else {
+                if options.bom {
+                    tmp.as_file_mut().write_all(b"\xef\xbb\xbf").map_err(err)?;
+                }
+                let mut w = RecordWriter::new(tmp.as_file_mut(), &self.delimiter);
+                let mut projected = ByteRecord::new();
+                let select = |src: &ByteRecord, dst: &mut ByteRecord, cols: &[usize]| {
+                    dst.clear();
+                    for &col in cols {
+                        dst.push_field(src.get(col).unwrap_or_default());
+                    }
                 };
-                let src = header_row.as_ref().unwrap_or(h);
-                if let Some(cols) = &options.columns {
-                    select(src, &mut projected, cols);
-                    w.write_byte_record(&projected).map_err(err)?;
-                } else {
-                    w.write_byte_record(src).map_err(err)?;
+                if let Some(h) = &self.header {
+                    let header_row = if layout.column_changed() {
+                        Some(layout.header(h))
+                    } else {
+                        None
+                    };
+                    let src = header_row.as_ref().unwrap_or(h);
+                    if let Some(cols) = &options.columns {
+                        select(src, &mut projected, cols);
+                        w.write_byte_record(&projected).map_err(err)?;
+                    } else {
+                        w.write_byte_record(src).map_err(err)?;
+                    }
                 }
+                let mut next = None;
+                let mut row = ByteRecord::new();
+                for pos in 0..count {
+                    if pos.is_multiple_of(4096) {
+                        self.active(token)?;
+                        self.work.store(pos, Relaxed);
+                    }
+                    let id = ids.as_ref().map_or(pos, |v| v[pos as usize]);
+                    self.read_logical(&mut r, &mut next, id, &mut row, &layout, &edits)?;
+                    if let Some(cols) = &options.columns {
+                        select(&row, &mut projected, cols);
+                        w.write_byte_record(&projected).map_err(err)?;
+                    } else {
+                        w.write_byte_record(&row).map_err(err)?;
+                    }
+                }
+                w.flush().map_err(err)?;
             }
-            let mut next = None;
-            let mut row = ByteRecord::new();
-            for pos in 0..count {
-                if pos.is_multiple_of(4096) {
-                    self.active(token)?;
-                    self.work.store(pos, Relaxed);
-                }
-                let id = ids.as_ref().map_or(pos, |v| v[pos as usize]);
-                self.read_logical(&mut r, &mut next, id, &mut row, &layout, &edits)?;
-                if let Some(cols) = &options.columns {
-                    select(&row, &mut projected, cols);
-                    w.write_byte_record(&projected).map_err(err)?;
-                } else {
-                    w.write_byte_record(&row).map_err(err)?;
-                }
-            }
-            w.flush().map_err(err)?;
         }
         self.active(token)?;
         if let Some(path) = &self.path {

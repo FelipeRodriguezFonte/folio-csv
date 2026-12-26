@@ -524,18 +524,23 @@ function App() {
   async function save(options: SaveOptions) {
     if (!doc || busy) return
     const { id, info, hidden } = doc
-    const { filtered, bom, onlyVisible } = options
+    const { filtered, bom, onlyVisible, format } = options
     const ticket = startTask(id, 'Guardando', filtered ? info.status.count : info.status.total)
     try {
-      const name =
-        info.name.replace(/\.[^.]*$/, '') +
-        (filtered ? '-vista' : '-copia') +
-        (info.format.separator === '\t' ? '.tsv' : '.csv')
+      const ext =
+        format === 'json'
+          ? '.json'
+          : format === 'jsonl'
+            ? '.jsonl'
+            : info.format.separator === '\t'
+              ? '.tsv'
+              : '.csv'
+      const name = info.name.replace(/\.[^.]*$/, '') + (filtered ? '-vista' : '-copia') + ext
       const columns =
         onlyVisible && hidden.length > 0
           ? info.columns.map((_, i) => i).filter((i) => !hidden.includes(i))
           : null
-      const path = await invoke<string | null>('export', { id, name, filtered, bom, columns })
+      const path = await invoke<string | null>('export', { id, name, filtered, bom, columns, format })
       if (path) {
         if ((!filtered || info.status.total === info.status.count) && !columns)
           patch(id, { saved: info.status.revision })
@@ -832,7 +837,7 @@ function App() {
                     </button>
                     <button
                       disabled={busy}
-                      onClick={() => save({ filtered: true, bom: false, onlyVisible: false })}
+                      onClick={() => save({ filtered: true, bom: false, onlyVisible: false, format: 'csv' })}
                     >
                       <FileDown />
                       Exportar vista en CSV
@@ -1139,7 +1144,7 @@ function App() {
               <FileUp />
             </div>
             <h1>{opening ? 'Abriendo archivo…' : 'Abre un archivo CSV'}</h1>
-            <p>Arrastra aquí un CSV o TSV para explorar y editar sus datos.</p>
+            <p>Arrastra aquí un CSV, TSV o JSON para explorar y editar sus datos.</p>
             <button className="btn primary" onClick={() => pick()}>
               <FolderOpen />
               Seleccionar archivo
@@ -1230,6 +1235,9 @@ function App() {
               hasView={hasView}
               hiddenCount={doc.hidden.length}
               totalColumns={info.columns.length}
+              defaultFormat={
+                info.format.kind === 'json' || info.format.kind === 'jsonl' ? info.format.kind : 'csv'
+              }
               close={close}
               apply={save}
             />

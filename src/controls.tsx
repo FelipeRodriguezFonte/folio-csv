@@ -584,6 +584,7 @@ export function SaveDialog({
   hasView,
   hiddenCount,
   totalColumns,
+  defaultFormat = 'csv',
   apply,
   close,
 }: {
@@ -592,15 +593,29 @@ export function SaveDialog({
   hasView: boolean
   hiddenCount: number
   totalColumns: number
+  defaultFormat?: SaveOptions['format']
   apply: (options: SaveOptions) => void
   close: () => void
 }) {
   const [filtered, set] = useState(hasView)
+  const [format, setFormat] = useState<SaveOptions['format']>(defaultFormat)
   const [bom, setBom] = useState(false)
   const [onlyVisible, setOnlyVisible] = useState(false)
   return (
     <Dialog title="Guardar una copia" icon={<ArrowDownToLine />} close={close}>
       <div className="modalcontent formstack">
+        <label>
+          Formato
+          <select
+            aria-label="Formato"
+            value={format}
+            onChange={(e) => setFormat(e.target.value as SaveOptions['format'])}
+          >
+            <option value="csv">CSV (valores delimitados)</option>
+            <option value="json">JSON (array de objetos)</option>
+            <option value="jsonl">JSON Lines (.jsonl)</option>
+          </select>
+        </label>
         <label className="check">
           <input type="radio" name="save" checked={!filtered} onChange={() => set(false)} />
           Archivo completo · {total} filas en el orden original
@@ -609,10 +624,12 @@ export function SaveDialog({
           <input type="radio" name="save" checked={filtered} onChange={() => set(true)} />
           Vista actual · {count} filas en el orden visible
         </label>
-        <label className="check">
-          <input type="checkbox" checked={bom} onChange={(e) => setBom(e.target.checked)} />
-          Añadir BOM UTF-8 (recomendado para abrir en Excel)
-        </label>
+        {format === 'csv' && (
+          <label className="check">
+            <input type="checkbox" checked={bom} onChange={(e) => setBom(e.target.checked)} />
+            Añadir BOM UTF-8 (recomendado para abrir en Excel)
+          </label>
+        )}
         {hiddenCount > 0 && (
           <label className="check">
             <input type="checkbox" checked={onlyVisible} onChange={(e) => setOnlyVisible(e.target.checked)} />
@@ -620,7 +637,9 @@ export function SaveDialog({
           </label>
         )}
         <div className="hint">
-          La copia incluye las ediciones y conserva el separador en UTF-8. El original permanece intacto.
+          {format === 'csv'
+            ? 'La copia incluye las ediciones y conserva el separador en UTF-8. El original permanece intacto.'
+            : 'Los números, booleanos, vacíos y objetos/arrays se exportan con su tipo JSON. El original permanece intacto.'}
         </div>
       </div>
       <footer>
@@ -631,7 +650,7 @@ export function SaveDialog({
           className="btn primary"
           onClick={() => {
             close()
-            apply({ filtered, bom, onlyVisible })
+            apply({ filtered, bom: format === 'csv' && bom, onlyVisible, format })
           }}
         >
           Elegir destino…

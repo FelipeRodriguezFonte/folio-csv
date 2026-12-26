@@ -22,7 +22,10 @@ fn pending(state: State<'_, Arc<Workspace>>) -> Vec<PathBuf> {
 async fn pick(preview: Option<bool>) -> Vec<PathBuf> {
     let picker = rfd::AsyncFileDialog::new()
         .set_title("Abrir archivos de datos")
-        .add_filter("Datos delimitados", &["csv", "tsv", "txt", "psv", "dat"])
+        .add_filter(
+            "Datos delimitados y JSON",
+            &["csv", "tsv", "txt", "psv", "dat", "json", "jsonl", "ndjson"],
+        )
         .add_filter("Todos los archivos", &["*"]);
     if preview.unwrap_or_default() {
         return picker
@@ -47,11 +50,12 @@ async fn export(
     filtered: bool,
     bom: Option<bool>,
     columns: Option<Vec<usize>>,
+    format: Option<String>,
     state: State<'_, Arc<Workspace>>,
 ) -> Result<Option<PathBuf>> {
     let ws = state.inner().clone();
     let dest = rfd::AsyncFileDialog::new()
-        .set_title("Guardar una copia en UTF-8")
+        .set_title("Guardar una copia")
         .set_file_name(name)
         .save_file()
         .await;
@@ -61,6 +65,7 @@ async fn export(
             filtered,
             bom: bom.unwrap_or(false),
             columns,
+            format,
         };
         return tauri::async_runtime::spawn_blocking(move || {
             ws.save(id, &path, options)?;
