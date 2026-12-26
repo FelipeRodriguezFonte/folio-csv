@@ -1,7 +1,9 @@
 use crate::{
     engine::{
-        DiffArchive, DiffRequest, DiffRules, Document, DuplicateRequest, Format, GroupRequest,
-        ReplaceRequest, Result, SaveOptions, Sort, Structure, TransformRequest, DIFF_PAGE_SIZE,
+        concat_export, concat_preview, join_export, join_preview, split_export, split_preview,
+        ConcatRequest, ConcatResult, DiffArchive, DiffRequest, DiffRules, Document,
+        DuplicateRequest, Format, GroupRequest, JoinRequest, JoinResult, ReplaceRequest, Result,
+        SaveOptions, Sort, SplitRequest, SplitResult, Structure, TransformRequest, DIFF_PAGE_SIZE,
     },
     filter::Query,
 };
@@ -136,6 +138,19 @@ pub enum Action {
     CloseDiff {
         report: u32,
     },
+    JoinPreview {
+        id: u32,
+        other: u32,
+        options: JoinRequest,
+    },
+    ConcatPreview {
+        ids: Vec<u32>,
+        options: ConcatRequest,
+    },
+    SplitPreview {
+        id: u32,
+        options: SplitRequest,
+    },
     Query {
         id: u32,
         query: Query,
@@ -220,6 +235,46 @@ impl Workspace {
         self.validate_destination(path)?;
         let (owner, data) = self.report(number)?;
         data.export(path, filter, self.get(owner)?.as_ref())
+    }
+    pub fn export_join(
+        &self,
+        id: u32,
+        other: u32,
+        options: JoinRequest,
+        path: &Path,
+    ) -> Result<JoinResult> {
+        self.validate_destination(path)?;
+        let a = self.get(id)?;
+        let b = self.get(other)?;
+        join_export(&a, &b, &options, path)
+    }
+    pub fn export_concat(
+        &self,
+        ids: &[u32],
+        options: ConcatRequest,
+        path: &Path,
+    ) -> Result<ConcatResult> {
+        self.validate_destination(path)?;
+        if ids.len() < 2 {
+            return Err("Selecciona al menos dos archivos abiertos para unir.".into());
+        }
+        let mut docs = Vec::with_capacity(ids.len());
+        let mut names = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let d = self.get(id)?;
+            names.push(d.info().name);
+            docs.push(d);
+        }
+        concat_export(&docs, &names, &options, path)
+    }
+    pub fn export_split(
+        &self,
+        id: u32,
+        options: SplitRequest,
+        dir: &Path,
+    ) -> Result<SplitResult> {
+        let doc = self.get(id)?;
+        split_export(&doc, &options, dir, |dest| self.validate_destination(dest))
     }
     fn run_disk_diff(
         &self,
@@ -369,6 +424,28 @@ impl Workspace {
             Action::CloseDiff { report } => {
                 self.report.lock().unwrap().take_if(|r| r.number == report);
                 Value::Null
+            }
+            Action::JoinPreview { id, other, options } => {
+                let a = self.get(id)?;
+                let b = self.get(other)?;
+                json!(join_preview(&a, &b, &options)?)
+            }
+            Action::ConcatPreview { ids, options } => {
+                if ids.len() < 2 {
+                    return Err("Selecciona al menos dos archivos abiertos para unir.".into());
+                }
+                let mut docs = Vec::with_capacity(ids.len());
+                let mut names = Vec::with_capacity(ids.len());
+                for id in ids {
+                    let d = self.get(id)?;
+                    names.push(d.info().name);
+                    docs.push(d);
+                }
+                json!(concat_preview(&docs, &names, &options)?)
+            }
+            Action::SplitPreview { id, options } => {
+                let doc = self.get(id)?;
+                json!(split_preview(&doc, &options)?)
             }
             Action::Query {
                 id,

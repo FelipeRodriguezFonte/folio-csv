@@ -164,6 +164,81 @@ export type DiffResult = {
   keyCapped: boolean
 }
 export type RecentFile = { path: string; name: string }
+export type JoinKind = 'inner' | 'left' | 'right' | 'full' | 'anti_left'
+export type JoinRequest = {
+  kind: JoinKind
+  leftKeys: number[]
+  rightKeys: number[]
+  caseSensitive: boolean
+  trimKeys: boolean
+  rightColumns: number[] | null
+  suffixB: string
+  format: 'csv' | 'tsv'
+  bom: boolean
+}
+export type JoinPreview = {
+  columns: string[]
+  rows: string[][]
+  matchedRows: number
+  unmatchedA: number
+  unmatchedB: number
+  outputRows: number
+  manyToManyKeys: number
+  countsEstimated: boolean
+}
+export type JoinResult = {
+  columns: string[]
+  matchedRows: number
+  unmatchedA: number
+  unmatchedB: number
+  outputRows: number
+  manyToManyKeys: number
+}
+export type ConcatMode = 'union' | 'intersection' | 'positional'
+export type ConcatRequest = {
+  mode: ConcatMode
+  caseSensitive: boolean
+  sourceColumn: string | null
+  deduplicate: boolean
+  filteredOnly: boolean
+  format: 'csv' | 'tsv'
+  bom: boolean
+}
+export type ConcatPreview = {
+  columns: string[]
+  omittedColumns: string[]
+  totalInputRows: number
+  outputRows: number
+  duplicatesRemoved: number
+  rows: string[][]
+}
+export type ConcatResult = {
+  columns: string[]
+  omittedColumns: string[]
+  outputRows: number
+  duplicatesRemoved: number
+}
+export type SplitMode = 'by_rows' | 'by_parts' | 'by_column'
+export type SplitRequest = {
+  mode: SplitMode
+  rowsPerFile: number | null
+  parts: number | null
+  column: number | null
+  filtered: boolean
+  includeHeader: boolean
+  prefix: string
+  format: 'csv' | 'tsv'
+  bom: boolean
+  overwrite: boolean
+}
+export type SplitFileInfo = { name: string; rows: number }
+export type SplitPreview = {
+  filesCreated: number
+  totalRows: number
+  files: SplitFileInfo[]
+  listTruncated: boolean
+}
+export type SplitResult = SplitPreview
 
 function parseExportNumber(raw: string): number | null {
   const s = raw.trim()

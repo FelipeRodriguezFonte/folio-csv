@@ -43,6 +43,34 @@ test.beforeEach(async ({ page }, testInfo) => {
             ;(window as any).__diffSave = args
             return 'Diferencias.tsv'
           }
+          if (method === 'export_join') {
+            ;(window as any).__joinSave = args
+            return {
+              path: 'Union_JOIN.csv',
+              result: {
+                columns: [],
+                matchedRows: 1,
+                unmatchedA: 0,
+                unmatchedB: 0,
+                outputRows: 1,
+                manyToManyKeys: 0,
+              },
+            }
+          }
+          if (method === 'export_concat') {
+            ;(window as any).__concatSave = args
+            return {
+              path: 'Union.csv',
+              result: { columns: [], omittedColumns: [], outputRows: 2, duplicatesRemoved: 0 },
+            }
+          }
+          if (method === 'export_split') {
+            ;(window as any).__splitSave = args
+            return {
+              directory: '/tmp/salida',
+              result: { filesCreated: 2, totalRows: 4, files: [], listTruncated: false },
+            }
+          }
           const result = await (window as any).engine(args.request)
           if (result.error) throw new Error(result.error)
           return result.data
@@ -1042,4 +1070,64 @@ test('comparación visual resalta tramos, lista columnas excluidas y salta a la 
   await expect(dialog).toHaveCount(0)
   await expect(page.locator('.filename h1')).toHaveText('Pedidos.csv')
   await expect(page.locator('.statusbar')).toContainText('Fila 1')
+})
+
+test('JOIN previsualiza coincidencias y envía las opciones al guardar', async ({ page }) => {
+  await openTable(page, 'Pedido;Nota\nPED-34850;VIP\nNO-EXISTE;Otro\n')
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page.getByRole('button', { name: 'Combinar (JOIN)…' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Unir con').selectOption({ label: 'Pedidos.csv' })
+  await dialog.getByLabel('Tipo de JOIN').selectOption('left')
+  await dialog.getByRole('button', { name: 'Vista previa', exact: true }).click()
+  await expect(dialog.locator('.statcard').nth(0)).toContainText('2')
+  await expect(dialog.locator('.statcard').nth(1)).toContainText('1')
+  await expect(dialog.locator('.statcard').nth(2)).toContainText('1')
+  await expect(dialog.locator('.previewtable tbody')).toContainText('PED-34850')
+  await dialog.getByLabel('Abrir resultado en una pestaña nueva').uncheck()
+  await dialog.getByRole('button', { name: 'Guardar JOIN…' }).click()
+  await expect.poll(() => page.evaluate(() => (window as any).__joinSave?.options?.kind)).toBe('left')
+  await expect(dialog).toContainText('Union_JOIN.csv')
+})
+
+test('unir archivos muestra columnas omitidas en intersección y guarda con opciones', async ({
+  page,
+}) => {
+  await openTable(page, 'Pedido;Ciudad;ExtraLocal\nPED-34850;Madrid;X\n')
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page.getByRole('button', { name: 'Unir archivos…' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Modo de columnas').selectOption('intersection')
+  await dialog.getByLabel('Columna de archivo origen').fill('_origen')
+  await dialog.getByLabel('Eliminar filas duplicadas exactas').check()
+  await dialog.getByRole('button', { name: 'Vista previa', exact: true }).click()
+  await expect(dialog).toContainText('Columnas omitidas')
+  await expect(dialog).toContainText('ExtraLocal')
+  await expect(dialog.locator('.previewtable thead')).toContainText('_origen')
+  await dialog.getByLabel('Abrir resultado en una pestaña nueva').uncheck()
+  await dialog.getByRole('button', { name: 'Guardar unión…' }).click()
+  await expect.poll(() => page.evaluate(() => (window as any).__concatSave?.options?.mode)).toBe(
+    'intersection',
+  )
+  await expect(dialog).toContainText('Union.csv')
+})
+
+test('dividir archivo previsualiza por columna y por filas antes de guardar', async ({ page }) => {
+  await openTable(page, 'Grupo;Valor\nMadrid;1\nVigo;2\nMadrid;3\nSevilla;4\n')
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page.getByRole('button', { name: 'Dividir archivo…' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Criterio de división').selectOption('by_column')
+  await dialog.getByRole('button', { name: 'Vista previa', exact: true }).click()
+  await expect(dialog.locator('.statcard').first()).toContainText('3')
+  await expect(dialog.locator('tbody')).toContainText('Madrid')
+  await dialog.getByLabel('Criterio de división').selectOption('by_rows')
+  await dialog.getByLabel('Filas por archivo').fill('2')
+  await dialog.getByRole('button', { name: 'Vista previa', exact: true }).click()
+  await expect(dialog.locator('.statcard').first()).toContainText('2')
+  await dialog.getByRole('button', { name: 'Elegir carpeta y dividir…' }).click()
+  await expect.poll(() => page.evaluate(() => (window as any).__splitSave?.options?.mode)).toBe(
+    'by_rows',
+  )
+  await expect(dialog).toContainText('/tmp/salida')
 })

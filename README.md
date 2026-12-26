@@ -86,6 +86,14 @@ El panel **Opciones avanzadas** del comparador permite:
 
 En una ejecución local de Folio 1.1.0, el motor abrió el mismo CSV de 5 GB como dos documentos independientes y cambió en memoria la ciudad del último pedido en el segundo. La comparación en disco por la columna `Pedido` procesó 34.379.765 filas por lado. Identificó una única modificación en `PED-34379765`, 34.379.764 filas iguales y ninguna alta o baja. La apertura, la comparación y el cierre duraron en conjunto 199 segundos. El proceso del motor alcanzó 144,5 MiB de memoria residente y liberó los archivos temporales al cerrar el informe. Son mediciones de esa ejecución.
 
+## JOIN, unión y división de archivos (1.3.0)
+
+Desde el menú **Analizar** puedes combinar y dividir archivos abiertos sin salir de Folio y manteniendo las ediciones pendientes en memoria:
+
+- **Combinar (JOIN)…**: admite `INNER`, `LEFT`, `RIGHT`, `FULL` y `Anti-JOIN` (solo filas de A sin coincidencia) por una o varias columnas clave con framing por longitud para evitar colisiones. Incluye recorte de espacios, distinción de mayúsculas, selección de columnas de B, sufijo único en colisiones y exportación atómica en CSV o TSV (con BOM opcional). Usa índice hash en memoria cuando B tiene hasta 100.000 filas en `INNER`/`LEFT`/`Anti-JOIN`, y ordenación externa en disco para `RIGHT`/`FULL` o tablas mayores (límite de seguridad de 50.000 filas repetidas por clave en B).
+- **Unir archivos…**: apila verticalmente dos o más archivos abiertos en el orden elegido. Modos **Unión** (todas las columnas), **Intersección** (solo columnas comunes, listando explícitamente las columnas omitidas) y **Por posición**. Permite añadir una columna de archivo origen (desambiguada si colisiona), deduplicar filas exactas (hasta 500.000 claves únicas) y respetar solo las filas visibles.
+- **Dividir archivo…**: divide un archivo (completo o vista filtrada) **por número de filas**, **en N partes iguales** (hasta 1.000 archivos) o **por valor de columna** (hasta 500 valores distintos, con pool acotado de 64 descriptores). Sanitiza nombres en una sola pasada (traversal, caracteres reservados, nombres reservados de Windows, longitud máxima de 64 caracteres y desambiguación insensible a mayúsculas para macOS/Windows), rechaza enlaces simbólicos y valida todos los destinos antes de mover ningún archivo desde la carpeta temporal de staging.
+
 ## Editar filas, columnas y celdas
 
 - **Añadir → Añadir fila** permite elegir la posición en el archivo, rellenar los campos o dejarlos en blanco. En tablas anchas puedes buscar un campo por nombre. Si una fila nueva queda fuera del filtro, Folio te avisa.

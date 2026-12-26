@@ -2481,6 +2481,80 @@ select.mode {
   padding: 0;
   font-variant-numeric: tabular-nums;
 }
+.readoptions.joinoptions {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.joinkeys {
+  display: grid;
+  gap: 6px;
+}
+.joinkeyrow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+}
+.joinkeyrow select {
+  min-width: 0;
+}
+.colchecklist {
+  display: grid;
+  gap: 6px;
+}
+.colcheckgrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 4px 10px;
+  max-height: 140px;
+  overflow: auto;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--bg);
+}
+.concatlist {
+  display: grid;
+  gap: 4px;
+  max-height: 160px;
+  overflow: auto;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--bg);
+}
+.concatitem {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.concatitem label {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.concatitem small {
+  color: var(--sub);
+  font-variant-numeric: tabular-nums;
+}
+.concatmove {
+  display: flex;
+  gap: 2px;
+}
+.previewtable th,
+.previewtable td {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (max-width: 690px) {
+  .readoptions.joinoptions {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 @media (max-height: 700px) {
   .diffbody .planlink {
     font-size: 11px;

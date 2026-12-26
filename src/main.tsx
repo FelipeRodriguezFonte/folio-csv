@@ -1,4 +1,5 @@
 import { CompareDialog } from './CompareDialog'
+import { ConcatDialog, JoinDialog, SplitDialog } from './CombineDialogs'
 import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { invoke, isTauri } from '@tauri-apps/api/core'
@@ -44,6 +45,9 @@ import {
   Copy,
   Wand2,
   GitCompareArrows,
+  GitMerge,
+  Combine,
+  Scissors,
   Clock,
 } from 'lucide-react'
 import {
@@ -108,6 +112,9 @@ type Modal =
   | 'duplicates'
   | 'transform'
   | 'compare'
+  | 'join'
+  | 'concat'
+  | 'split'
   | 'settings'
   | 'shortcuts'
   | 'save'
@@ -1081,6 +1088,19 @@ function App() {
                       <GitCompareArrows />
                       Comparar con otro archivo…
                     </button>
+                    <hr />
+                    <button onClick={() => show('join')}>
+                      <GitMerge />
+                      Combinar (JOIN)…
+                    </button>
+                    <button onClick={() => show('concat')}>
+                      <Combine />
+                      Unir archivos…
+                    </button>
+                    <button onClick={() => show('split')}>
+                      <Scissors />
+                      Dividir archivo…
+                    </button>
                   </div>
                 )}
               </div>
@@ -1525,6 +1545,24 @@ function App() {
               close={close}
             />
           )}
+          {modal === 'join' && (
+            <JoinDialog
+              doc={doc}
+              docs={docs}
+              onPickOther={() => void pick()}
+              onOpenResult={(path) => void open(path)}
+              close={close}
+            />
+          )}
+          {modal === 'concat' && (
+            <ConcatDialog
+              docs={docs}
+              onPickOther={() => void pick()}
+              onOpenResult={(path) => void open(path)}
+              close={close}
+            />
+          )}
+          {modal === 'split' && <SplitDialog doc={doc} hasView={hasView} close={close} />}
           {modal === 'name' && (
             <NameDialog
               close={close}

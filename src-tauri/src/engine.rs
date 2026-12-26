@@ -1,5 +1,6 @@
 use crate::filter::{self, Query};
 mod analytics;
+mod combine;
 mod delimited;
 mod diff;
 mod formats;
@@ -12,6 +13,11 @@ mod stats;
 mod structure;
 pub use analytics::{
     DuplicateRequest, DuplicateResult, GroupRequest, GroupResult, GroupRow, TransformRequest,
+};
+pub use combine::{
+    concat_export, concat_preview, join_export, join_preview, sanitize_filename_segment,
+    split_export, split_preview, ConcatPreview, ConcatRequest, ConcatResult, JoinPreview,
+    JoinRequest, JoinResult, SplitFileInfo, SplitPreview, SplitRequest, SplitResult,
 };
 pub use diff::{DiffRules, Normalization, DiffArchive, DiffCell, DiffRequest, DiffResult, DiffRow, DIFF_PAGE_SIZE};
 use csv::{ByteRecord, ReaderBuilder};

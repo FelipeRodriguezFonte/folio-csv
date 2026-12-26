@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use folio_csv::{
-    engine::{Result, SaveOptions},
+    engine::{ConcatRequest, JoinRequest, Result, SaveOptions, SplitRequest},
     workspace::{Action, Workspace},
 };
 use std::{path::PathBuf, sync::Arc};
@@ -118,6 +118,79 @@ async fn export_diff(
     .map_err(|e| e.to_string())?
 }
 #[tauri::command]
+async fn export_join(
+    id: u32,
+    other: u32,
+    options: JoinRequest,
+    state: State<'_, Arc<Workspace>>,
+) -> Result<Option<serde_json::Value>> {
+    let ws = state.inner().clone();
+    let is_tsv = options.format == "tsv";
+    let dest = rfd::AsyncFileDialog::new()
+        .set_title("Guardar resultado del JOIN")
+        .set_file_name(if is_tsv { "Union_JOIN.tsv" } else { "Union_JOIN.csv" })
+        .add_filter(if is_tsv { "TSV" } else { "CSV" }, &[if is_tsv { "tsv" } else { "csv" }])
+        .save_file()
+        .await;
+    let Some(file) = dest else {
+        return Ok(None);
+    };
+    let path = file.path().to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = ws.export_join(id, other, options, &path)?;
+        Ok(Some(serde_json::json!({ "path": path, "result": result })))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+async fn export_concat(
+    ids: Vec<u32>,
+    options: ConcatRequest,
+    state: State<'_, Arc<Workspace>>,
+) -> Result<Option<serde_json::Value>> {
+    let ws = state.inner().clone();
+    let is_tsv = options.format == "tsv";
+    let dest = rfd::AsyncFileDialog::new()
+        .set_title("Guardar unión de archivos")
+        .set_file_name(if is_tsv { "Union.tsv" } else { "Union.csv" })
+        .add_filter(if is_tsv { "TSV" } else { "CSV" }, &[if is_tsv { "tsv" } else { "csv" }])
+        .save_file()
+        .await;
+    let Some(file) = dest else {
+        return Ok(None);
+    };
+    let path = file.path().to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = ws.export_concat(&ids, options, &path)?;
+        Ok(Some(serde_json::json!({ "path": path, "result": result })))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+async fn export_split(
+    id: u32,
+    options: SplitRequest,
+    state: State<'_, Arc<Workspace>>,
+) -> Result<Option<serde_json::Value>> {
+    let ws = state.inner().clone();
+    let dest = rfd::AsyncFileDialog::new()
+        .set_title("Elegir carpeta de destino para dividir")
+        .pick_folder()
+        .await;
+    let Some(folder) = dest else {
+        return Ok(None);
+    };
+    let directory = folder.path().to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = ws.export_split(id, options, &directory)?;
+        Ok(Some(serde_json::json!({ "directory": directory, "result": result })))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
 fn quit(app: tauri::AppHandle) {
     app.exit(0);
 }
@@ -137,6 +210,9 @@ fn main() {
             pick,
             export,
             export_diff,
+            export_join,
+            export_concat,
+            export_split,
             quit
         ])
         .build(tauri::generate_context!())
