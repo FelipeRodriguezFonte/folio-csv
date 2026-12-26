@@ -39,6 +39,9 @@ import {
   SlidersHorizontal,
   CheckCircle2,
   ReplaceAll,
+  Layers,
+  Copy,
+  Wand2,
 } from 'lucide-react'
 import {
   clean,
@@ -73,7 +76,9 @@ import {
 } from './model'
 import {
   Dialog,
+  DuplicatesDialog,
   Filters,
+  GroupDialog,
   NameDialog,
   Preferences,
   ReplaceDialog,
@@ -81,6 +86,7 @@ import {
   Shortcuts,
   SortDialog,
   StatsDialog,
+  TransformDialog,
   ColIcon,
 } from './controls'
 import { ImportDialog } from './ImportDialog'
@@ -91,8 +97,20 @@ import '@fontsource-variable/inter/index.css'
 import './styles.css'
 
 type Modal =
-  'filters' | 'sort' | 'replace' | 'settings' | 'shortcuts' | 'save' | 'name' | 'goto' | 'format' | 'rename'
-type Menu = 'insert' | 'columns' | 'density' | 'view' | 'file'
+  | 'filters'
+  | 'sort'
+  | 'replace'
+  | 'group'
+  | 'duplicates'
+  | 'transform'
+  | 'settings'
+  | 'shortcuts'
+  | 'save'
+  | 'name'
+  | 'goto'
+  | 'format'
+  | 'rename'
+type Menu = 'insert' | 'columns' | 'density' | 'view' | 'file' | 'analyze'
 type Notice = { message: string; error?: boolean }
 type Task = { label: string; total: number; queryStartedAt?: number }
 type Confirmation = { title: string; body: string; action: string; accept: () => void }
@@ -115,6 +133,7 @@ function App() {
   const [selectionSummary, setSelectionSummary] = useState<SelectionSummary | null>(null)
   const [viewIndex, setViewIndex] = useState(0)
   const [filterColumn, setFilterColumn] = useState<number>()
+  const [transformCol, setTransformCol] = useState(0)
   const [drag, setDrag] = useState(false)
   const [confirm, ask] = useState<Confirmation | null>(null)
   const [notice, notify] = useState<Notice | null>(null)
@@ -964,6 +983,41 @@ function App() {
                 <ReplaceAll />
                 <span>Reemplazar</span>
               </button>
+              <div className="addwrap">
+                <button
+                  className={'btn poptrigger tooltext' + (menu === 'analyze' ? ' on' : '')}
+                  title="Analizar"
+                  aria-label="Analizar"
+                  aria-expanded={menu === 'analyze'}
+                  disabled={busy}
+                  onClick={() => toggle('analyze')}
+                >
+                  <Layers />
+                  <span>Analizar</span>
+                  <ChevronDown />
+                </button>
+                {menu === 'analyze' && (
+                  <div className="popup analyzemenu" onClick={() => setMenu(null)}>
+                    <button onClick={() => show('group')}>
+                      <Layers />
+                      Agrupar por…
+                    </button>
+                    <button onClick={() => show('duplicates')}>
+                      <Copy />
+                      Buscar duplicados…
+                    </button>
+                    <button
+                      onClick={() => {
+                        setTransformCol(0)
+                        show('transform')
+                      }}
+                    >
+                      <Wand2 />
+                      Transformar columna…
+                    </button>
+                  </div>
+                )}
+              </div>
               <div className="grow" />
               <div className="addwrap">
                 <button
@@ -1158,6 +1212,10 @@ function App() {
                 setModal('filters')
               }}
               stats={(column) => void inspectColumn(column)}
+              onTransform={(column) => {
+                setTransformCol(column)
+                setModal('transform')
+              }}
               onSummary={setSelectionSummary}
               clear={() => apply(clean(), [])}
             />
@@ -1291,6 +1349,58 @@ function App() {
                 if (res.status) updateStatus(doc.id, res.status)
                 notify({
                   message: `Reemplazadas ${n(res.matches)} coincidencias en ${n(res.cells)} ${res.cells === 1 ? 'celda' : 'celdas'} (${n(res.rows)} ${res.rows === 1 ? 'fila' : 'filas'}).`,
+                })
+              }}
+            />
+          )}
+          {modal === 'group' && (
+            <GroupDialog
+              id={doc.id}
+              cols={info.columns}
+              hasFilter={hasFilters(doc.query) || status.count !== status.total}
+              close={close}
+              filterValue={(col, value) =>
+                apply({
+                  ...doc.query,
+                  groups: [
+                    ...doc.query.groups,
+                    {
+                      mode: 'all',
+                      rules: [value === '' ? newRule(col, 'empty') : newRule(col, 'eq', value)],
+                    },
+                  ],
+                })
+              }
+            />
+          )}
+          {modal === 'duplicates' && (
+            <DuplicatesDialog
+              id={doc.id}
+              cols={info.columns}
+              hasFilter={hasFilters(doc.query) || status.count !== status.total}
+              close={close}
+              onApplied={(mode, res) => {
+                if (res.status) updateStatus(doc.id, res.status)
+                notify({
+                  message:
+                    mode === 'filter'
+                      ? `Mostrando ${n(res.duplicateRows)} filas en ${n(res.duplicateGroups)} grupos duplicados.`
+                      : `Eliminadas ${n(res.redundantRows)} filas duplicadas (conservando la primera aparición).`,
+                })
+              }}
+            />
+          )}
+          {modal === 'transform' && (
+            <TransformDialog
+              id={doc.id}
+              cols={info.columns}
+              initialColumn={Math.min(transformCol, Math.max(0, info.columns.length - 1))}
+              hasFilter={hasFilters(doc.query) || status.count !== status.total}
+              close={close}
+              onApplied={(_, columnName, res) => {
+                if (res.status) updateStatus(doc.id, res.status)
+                notify({
+                  message: `Transformadas ${n(res.cells)} ${res.cells === 1 ? 'celda' : 'celdas'} en «${columnName}» (${n(res.rows)} ${res.rows === 1 ? 'fila' : 'filas'}).`,
                 })
               }}
             />

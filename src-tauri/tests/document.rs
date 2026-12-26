@@ -1078,3 +1078,266 @@ fn replace_all_literal_regex_filtered_atomic_undo_and_no_dollar_expansion() {
     .unwrap();
     assert_eq!(d.status().changes, 0);
 }
+
+#[test]
+fn group_by_aggregates_numeric_empty_and_filtered() {
+    use folio_csv::engine::GroupRequest;
+    let (_f, d) = open(
+        b"Ciudad;Importe;Nota\nMadrid;10,5;a\nVigo;20;b\nMadrid;30,5;c\n;5;d\nMadrid;N/A;e\nVigo;40;f\n",
+        Format::default(),
+    );
+    let all = d
+        .group_by(GroupRequest {
+            column: 0,
+            value_column: Some(1),
+            filtered_only: false,
+        })
+        .unwrap();
+    assert!(!all.capped);
+    assert!(!all.filtered);
+    assert_eq!(all.total, 6);
+    assert_eq!(all.groups.len(), 3);
+    assert_eq!(all.groups[0].value, "Madrid");
+    assert_eq!(all.groups[0].count, 3);
+    assert_eq!(all.groups[0].numeric_count, 2);
+    assert!((all.groups[0].sum.unwrap() - 41.0).abs() < 1e-9);
+    assert!((all.groups[0].avg.unwrap() - 20.5).abs() < 1e-9);
+    assert!((all.groups[0].min.unwrap() - 10.5).abs() < 1e-9);
+    assert!((all.groups[0].max.unwrap() - 30.5).abs() < 1e-9);
+    assert_eq!(all.groups[1].value, "Vigo");
+    assert_eq!(all.groups[1].count, 2);
+    assert!((all.groups[1].sum.unwrap() - 60.0).abs() < 1e-9);
+    assert_eq!(all.groups[2].value, "");
+    assert_eq!(all.groups[2].count, 1);
+
+    // Filtered group-by respects active filter.
+    d.query(
+        q(r#"{"groups":[{"rules":[{"column":0,"op":"eq","value":"Madrid"}]}]}"#),
+        None,
+    )
+    .unwrap();
+    let filtered = d
+        .group_by(GroupRequest {
+            column: 0,
+            value_column: Some(1),
+            filtered_only: true,
+        })
+        .unwrap();
+    assert!(filtered.filtered);
+    assert_eq!(filtered.total, 3);
+    assert_eq!(filtered.groups.len(), 1);
+    assert_eq!(filtered.groups[0].value, "Madrid");
+    assert_eq!(filtered.groups[0].count, 3);
+
+    // Count-only group-by without numeric column.
+    let count_only = d
+        .group_by(GroupRequest {
+            column: 0,
+            value_column: None,
+            filtered_only: false,
+        })
+        .unwrap();
+    assert_eq!(count_only.total, 6);
+    assert!(count_only.groups[0].sum.is_none());
+}
+
+#[test]
+fn duplicates_preview_filter_remove_and_undo_preserves_order() {
+    use folio_csv::engine::{DuplicateRequest, Structure};
+    // Inverted metadata: older/first rows carry different tags to prove we preserve the FIRST occurrence.
+    let (_f, d) = open(
+        b"Clave;Tag;Orden\nA;primero;1\na;segundo;2\nB;unico;3\nA;tercero;4\nC;c1;5\nC;c2;6\n",
+        Format::default(),
+    );
+    // Insert a virtual row that duplicates key "B" at the end.
+    d.structure(Structure::AddRow {
+        at: 6,
+        values: vec!["b".into(), "virtual".into(), "7".into()],
+    })
+    .unwrap();
+    assert_eq!(d.status().total, 7);
+
+    // Case-insensitive preview finds 3 duplicate groups: A/a/A (3 rows), B/b (2 rows), C/C (2 rows).
+    let prev = d
+        .duplicates(DuplicateRequest {
+            columns: vec![0],
+            case_sensitive: false,
+            filtered_only: false,
+            mode: "preview".into(),
+        })
+        .unwrap();
+    assert!(!prev.capped);
+    assert_eq!(prev.total_rows, 7);
+    assert_eq!(prev.duplicate_groups, 3);
+    assert_eq!(prev.duplicate_rows, 7);
+    assert_eq!(prev.redundant_rows, 4);
+
+    // Case-sensitive preview excludes "a" and virtual "b".
+    let prev_cs = d
+        .duplicates(DuplicateRequest {
+            columns: vec![0],
+            case_sensitive: true,
+            filtered_only: false,
+            mode: "preview".into(),
+        })
+        .unwrap();
+    assert_eq!(prev_cs.duplicate_groups, 2); // A (2 rows) and C (2 rows)
+    assert_eq!(prev_cs.redundant_rows, 2);
+
+    // Filter mode isolates duplicate rows in original order.
+    let flt = d
+        .duplicates(DuplicateRequest {
+            columns: vec![0],
+            case_sensitive: true,
+            filtered_only: false,
+            mode: "filter".into(),
+        })
+        .unwrap();
+    assert_eq!(flt.status.unwrap().count, 4);
+    let flt_rows = d.page(0, 10, 0, 3).unwrap();
+    let flt_tags: Vec<&str> = flt_rows.iter().map(|r| r.cells[1].as_str()).collect();
+    assert_eq!(flt_tags, vec!["primero", "tercero", "c1", "c2"]);
+
+    // Atomic remove over all rows (case-insensitive) keeps strictly the FIRST occurrence of each key.
+    let rem = d
+        .duplicates(DuplicateRequest {
+            columns: vec![0],
+            case_sensitive: false,
+            filtered_only: false,
+            mode: "remove".into(),
+        })
+        .unwrap();
+    assert_eq!(rem.redundant_rows, 4);
+    let st = rem.status.unwrap();
+    assert_eq!(st.total, 3);
+    assert_eq!(st.count, 3);
+    assert_eq!(d.cell(0, 1).unwrap(), "primero");
+    assert_eq!(d.cell(1, 1).unwrap(), "unico");
+    assert_eq!(d.cell(2, 1).unwrap(), "c1");
+
+    // Single Undo restores all 7 rows (including the virtual row) in exact original logical order!
+    d.history(false).unwrap();
+    assert_eq!(d.status().total, 7);
+    assert_eq!(d.cell(0, 1).unwrap(), "primero");
+    assert_eq!(d.cell(1, 1).unwrap(), "segundo");
+    assert_eq!(d.cell(2, 1).unwrap(), "unico");
+    assert_eq!(d.cell(3, 1).unwrap(), "tercero");
+    assert_eq!(d.cell(4, 1).unwrap(), "c1");
+    assert_eq!(d.cell(5, 1).unwrap(), "c2");
+    assert_eq!(d.cell(6, 1).unwrap(), "virtual");
+
+    // Redo re-applies the atomic removal cleanly.
+    d.history(true).unwrap();
+    assert_eq!(d.status().total, 3);
+    assert_eq!(d.cell(0, 1).unwrap(), "primero");
+    assert_eq!(d.cell(1, 1).unwrap(), "unico");
+    assert_eq!(d.cell(2, 1).unwrap(), "c1");
+
+    // Composite key collision check: ("a","bc") != ("ab","c").
+    let (_f2, d2) = open(b"K1;K2\na;bc\nab;c\n", Format::default());
+    let no_dup = d2
+        .duplicates(DuplicateRequest {
+            columns: vec![0, 1],
+            case_sensitive: true,
+            filtered_only: false,
+            mode: "preview".into(),
+        })
+        .unwrap();
+    assert_eq!(no_dup.duplicate_groups, 0);
+    assert_eq!(no_dup.redundant_rows, 0);
+}
+
+#[test]
+fn transform_column_single_pass_decimal_and_undo() {
+    use folio_csv::engine::TransformRequest;
+    let (_f, d) = open(
+        "Texto;Monto\n  hola   MUNDO árbol ; 12,50 \n  café\t\tcon leche;1.234,56\n;Hola, mundo\nYA;45.25\n".as_bytes(),
+        Format::default(),
+    );
+    // Dry run does not mutate anything.
+    let dry = d
+        .transform_column(TransformRequest {
+            column: 0,
+            op: "trim".into(),
+            filtered_only: false,
+            dry_run: true,
+        })
+        .unwrap();
+    assert_eq!(dry.cells, 2);
+    assert_eq!(d.status().changes, 0);
+
+    // collapse_spaces + title with Unicode accents in single pass.
+    d.transform_column(TransformRequest {
+        column: 0,
+        op: "collapse_spaces".into(),
+        filtered_only: false,
+        dry_run: false,
+    })
+    .unwrap();
+    assert_eq!(d.cell(0, 0).unwrap(), "hola MUNDO árbol");
+    assert_eq!(d.cell(1, 0).unwrap(), "café con leche");
+
+    d.transform_column(TransformRequest {
+        column: 0,
+        op: "title".into(),
+        filtered_only: false,
+        dry_run: false,
+    })
+    .unwrap();
+    assert_eq!(d.cell(0, 0).unwrap(), "Hola Mundo Árbol");
+    assert_eq!(d.cell(1, 0).unwrap(), "Café Con Leche");
+    assert_eq!(d.cell(3, 0).unwrap(), "Ya");
+
+    // Decimal comma_to_dot only modifies pure comma decimals; leaves mixed & text intact.
+    let dec = d
+        .transform_column(TransformRequest {
+            column: 1,
+            op: "comma_to_dot".into(),
+            filtered_only: false,
+            dry_run: false,
+        })
+        .unwrap();
+    assert_eq!(dec.cells, 1);
+    assert_eq!(d.cell(0, 1).unwrap(), "12.50");
+    assert_eq!(d.cell(1, 1).unwrap(), "1.234,56");
+    assert_eq!(d.cell(2, 1).unwrap(), "Hola, mundo");
+    assert_eq!(d.cell(3, 1).unwrap(), "45.25");
+
+    // Dot to comma modifies both pure dot decimals.
+    let rev = d
+        .transform_column(TransformRequest {
+            column: 1,
+            op: "dot_to_comma".into(),
+            filtered_only: false,
+            dry_run: false,
+        })
+        .unwrap();
+    assert_eq!(rev.cells, 2);
+    assert_eq!(d.cell(0, 1).unwrap(), "12,50");
+    assert_eq!(d.cell(3, 1).unwrap(), "45,25");
+    assert_eq!(d.cell(1, 1).unwrap(), "1.234,56");
+
+    // Undo reverts dot_to_comma in one step.
+    d.history(false).unwrap();
+    assert_eq!(d.cell(0, 1).unwrap(), "12.50");
+    assert_eq!(d.cell(3, 1).unwrap(), "45.25");
+
+    // Reverting a single edited cell back to its original raw disk value clears change marker.
+    let (_f2, d2) = open(b"Val\nhola\n", Format::default());
+    d2.transform_column(TransformRequest {
+        column: 0,
+        op: "upper".into(),
+        filtered_only: false,
+        dry_run: false,
+    })
+    .unwrap();
+    assert_eq!(d2.status().changes, 1);
+    d2.transform_column(TransformRequest {
+        column: 0,
+        op: "lower".into(),
+        filtered_only: false,
+        dry_run: false,
+    })
+    .unwrap();
+    assert_eq!(d2.status().changes, 0);
+}

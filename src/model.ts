@@ -109,6 +109,33 @@ export type ColumnStats = {
   max: number | null
   top: [string, number][]
 }
+export type GroupRow = {
+  value: string
+  count: number
+  numericCount: number
+  sum: number | null
+  avg: number | null
+  min: number | null
+  max: number | null
+}
+export type GroupResult = {
+  column: number
+  valueColumn: number | null
+  total: number
+  filtered: boolean
+  groups: GroupRow[]
+  capped: boolean
+}
+export type DuplicateResult = {
+  totalRows: number
+  duplicateRows: number
+  redundantRows: number
+  duplicateGroups: number
+  capped: boolean
+  status: Status | null
+}
+export type TransformOp =
+  'trim' | 'collapse_spaces' | 'upper' | 'lower' | 'title' | 'comma_to_dot' | 'dot_to_comma'
 export function splitList(input: string): string[] {
   const items: string[] = []
   let current = ''

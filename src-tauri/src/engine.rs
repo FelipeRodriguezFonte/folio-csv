@@ -1,4 +1,5 @@
 use crate::filter::{self, Query};
+mod analytics;
 mod delimited;
 mod indexing;
 mod json;
@@ -7,6 +8,9 @@ mod query;
 mod replace;
 mod stats;
 mod structure;
+pub use analytics::{
+    DuplicateRequest, DuplicateResult, GroupRequest, GroupResult, GroupRow, TransformRequest,
+};
 use csv::{ByteRecord, ReaderBuilder};
 use delimited::{DataReader, Delimiter, Encoding, RecordWriter, SAMPLE_BYTES};
 use encoding_rs::WINDOWS_1252;

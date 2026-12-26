@@ -166,6 +166,8 @@ pub(super) enum Mutation {
         insert: bool,
         values: Arc<BTreeMap<usize, String>>,
     },
+    // Pairs of (logical_row_id, source_id) sorted in strictly ascending logical_row_id order.
+    RemoveRows(Vec<(u64, u64)>),
     Column {
         at: usize,
         slot: Slot,
@@ -196,13 +198,7 @@ pub enum Structure {
 }
 
 impl Document {
-    pub fn structure(&self, action: Structure) -> Result<Info> {
-        self.check_source()?;
-        let mut h = self.history.lock().unwrap();
-        let ix = self.index.read().unwrap();
-        if !ix.ready || ix.error.is_some() {
-            return Err("Espera a que termine la lectura del archivo.".into());
-        }
+    pub(super) fn ensure_live_layout(&self, h: &mut History, ix: &Index) {
         if !h.layout.live() {
             let columns = self
                 .base_columns(ix.width)
@@ -232,6 +228,16 @@ impl Document {
                 next_col: ix.width,
             });
         }
+    }
+
+    pub fn structure(&self, action: Structure) -> Result<Info> {
+        self.check_source()?;
+        let mut h = self.history.lock().unwrap();
+        let ix = self.index.read().unwrap();
+        if !ix.ready || ix.error.is_some() {
+            return Err("Espera a que termine la lectura del archivo.".into());
+        }
+        self.ensure_live_layout(&mut h, &ix);
         drop(ix);
         let l = Arc::make_mut(&mut h.layout);
         let mutation = match action {
@@ -385,6 +391,40 @@ impl Document {
                     }
                 } else if *insert {
                     Arc::make_mut(&mut h.layout).inserted.remove(source);
+                }
+            }
+            Mutation::RemoveRows(rows) => {
+                let layout = Arc::make_mut(&mut h.layout);
+                if forward {
+                    // Remove from highest logical index down so earlier indices never shift.
+                    for &(at, source) in rows.iter().rev() {
+                        layout.splice(at, source, false);
+                    }
+                } else {
+                    // Re-insert from lowest logical index up to restore exact original positions.
+                    for &(at, source) in rows {
+                        layout.splice(at, source, true);
+                    }
+                }
+                if v.ids.is_some() {
+                    if v.filter.is_some() || !v.sorts.is_empty() {
+                        if let Err(e) = self.rebuild_view(&mut v, h) {
+                            let layout = Arc::make_mut(&mut h.layout);
+                            if forward {
+                                for &(at, source) in rows {
+                                    layout.splice(at, source, true);
+                                }
+                            } else {
+                                for &(at, source) in rows.iter().rev() {
+                                    layout.splice(at, source, false);
+                                }
+                            }
+                            return Err(e);
+                        }
+                    } else {
+                        v.ids = None;
+                        v.execution = None;
+                    }
                 }
             }
             Mutation::Column { at, slot, insert } => {

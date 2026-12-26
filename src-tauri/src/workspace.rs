@@ -1,5 +1,8 @@
 use crate::{
-    engine::{Document, Format, ReplaceRequest, Result, SaveOptions, Sort, Structure},
+    engine::{
+        Document, DuplicateRequest, Format, GroupRequest, ReplaceRequest, Result, SaveOptions,
+        Sort, Structure, TransformRequest,
+    },
     filter::Query,
 };
 use serde::Deserialize;
@@ -88,6 +91,18 @@ pub enum Action {
     Replace {
         id: u32,
         options: ReplaceRequest,
+    },
+    GroupBy {
+        id: u32,
+        options: GroupRequest,
+    },
+    Duplicates {
+        id: u32,
+        options: DuplicateRequest,
+    },
+    TransformColumn {
+        id: u32,
+        options: TransformRequest,
     },
     Query {
         id: u32,
@@ -206,6 +221,11 @@ impl Workspace {
             Action::Suggestions { id, column } => json!(self.get(id)?.suggestions(column)?),
             Action::Stats { id, column } => json!(self.get(id)?.stats(column)?),
             Action::Replace { id, options } => json!(self.get(id)?.replace_all(options)?),
+            Action::GroupBy { id, options } => json!(self.get(id)?.group_by(options)?),
+            Action::Duplicates { id, options } => json!(self.get(id)?.duplicates(options)?),
+            Action::TransformColumn { id, options } => {
+                json!(self.get(id)?.transform_column(options)?)
+            }
             Action::Query {
                 id,
                 query,

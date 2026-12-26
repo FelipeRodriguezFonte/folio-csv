@@ -1654,6 +1654,75 @@ select.mode {
   top: 42px;
   right: 0;
 }
+.analyzemenu {
+  top: 42px;
+  left: 0;
+  min-width: 210px;
+}
+.grouptablewrap {
+  max-height: 300px;
+  overflow: auto;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+}
+.grouptable {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.grouptable th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--header);
+  color: var(--sub);
+  font-weight: 560;
+  text-align: left;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--edge);
+  white-space: nowrap;
+}
+.grouptable td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--faint);
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.grouptable th.num,
+.grouptable td.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.grouptable tbody tr {
+  cursor: pointer;
+}
+.grouptable tbody tr:hover,
+.grouptable tbody tr:focus-visible {
+  background: var(--hover);
+  outline: none;
+}
+.grouptable td.muted {
+  color: var(--sub);
+  font-style: italic;
+}
+.dupcols {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 6px;
+  max-height: 150px;
+  overflow: auto;
+  padding: 8px;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  background: var(--header);
+}
+.dupdlg .pophead {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
 .index .rowactions {
   position: relative;
   width: 100%;

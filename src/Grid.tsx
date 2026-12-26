@@ -14,6 +14,7 @@ import {
   EyeOff,
   Filter,
   BarChart3,
+  Wand2,
   Pin,
   PinOff,
   ArrowLeft,
@@ -66,6 +67,7 @@ type Props = {
   sort: (s: Sort[]) => void
   filter: (column: number) => void
   stats: (column: number) => void
+  onTransform: (column: number) => void
   onSummary: (summary: SelectionSummary | null) => void
   patch: (p: Partial<Doc>) => void
   clear: () => void
@@ -93,6 +95,7 @@ export function Grid({
   sort,
   filter,
   stats,
+  onTransform,
   onSummary,
   patch,
   clear,
@@ -928,6 +931,10 @@ export function Grid({
               <button disabled={busy || !info.status.ready} onClick={() => stats(menu.col)}>
                 <BarChart3 />
                 Estadísticas de columna
+              </button>
+              <button disabled={busy || !info.status.ready} onClick={() => onTransform(menu.col)}>
+                <Wand2 />
+                Transformar columna…
               </button>
               <button
                 disabled={cols.length <= 1}

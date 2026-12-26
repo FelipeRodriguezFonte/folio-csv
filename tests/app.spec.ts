@@ -634,3 +634,64 @@ test('selección de rango muestra resumen instantáneo en la barra inferior', as
   await expect(page.locator('.statusbar .selsummary')).toContainText('Suma')
   await expect(page.locator('.statusbar .selsummary')).toContainText('Media')
 })
+
+test('agrupar por calcula resumen y filtra al hacer clic', async ({ page }) => {
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page.getByRole('button', { name: 'Agrupar por…' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Agrupar por', { exact: true }).selectOption({ label: 'Ciudad' })
+  await dialog.getByLabel('Calcular sobre', { exact: true }).selectOption({ label: 'Importe' })
+  await dialog.getByRole('button', { name: 'Calcular', exact: true }).click()
+  const madridRow = dialog.locator('.grouptable tbody tr', { hasText: 'Madrid' }).first()
+  await expect(madridRow).toBeVisible()
+  await madridRow.click()
+  await expect(page.locator('.activebar')).toContainText('Ciudad')
+  await expect(page.locator('.activebar')).toContainText('Madrid')
+})
+
+test('duplicados previsualiza, filtra, elimina y deshace', async ({ page }) => {
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page.getByRole('button', { name: 'Buscar duplicados…' }).click()
+  const dialog = page.getByRole('dialog')
+  // Desmarcar Pedido (único) y marcar Estado (pocos grupos duplicados)
+  await dialog.getByRole('button', { name: 'Ninguna', exact: true }).click()
+  await dialog.locator('.dupcols label', { hasText: 'Ciudad' }).click()
+  await dialog.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await expect(dialog.locator('.replacepreview')).toContainText('redundantes')
+
+  await dialog.getByRole('button', { name: 'Ver duplicados en tabla' }).click()
+  await expect(page.locator('.toast')).toContainText('Mostrando')
+
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page.getByRole('button', { name: 'Buscar duplicados…' }).click()
+  const dialog2 = page.getByRole('dialog')
+  await dialog2.getByRole('button', { name: 'Ninguna', exact: true }).click()
+  await dialog2.locator('.dupcols label', { hasText: 'Ciudad' }).click()
+  await dialog2.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await dialog2.getByRole('button', { name: 'Eliminar duplicados' }).click()
+  await expect(page.locator('.toast')).toContainText('Eliminadas')
+
+  // Al deshacer se recuperan todas las filas originales
+  await page.getByTitle(/Deshacer/).click()
+  await expect(page.locator('.resultcount')).toHaveText('24.850 filas')
+})
+
+test('transformar columna previsualiza, aplica y deshace', async ({ page }) => {
+  await page.getByRole('button', { name: 'Ciudad', exact: true }).click()
+  await page.getByRole('button', { name: 'Transformar columna…' }).click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog.getByLabel('Columna', { exact: true })).toHaveValue(/\d+/)
+  await dialog.getByLabel('Transformación', { exact: true }).selectOption('upper')
+  await dialog.getByRole('button', { name: 'Previsualizar', exact: true }).click()
+  await expect(dialog.locator('.replacepreview')).toContainText('Cambiarán')
+  await dialog.getByRole('button', { name: 'Aplicar', exact: true }).click()
+  await expect(page.locator('.toast')).toContainText('Transformadas')
+  await expect(page.locator('.tr').first()).toContainText(
+    /MADRID|BARCELONA|VALENCIA|SEVILLA|BILBAO|MÁLAGA|ZARAGOZA|VIGO/,
+  )
+
+  await page.getByTitle(/Deshacer/).click()
+  await expect(page.locator('.tr').first()).not.toContainText(
+    /MADRID|BARCELONA|VALENCIA|SEVILLA|BILBAO|MÁLAGA|ZARAGOZA|VIGO/,
+  )
+})

@@ -16,16 +16,22 @@ import {
   BarChart3,
   AlertTriangle,
   ReplaceAll,
+  Layers,
+  Copy,
+  Wand2,
 } from 'lucide-react'
 import {
   type Column,
   type ColumnStats,
+  type DuplicateResult,
+  type GroupResult,
   type Query,
   type ReplaceResult,
   type Rule,
   type Mode,
   type Sort,
   type SaveOptions,
+  type TransformOp,
   type Prefs,
   themes,
   request,
@@ -1041,6 +1047,589 @@ export function StatsDialog({
           Listo
         </button>
       </footer>
+    </Dialog>
+  )
+}
+
+const transformOptions: { value: TransformOp; label: string }[] = [
+  { value: 'trim', label: 'Quitar espacios al inicio y final' },
+  { value: 'collapse_spaces', label: 'Normalizar espacios internos' },
+  { value: 'upper', label: 'MAYÚSCULAS' },
+  { value: 'lower', label: 'minúsculas' },
+  { value: 'title', label: 'Tipo Título' },
+  { value: 'comma_to_dot', label: 'Decimal: coma a punto (12,5 → 12.5)' },
+  { value: 'dot_to_comma', label: 'Decimal: punto a coma (12.5 → 12,5)' },
+]
+
+export function GroupDialog({
+  id,
+  cols,
+  hasFilter,
+  filterValue,
+  close,
+}: {
+  id: number
+  cols: Column[]
+  hasFilter: boolean
+  filterValue: (column: number, value: string) => void
+  close: () => void
+}) {
+  const [column, setColumn] = useState(0)
+  const [valueColumn, setValueColumn] = useState<string>(() => {
+    const numIdx = cols.findIndex((c) => c.kind === 'number')
+    return numIdx >= 0 ? String(numIdx) : ''
+  })
+  const [filteredOnly, setFilteredOnly] = useState(hasFilter)
+  const [result, setResult] = useState<GroupResult | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [copied, setCopied] = useState(false)
+  const [error, setError] = useState('')
+  const numFmt = (v: number | null) =>
+    v === null ? '—' : v.toLocaleString('es-ES', { maximumFractionDigits: 4 })
+
+  async function compute(col = column, vcol = valueColumn, fOnly = filteredOnly) {
+    setLoading(true)
+    setError('')
+    setCopied(false)
+    try {
+      const res = await request<GroupResult>('group_by', {
+        id,
+        options: {
+          column: col,
+          valueColumn: vcol === '' ? null : Number(vcol),
+          filteredOnly: hasFilter && fOnly,
+        },
+      })
+      setResult(res)
+    } catch (e) {
+      setError(String(e))
+      setResult(null)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    void compute(column, valueColumn, filteredOnly)
+  }, [])
+
+  function copyTsv() {
+    if (!result) return
+    const hasVal = result.valueColumn !== null
+    const header = hasVal
+      ? [cols[result.column]?.name ?? 'Valor', 'Filas', 'Numéricos', 'Suma', 'Promedio', 'Mínimo', 'Máximo']
+      : [cols[result.column]?.name ?? 'Valor', 'Filas']
+    const lines = [header.join('\t')]
+    for (const g of result.groups) {
+      const base = [g.value === '' ? '(Vacío)' : g.value, String(g.count)]
+      if (hasVal) {
+        base.push(
+          String(g.numericCount),
+          g.sum === null ? '' : String(g.sum),
+          g.avg === null ? '' : String(g.avg),
+          g.min === null ? '' : String(g.min),
+          g.max === null ? '' : String(g.max),
+        )
+      }
+      lines.push(base.join('\t'))
+    }
+    void navigator.clipboard.writeText(lines.join('\n')).then(() => {
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1800)
+    })
+  }
+
+  return (
+    <Dialog wide title="Agrupar por" icon={<Layers />} close={close}>
+      <div className="modalcontent formstack groupdlg">
+        <div className="readoptions">
+          <label>
+            Agrupar por
+            <select
+              aria-label="Agrupar por"
+              value={String(column)}
+              onChange={(e) => setColumn(Number(e.target.value))}
+            >
+              {cols.map((c, i) => (
+                <option key={i} value={String(i)}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Calcular sobre
+            <select
+              aria-label="Calcular sobre"
+              value={valueColumn}
+              onChange={(e) => setValueColumn(e.target.value)}
+            >
+              <option value="">Ninguna (solo recuento)</option>
+              {cols.map((c, i) => (
+                <option key={i} value={String(i)}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+        <div className="replacechecks">
+          {hasFilter && (
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={filteredOnly}
+                onChange={(e) => setFilteredOnly(e.target.checked)}
+              />
+              Solo filas filtradas
+            </label>
+          )}
+          <button
+            type="button"
+            className="btn"
+            disabled={loading}
+            onClick={() => void compute(column, valueColumn, filteredOnly)}
+          >
+            {loading ? 'Calculando…' : 'Calcular'}
+          </button>
+          {result && result.groups.length > 0 && (
+            <button type="button" className="btn" onClick={copyTsv}>
+              {copied ? 'Copiado' : 'Copiar TSV'}
+            </button>
+          )}
+        </div>
+        {error && (
+          <div role="alert" className="validation">
+            {error}
+          </div>
+        )}
+        {result?.capped && (
+          <div className="readwarning" role="alert">
+            <AlertTriangle />
+            Se alcanzó el límite de 50.000 grupos distintos; algunos grupos adicionales no se muestran.
+          </div>
+        )}
+        {result && (
+          <>
+            <div className="hint">
+              {n(result.groups.length)} {result.groups.length === 1 ? 'grupo' : 'grupos'} · {n(result.total)}{' '}
+              {result.filtered ? 'filas filtradas' : 'filas totales'}. Pulsa una fila para filtrar.
+            </div>
+            <div className="grouptablewrap">
+              <table className="grouptable">
+                <thead>
+                  <tr>
+                    <th>{cols[result.column]?.name ?? 'Valor'}</th>
+                    <th className="num">Filas</th>
+                    {result.valueColumn !== null && (
+                      <>
+                        <th className="num">Suma</th>
+                        <th className="num">Promedio</th>
+                        <th className="num">Mín.</th>
+                        <th className="num">Máx.</th>
+                      </>
+                    )}
+                  </tr>
+                </thead>
+                <tbody>
+                  {result.groups.slice(0, 500).map((g, idx) => (
+                    <tr
+                      key={idx}
+                      tabIndex={0}
+                      title={g.value === '' ? 'Filtrar filas vacías' : `Filtrar por «${g.value}»`}
+                      onClick={() => {
+                        filterValue(result.column, g.value)
+                        close()
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault()
+                          filterValue(result.column, g.value)
+                          close()
+                        }
+                      }}
+                    >
+                      <td className={g.value === '' ? 'muted' : ''}>
+                        {g.value === '' ? '(Vacío)' : g.value}
+                      </td>
+                      <td className="num">{n(g.count)}</td>
+                      {result.valueColumn !== null && (
+                        <>
+                          <td className="num">{numFmt(g.sum)}</td>
+                          <td className="num">{numFmt(g.avg)}</td>
+                          <td className="num">{numFmt(g.min)}</td>
+                          <td className="num">{numFmt(g.max)}</td>
+                        </>
+                      )}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {result.groups.length > 500 && (
+                <div className="hint" style={{ padding: '8px 10px' }}>
+                  Mostrando los primeros 500 de {n(result.groups.length)} grupos. Usa «Copiar TSV» para llevar
+                  el resumen completo.
+                </div>
+              )}
+            </div>
+          </>
+        )}
+      </div>
+      <footer>
+        <button className="btn primary" onClick={close}>
+          Listo
+        </button>
+      </footer>
+    </Dialog>
+  )
+}
+
+export function DuplicatesDialog({
+  id,
+  cols,
+  hasFilter,
+  onApplied,
+  close,
+}: {
+  id: number
+  cols: Column[]
+  hasFilter: boolean
+  onApplied: (mode: 'filter' | 'remove', res: DuplicateResult) => void
+  close: () => void
+}) {
+  const [selectedCols, setSelectedCols] = useState<number[]>([0])
+  const [caseSensitive, setCaseSensitive] = useState(false)
+  const [filteredOnly, setFilteredOnly] = useState(hasFilter)
+  const [preview, setPreview] = useState<DuplicateResult | null>(null)
+  const [running, setRunning] = useState(false)
+  const [error, setError] = useState('')
+
+  function toggleCol(idx: number) {
+    setSelectedCols((prev) =>
+      prev.includes(idx) ? prev.filter((x) => x !== idx) : [...prev, idx].sort((a, b) => a - b),
+    )
+    setPreview(null)
+  }
+
+  async function run(mode: 'preview' | 'filter' | 'remove') {
+    if (!selectedCols.length || running) return
+    setRunning(true)
+    setError('')
+    try {
+      const res = await request<DuplicateResult>('duplicates', {
+        id,
+        options: {
+          columns: selectedCols,
+          caseSensitive,
+          filteredOnly: hasFilter && filteredOnly,
+          mode,
+        },
+      })
+      if (mode === 'preview') {
+        setPreview(res)
+      } else {
+        onApplied(mode, res)
+        close()
+      }
+    } catch (e) {
+      setError(String(e))
+    } finally {
+      setRunning(false)
+    }
+  }
+
+  return (
+    <Dialog wide title="Buscar y limpiar duplicados" icon={<Copy />} close={() => !running && close()}>
+      <div className="modalcontent formstack dupdlg">
+        <div>
+          <div className="pophead" style={{ padding: '0 0 6px' }}>
+            Columnas clave
+            <span>
+              <button
+                type="button"
+                className="link"
+                onClick={() => {
+                  setSelectedCols(cols.map((_, i) => i))
+                  setPreview(null)
+                }}
+              >
+                Todas
+              </button>
+              {' · '}
+              <button
+                type="button"
+                className="link"
+                onClick={() => {
+                  setSelectedCols([])
+                  setPreview(null)
+                }}
+              >
+                Ninguna
+              </button>
+            </span>
+          </div>
+          <div className="dupcols">
+            {cols.map((c, i) => (
+              <label key={i} className="check">
+                <input type="checkbox" checked={selectedCols.includes(i)} onChange={() => toggleCol(i)} />
+                <ColIcon kind={c.kind} />
+                <span className="ellipsis">{c.name}</span>
+              </label>
+            ))}
+          </div>
+        </div>
+        <div className="replacechecks">
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={caseSensitive}
+              onChange={(e) => {
+                setCaseSensitive(e.target.checked)
+                setPreview(null)
+              }}
+            />
+            Distinguir mayúsculas
+          </label>
+          {hasFilter && (
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={filteredOnly}
+                onChange={(e) => {
+                  setFilteredOnly(e.target.checked)
+                  setPreview(null)
+                }}
+              />
+              Solo filas filtradas
+            </label>
+          )}
+          <button
+            type="button"
+            className="btn"
+            disabled={!selectedCols.length || running}
+            onClick={() => void run('preview')}
+          >
+            {running ? 'Analizando…' : 'Analizar'}
+          </button>
+        </div>
+        {error && (
+          <div role="alert" className="validation">
+            {error}
+          </div>
+        )}
+        {preview && (
+          <div className={preview.capped ? 'readwarning' : 'replacepreview'} role="status">
+            {preview.capped ? (
+              <>
+                <AlertTriangle />
+                Se alcanzó el límite de memoria al analizar duplicados (500.000 claves o 200.000 filas a
+                eliminar). Filtra primero la tabla para acotarlo.
+              </>
+            ) : preview.redundantRows === 0 ? (
+              `No se encontraron duplicados en ${n(preview.totalRows)} filas.`
+            ) : (
+              `${n(preview.duplicateGroups)} ${preview.duplicateGroups === 1 ? 'grupo duplicado' : 'grupos duplicados'} · ${n(preview.duplicateRows)} filas implicadas · ${n(preview.redundantRows)} redundantes (se conservaría la primera aparición).`
+            )}
+          </div>
+        )}
+        <div className="hint">
+          Al eliminar duplicados se conserva siempre la primera aparición en el orden actual y toda la
+          operación puede revertirse con un solo Deshacer.
+        </div>
+      </div>
+      <footer>
+        <button type="button" className="btn" disabled={running} onClick={close}>
+          Cancelar
+        </button>
+        <button
+          type="button"
+          className="btn"
+          disabled={running || !preview || preview.redundantRows === 0}
+          onClick={() => void run('filter')}
+        >
+          Ver duplicados en tabla
+        </button>
+        <button
+          type="button"
+          className="btn primary"
+          disabled={running || !preview || preview.capped || preview.redundantRows === 0}
+          onClick={() => void run('remove')}
+        >
+          Eliminar duplicados
+        </button>
+      </footer>
+    </Dialog>
+  )
+}
+
+export function TransformDialog({
+  id,
+  cols,
+  initialColumn = 0,
+  hasFilter,
+  onApplied,
+  close,
+}: {
+  id: number
+  cols: Column[]
+  initialColumn?: number
+  hasFilter: boolean
+  onApplied: (op: TransformOp, columnName: string, res: ReplaceResult) => void
+  close: () => void
+}) {
+  const [column, setColumn] = useState(initialColumn)
+  const [op, setOp] = useState<TransformOp>('trim')
+  const [filteredOnly, setFilteredOnly] = useState(hasFilter)
+  const [preview, setPreview] = useState<ReplaceResult | null>(null)
+  const [running, setRunning] = useState(false)
+  const [error, setError] = useState('')
+
+  async function runPreview(col = column, nextOp = op, fOnly = filteredOnly) {
+    setError('')
+    try {
+      const res = await request<ReplaceResult>('transform_column', {
+        id,
+        options: {
+          column: col,
+          op: nextOp,
+          filteredOnly: hasFilter && fOnly,
+          dryRun: true,
+        },
+      })
+      setPreview(res)
+    } catch (e) {
+      setError(String(e))
+      setPreview(null)
+    }
+  }
+
+  async function submit() {
+    if (running || preview?.capped) return
+    setRunning(true)
+    setError('')
+    try {
+      const res = await request<ReplaceResult>('transform_column', {
+        id,
+        options: {
+          column,
+          op,
+          filteredOnly: hasFilter && filteredOnly,
+          dryRun: false,
+        },
+      })
+      onApplied(op, cols[column]?.name ?? 'Columna', res)
+      close()
+    } catch (e) {
+      setError(String(e))
+      setRunning(false)
+    }
+  }
+
+  return (
+    <Dialog wide title="Transformar columna" icon={<Wand2 />} close={() => !running && close()}>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault()
+          void submit()
+        }}
+      >
+        <div className="modalcontent formstack">
+          <div className="readoptions">
+            <label>
+              Columna
+              <select
+                aria-label="Columna"
+                value={String(column)}
+                onChange={(e) => {
+                  setColumn(Number(e.target.value))
+                  setPreview(null)
+                }}
+              >
+                {cols.map((c, i) => (
+                  <option key={i} value={String(i)}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Transformación
+              <select
+                aria-label="Transformación"
+                value={op}
+                onChange={(e) => {
+                  setOp(e.target.value as TransformOp)
+                  setPreview(null)
+                }}
+              >
+                {transformOptions.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <div className="replacechecks">
+            {hasFilter && (
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={filteredOnly}
+                  onChange={(e) => {
+                    setFilteredOnly(e.target.checked)
+                    setPreview(null)
+                  }}
+                />
+                Solo filas filtradas
+              </label>
+            )}
+            <button
+              type="button"
+              className="btn"
+              disabled={running}
+              onClick={() => void runPreview(column, op, filteredOnly)}
+            >
+              Previsualizar
+            </button>
+          </div>
+          {error && (
+            <div role="alert" className="validation">
+              {error}
+            </div>
+          )}
+          {preview && !error && (
+            <div className={preview.capped ? 'readwarning' : 'replacepreview'} role="status">
+              {preview.capped ? (
+                <>
+                  <AlertTriangle />
+                  Supera el límite de 200.000 celdas en memoria. Filtra primero la tabla para acotarlo.
+                </>
+              ) : preview.cells === 0 ? (
+                'No hay celdas que necesiten transformación.'
+              ) : (
+                `Cambiarán ${n(preview.cells)} ${preview.cells === 1 ? 'celda' : 'celdas'} en ${n(preview.rows)} ${preview.rows === 1 ? 'fila' : 'filas'}.`
+              )}
+            </div>
+          )}
+          <div className="hint">
+            La conversión decimal solo modifica números válidos sin mezclar puntos y comas. Todos los cambios
+            se deshacen en un solo paso.
+          </div>
+        </div>
+        <footer>
+          <button type="button" className="btn" disabled={running} onClick={close}>
+            Cancelar
+          </button>
+          <button
+            type="submit"
+            className="btn primary"
+            disabled={running || !!preview?.capped || (preview !== null && preview.cells === 0)}
+          >
+            {running ? 'Aplicando…' : 'Aplicar'}
+          </button>
+        </footer>
+      </form>
     </Dialog>
   )
 }
