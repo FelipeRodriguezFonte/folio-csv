@@ -397,3 +397,31 @@ fn workspace_rejects_symlink_destinations_for_save_export_and_patch() {
     assert!(ws.save(a, &link, SaveOptions::default()).is_err());
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me");
 }
+
+#[test]
+fn accuracy_diff_iso_keys_decimal_tolerance_and_exact_ids() {
+    use folio_csv::engine::{DiffRules, Normalization};
+    let (_fa, a) = fixture("id,v\n2024-03-01T00:00:00Z,0.30000000000000004\nb,.5\nc,1000000000000000001\nd,001\ne,2024-03-01T01:00:00+01:00\n");
+    let (_fb, b) =
+        fixture("id,v\n2024-03-01,0.3\nb,0.5\nc,1000000000000000002\nd,1\ne,2024-03-01\n");
+    let rules = DiffRules {
+        keys: vec![0],
+        normalization: Normalization {
+            formats: true,
+            ..Default::default()
+        },
+        absolute: 0.001,
+        ..Default::default()
+    };
+    for case_sensitive in [false, true] {
+        let req = DiffRequest {
+            case_sensitive,
+            ..Default::default()
+        };
+        let fast = a.diff_with(&b, req.clone(), rules.clone()).unwrap();
+        let disk = a.diff_offline_with(&b, req, rules.clone()).unwrap();
+        for r in [&fast, &disk.summary] {
+            assert_eq!((r.unchanged, r.modified, r.added, r.removed), (3, 2, 0, 0));
+        }
+    }
+}

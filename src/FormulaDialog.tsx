@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { AlertTriangle, Calculator } from 'lucide-react'
 import { Dialog } from './controls'
 import {
+  integerInRange,
   type AdvancedTransform,
   type AdvancedTransformResult,
   type Doc,
@@ -159,7 +160,7 @@ export function FormulaDialog({
         column: splitCol,
         delimiter: splitDelim,
         regex: splitRegex,
-        maxParts: Number(splitMax) || 2,
+        maxParts: integerInRange(splitMax, 2, 20),
         prefix: splitPrefix,
         trimParts: splitTrim,
         keepOriginal: splitKeep,
@@ -188,7 +189,7 @@ export function FormulaDialog({
       kind: 'regex_extract',
       column: rxCol,
       pattern: rxPattern,
-      group: Number(rxGroup) || 0,
+      group: integerInRange(rxGroup, 0),
       newName: rxName,
       fallback: rxFallback,
     }
@@ -446,6 +447,7 @@ export function FormulaDialog({
                   max={20}
                   disabled={!!busy}
                   value={splitMax}
+                  onBlur={() => setSplitMax(String(integerInRange(splitMax, 2, 20)))}
                   onChange={(e) => {
                     setSplitMax(e.target.value)
                     clearResult()
@@ -749,6 +751,7 @@ export function FormulaDialog({
                   min={0}
                   disabled={!!busy}
                   value={rxGroup}
+                  onBlur={() => setRxGroup(String(integerInRange(rxGroup, 0)))}
                   onChange={(e) => {
                     setRxGroup(e.target.value)
                     clearResult()

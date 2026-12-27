@@ -439,3 +439,30 @@ fn utf16_le_be_with_and_without_bom_preview_open_filter_edit_and_export() {
     let bin = file(b"\x00\x00\x01\x02\x00\x00\x03\x04");
     assert!(Document::open(Some(bin.path().into()), Format::default()).is_err());
 }
+
+#[test]
+fn io4_windows_final_byte_is_not_a_sample_boundary() {
+    let f = file(b"id,nombre\n1,Jos\xe9");
+    let p = Document::preview(Some(f.path().into()), Format::default()).unwrap();
+    assert_eq!(p.rows[0][1], "José");
+    assert_eq!(
+        load(&f, Format::default()).row_values(0).unwrap()[1],
+        "José"
+    );
+}
+
+#[test]
+fn io4_utf16_preserves_literal_feff_after_bom() {
+    for be in [true, false] {
+        for sep in [",", "||"] {
+            let f = file(&encode_utf16(
+                &format!("\u{feff}id{sep}v\n1{sep}2\n"),
+                be,
+                true,
+            ));
+            let p = Document::preview(Some(f.path().into()), explicit(sep)).unwrap();
+            assert_eq!(p.columns[0], "\u{feff}id");
+            assert_eq!(load(&f, explicit(sep)).info().columns[0].name, p.columns[0]);
+        }
+    }
+}

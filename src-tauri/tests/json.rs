@@ -420,3 +420,24 @@ fn literal_dots_and_backslashes_keep_their_names_when_unambiguous() {
         assert_eq!(doc.row_values(0).unwrap(), ["1", "3", "x"]);
     }
 }
+
+#[test]
+fn io4_utf8_split_at_json_sample_boundary() {
+    for (ext, kind, first) in [
+        (".jsonl", "jsonl", "{\"v\":\"ok\"}\n"),
+        (".json", "json_root", ""),
+    ] {
+        let mut raw = format!("{first}{{\"v\":\"");
+        raw.push_str(&"a".repeat(128 * 1024 - raw.len() - 1));
+        raw.push_str("🚀\"}\n");
+        let f = temp_with_ext(ext, raw.as_bytes());
+        let fmt = Format {
+            kind: Some(kind.into()),
+            ..Default::default()
+        };
+        let p = Document::preview(Some(f.path().into()), fmt.clone()).unwrap();
+        assert!(p.incomplete);
+        let d = load(f.path(), fmt);
+        assert!(d.row_values(d.status().total - 1).unwrap()[0].ends_with('🚀'));
+    }
+}

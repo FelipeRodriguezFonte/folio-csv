@@ -297,6 +297,11 @@ fn parquet_preview_open_filter_groupby_and_export() {
     }
     writer.close().unwrap();
 
+    let renamed = Builder::new().suffix(".dat").tempfile().unwrap();
+    std::fs::copy(src.path(), renamed.path()).unwrap();
+    let detected = Document::preview(Some(renamed.path().into()), Format::default()).unwrap();
+    assert_eq!(detected.format.kind.as_deref(), Some("parquet"));
+
     let prev = Document::preview(Some(src.path().to_owned()), Format::default()).unwrap();
     assert_eq!(prev.format.kind.as_deref(), Some("parquet"));
     assert_eq!(prev.columns, vec!["ciudad", "importe", "unidades", "entregado"]);
@@ -405,4 +410,57 @@ fn xlsx_preserves_large_identifiers_and_explicit_trailing_empty_rows() {
     assert_eq!(back.row_values(0).unwrap(), ["9007199254740993", "08001"]);
     assert_eq!(back.row_values(1).unwrap(), ["1234567890123456", "10000"]);
     assert_eq!(back.row_values(3).unwrap(), ["", ""]);
+}
+
+#[test]
+fn robust_excel_ignores_distant_formatting_but_retains_internal_blank_rows() {
+    let f = Builder::new().suffix(".xlsx").tempfile().unwrap();
+    let mut wb = Workbook::new();
+    let sheet = wb.add_worksheet();
+    sheet.write_string(0, 0, "name").unwrap();
+    sheet.write_string(2, 0, "Ana").unwrap();
+    sheet
+        .write_blank(30_000, 0, &rust_xlsxwriter::Format::new().set_bold())
+        .unwrap();
+    wb.save(f.path()).unwrap();
+    let preview = Document::preview(Some(f.path().into()), Format::default()).unwrap();
+    assert_eq!(preview.rows.len(), 2);
+    let doc = open_path(f.path(), Format::default());
+    assert_eq!(doc.status().total, 2);
+    assert_eq!(doc.cell(1, 0).unwrap(), "Ana");
+}
+
+#[test]
+fn robust_excel_rejects_excessive_sparse_dimensions_before_materializing() {
+    let f = Builder::new().suffix(".xlsx").tempfile().unwrap();
+    let mut wb = Workbook::new();
+    let sheet = wb.add_worksheet();
+    sheet.write_string(0, 0, "header").unwrap();
+    sheet.write_string(900_000, 10, "last").unwrap();
+    wb.save(f.path()).unwrap();
+    assert!(Document::preview(Some(f.path().into()), Format::default())
+        .err()
+        .unwrap()
+        .contains("límite"));
+    assert!(Document::open(Some(f.path().into()), Format::default())
+        .err()
+        .unwrap()
+        .contains("límite"));
+}
+
+#[test]
+fn io4_par1_text_and_explicit_csv() {
+    for (ext, kind) in [(".csv", None), (".parquet", Some("csv".into()))] {
+        let mut f = Builder::new().suffix(ext).tempfile().unwrap();
+        f.write_all(b"PAR1,PAR2,PAR3\n10,20,30\n").unwrap();
+        let fmt = Format {
+            kind,
+            ..Default::default()
+        };
+        let p = Document::preview(Some(f.path().into()), fmt).unwrap();
+        assert_eq!(p.columns, ["PAR1", "PAR2", "PAR3"]);
+        let doc = open_path(f.path(), p.format.clone());
+        assert_eq!(doc.info().format.kind, p.format.kind);
+        assert_eq!(doc.row_values(0).unwrap(), ["10", "20", "30"]);
+    }
 }

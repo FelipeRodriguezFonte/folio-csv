@@ -301,7 +301,6 @@ function App() {
           return next
         })
         delete job.current[replaces]
-        await request('close', { id: replaces })
       }
     } catch (e) {
       error(e)
@@ -509,7 +508,8 @@ function App() {
     if (!doc || !pendingSearch || !doc.info.status.ready) return
     const t = setTimeout(() => {
       setPendingSearch(false)
-      void run(doc, { ...doc.query, search }, getSorts(doc))
+      const live = latest.current.find((item) => item.id === doc.id)
+      if (live && activeRef.current === live.id) void run(live, { ...live.query, search }, getSorts(live))
     }, 260)
     return () => clearTimeout(t)
   }, [search, active, pendingSearch, doc?.info.status.ready])
@@ -1352,7 +1352,7 @@ function App() {
               doc={doc}
               api={grid}
               density={prefs.density}
-              busy={!!task || !!status.error}
+              busy={!!task || !status.ready || !!status.error}
               position={setPosition}
               patch={update}
               manage={manage}
@@ -1465,6 +1465,14 @@ function App() {
         <div className="drop">
           <FolderOpen />
           Suelta los archivos para abrirlos
+        </div>
+      )}
+      {opening > 0 && !notice && (
+        <div className="toast" role="status">
+          <span>{opening === 1 ? 'Abriendo archivo…' : 'Abriendo archivos…'}</span>
+          <button className="btn" onClick={() => void request('cancel_opening').catch(error)}>
+            {opening === 1 ? 'Cancelar apertura' : 'Cancelar aperturas'}
+          </button>
         </div>
       )}
       {notice && (

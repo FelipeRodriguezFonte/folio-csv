@@ -528,3 +528,32 @@ fn split_by_rows_parts_and_column_with_case_collisions_and_safety_checks() {
         .is_err());
     assert_eq!(std::fs::read_dir(empty_dir.path()).unwrap().count(), 0);
 }
+
+#[test]
+fn robust_unmatched_large_right_group_does_not_abort_join() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::default();
+    let a = open_doc(&ws, dir.path(), "a.csv", "id,v\n1,left\n");
+    let b = open_doc(
+        &ws,
+        dir.path(),
+        "b.csv",
+        &("id,v\n1,right\n".to_owned() + &"2,other\n".repeat(50_001)),
+    );
+    for kind in ["inner", "left"] {
+        let options = JoinRequest {
+            kind: kind.into(),
+            left_keys: vec![0],
+            right_keys: vec![0],
+            ..Default::default()
+        };
+        let res = ws
+            .dispatch(Action::JoinPreview {
+                id: a,
+                other: b,
+                options,
+            })
+            .unwrap();
+        assert_eq!(res["outputRows"], 1);
+    }
+}

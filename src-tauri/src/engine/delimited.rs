@@ -30,7 +30,7 @@ impl Encoding {
     pub(super) fn is_utf16(self) -> bool {
         matches!(self, Self::Utf16Le | Self::Utf16Be)
     }
-    pub(super) fn detect(bytes: &[u8], requested: Option<&str>) -> Result<Self> {
+    pub(super) fn detect(bytes: &[u8], requested: Option<&str>, more: bool) -> Result<Self> {
         match requested {
             Some("UTF-16LE") => return Ok(Self::Utf16Le),
             Some("UTF-16BE") => return Ok(Self::Utf16Be),
@@ -90,7 +90,7 @@ impl Encoding {
                 "El archivo parece binario. Usa CSV en UTF-8, UTF-16 o Windows-1252.".into(),
             );
         }
-        if std::str::from_utf8(bytes).is_err_and(|e| e.error_len().is_some()) {
+        if std::str::from_utf8(bytes).is_err_and(|e| !more || e.error_len().is_some()) {
             Ok(Self::Windows1252)
         } else {
             Ok(Self::Utf8)
@@ -99,9 +99,11 @@ impl Encoding {
 }
 
 pub(super) fn decode_utf16_sample(bytes: &[u8], enc: Encoding, more: bool) -> Vec<u8> {
-    let (raw, decoder_enc) = match enc {
-        Encoding::Utf16Le => (bytes.strip_prefix(b"\xff\xfe").unwrap_or(bytes), UTF_16LE),
-        Encoding::Utf16Be => (bytes.strip_prefix(b"\xfe\xff").unwrap_or(bytes), UTF_16BE),
+    // Keep the BOM until the UTF-8 reader consumes it, just as for native UTF-8.
+    let raw = bytes;
+    let decoder_enc = match enc {
+        Encoding::Utf16Le => UTF_16LE,
+        Encoding::Utf16Be => UTF_16BE,
         _ => return bytes.to_vec(),
     };
     let mut usable = if more { raw.len() & !1 } else { raw.len() };
@@ -129,26 +131,17 @@ pub(super) fn transcode_to_utf8(
         Encoding::Windows1252 => WINDOWS_1252,
         Encoding::Utf8 => return Err("El archivo ya está en UTF-8.".into()),
     };
-    let mut decoder = decoder_enc.new_decoder_with_bom_removal();
+    let mut decoder = decoder_enc.new_decoder_without_bom_handling();
     let mut tmp = tempfile::NamedTempFile::new().map_err(err)?;
     let mut total = 0u64;
     {
         let mut out = BufWriter::with_capacity(128 * 1024, tmp.as_file_mut());
         let mut in_buf = vec![0u8; 64 * 1024];
         let mut out_buf = vec![0u8; 256 * 1024];
-        let mut first = true;
         loop {
             let n = input.read(&mut in_buf).map_err(err)?;
             let last = n == 0;
-            let mut slice = &in_buf[..n];
-            if first {
-                first = false;
-                slice = match enc {
-                    Encoding::Utf16Le => slice.strip_prefix(b"\xff\xfe").unwrap_or(slice),
-                    Encoding::Utf16Be => slice.strip_prefix(b"\xfe\xff").unwrap_or(slice),
-                    _ => slice,
-                };
-            }
+            let slice = &in_buf[..n];
             let mut offset = 0usize;
             loop {
                 let (result, read, written, _) =

@@ -201,7 +201,7 @@ impl Val {
                 let _ = write!(out, "D{}:{s};", s.len());
             }
             Self::Text(s) => {
-                if let Some(d) = filter::parse_date(s) {
+                if let Some(d) = filter::parse_date(s.trim()) {
                     let _ = write!(out, "T{d};");
                 } else if let Some(n) = parse_canonical_number_for_key(s) {
                     let _ = write!(out, "D{}:{n};", n.len());
@@ -209,6 +209,24 @@ impl Val {
                     let _ = write!(out, "S{}:{s};", s.len());
                 }
             }
+        }
+    }
+
+    // Mixed-type equality is not transitive: "01" and "1" both equal
+    // numeric 1, but are distinct text IDs. Hash candidates broadly and
+    // verify the ON predicate before marking either row as matched.
+    fn frame_join_candidate(&self, out: &mut String) {
+        let number = match self {
+            Self::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+            Self::Text(s) if s == "true" => Some(1.0),
+            Self::Text(s) if s == "false" => Some(0.0),
+            Self::Text(s) => parse_sql_number(s),
+            _ => None,
+        };
+        if let Some(n) = number {
+            Self::Num(n).frame_into(out);
+        } else {
+            self.frame_into(out);
         }
     }
 
@@ -294,7 +312,7 @@ impl<'a> OrderKey<'a> {
             Val::Num(n) if n.is_finite() => Some(Self::Num(if *n == 0.0 { 0.0 } else { *n })),
             Val::Num(_) => None,
             Val::Text(s) => {
-                if let Some(d) = filter::parse_date(s) {
+                if let Some(d) = filter::parse_date(s.trim()) {
                     return Some(Self::Date(d));
                 }
                 if parse_canonical_number_for_key(s).is_some() {
@@ -332,13 +350,17 @@ fn cmp_vals(a: &Val, b: &Val) -> Option<Ordering> {
     match (a, b) {
         (Val::Null, _) | (_, Val::Null) => None,
         (Val::Num(x), Val::Num(y)) => x.partial_cmp(y),
-        (Val::Num(x), Val::Text(s)) => parse_sql_number(s).and_then(|yv| x.partial_cmp(&yv)),
-        (Val::Text(s), Val::Num(y)) => parse_sql_number(s).and_then(|xv| xv.partial_cmp(y)),
+        // Numeric text is coerced. Other text sorts after numbers, as in ORDER BY.
+        (Val::Num(x), Val::Text(s)) => match parse_sql_number(s) {
+            Some(y) => x.partial_cmp(&y),
+            None => Some(Ordering::Less),
+        },
+        (Val::Text(_), Val::Num(_)) => cmp_vals(b, a).map(Ordering::reverse),
         (Val::Num(x), Val::Bool(y)) => x.partial_cmp(&if *y { 1.0 } else { 0.0 }),
         (Val::Bool(x), Val::Num(y)) => (if *x { 1.0 } else { 0.0 }).partial_cmp(y),
         (Val::Bool(x), Val::Bool(y)) => Some(x.cmp(y)),
         (Val::Text(x), Val::Text(y)) => {
-            if let (Some(dx), Some(dy)) = (filter::parse_date(x), filter::parse_date(y)) {
+            if let (Some(dx), Some(dy)) = (filter::parse_date(x.trim()), filter::parse_date(y.trim())) {
                 return Some(dx.cmp(&dy));
             }
             if parse_canonical_number_for_key(x).is_some()
@@ -1559,11 +1581,41 @@ impl Schema {
     }
 }
 
+// Only explicit aliases participate. None marks a duplicate name.
+type Aliases = HashMap<String, Option<(usize, Expr)>>;
+
+fn resolve_alias<'a>(aliases: &'a Aliases, name: &str) -> Result<Option<&'a (usize, Expr)>> {
+    match aliases.get(&name.to_lowercase()) {
+        Some(None) => Err(format!("Alias ambiguo '{name}'.")),
+        Some(Some(entry)) => Ok(Some(entry)),
+        None => Ok(None),
+    }
+}
+
+// Bind every call before row evaluation, including empty inputs and lazy branches.
+fn validate_scalar(name: &str, argc: usize) -> Result<()> {
+    let (arity, expected) = match name {
+        "LOWER" | "UPPER" | "TRIM" | "LEN" | "LENGTH" | "ABS" | "FLOOR" | "CEIL"
+        | "CEILING" | "YEAR" | "MONTH" | "DAY" => (1..=1, "1 argumento"),
+        "COALESCE" => (1..=usize::MAX, "al menos 1 argumento"),
+        "IF" => (3..=3, "3 argumentos: IF(condición, si_verdadero, si_falso)"),
+        "REPLACE" => (3..=3, "3 argumentos"),
+        "ROUND" => (1..=2, "1 o 2 argumentos"),
+        "SUBSTR" | "SUBSTRING" => (2..=3, "2 o 3 argumentos"),
+        "CONCAT" => return Ok(()),
+        _ => return Err(format!("Función desconocida: {name}.")),
+    };
+    if !arity.contains(&argc) {
+        return Err(format!("{name} requiere {expected}."));
+    }
+    Ok(())
+}
+
 fn bind_expr(
     expr: &Expr,
     schema: &Schema,
     allow_agg: bool,
-    aliases: Option<&HashMap<String, Expr>>,
+    aliases: Option<&Aliases>,
 ) -> Result<Expr> {
     match expr {
         Expr::Null | Expr::Bool(_) | Expr::Num(_) | Expr::Str(_) | Expr::ResolvedCol(_) => {
@@ -1571,10 +1623,11 @@ fn bind_expr(
         }
         Expr::Star => Err("'*' solo se puede usar en SELECT o COUNT(*).".into()),
         Expr::Col { table, name } => {
-            if table.is_none() {
-                if let Some(map) = aliases {
-                    if let Some(bound_alias) = map.get(&name.to_lowercase()) {
-                        return Ok(bound_alias.clone());
+            if let (None, Some(map)) = (table, aliases) {
+                let lower = name.to_lowercase();
+                if !schema.tables.iter().any(|t| t.lower_names.contains(&lower)) {
+                    if let Some((_, bound)) = resolve_alias(map, name)? {
+                        return Ok(bound.clone());
                     }
                 }
             }
@@ -1695,7 +1748,7 @@ fn bind_expr(
                         args: vec![Expr::Star],
                     });
                 }
-                let inner = bind_expr(&args[0], schema, false, aliases)?;
+                let inner = bind_expr(&args[0], schema, false, None)?;
                 return Ok(Expr::Func {
                     name: name.clone(),
                     distinct: *distinct,
@@ -1707,6 +1760,7 @@ fn bind_expr(
                     "DISTINCT solo se admite en funciones agregadas (no en {name})."
                 ));
             }
+            validate_scalar(name, args.len())?;
             let mut b_args = Vec::with_capacity(args.len());
             for a in args {
                 b_args.push(bind_expr(a, schema, allow_agg, aliases)?);
@@ -1968,6 +2022,7 @@ fn eval_expr(expr: &Expr, row: &[Val], group: Option<&[&[Val]]>) -> Result<Val> 
             let lv = eval_expr(left, row, group)?;
             let rv = eval_expr(right, row, group)?;
             match op {
+                BinOp::Concat if lv.is_null() || rv.is_null() => Ok(Val::Null),
                 BinOp::Concat => Ok(Val::Text(format!("{}{}", lv.as_text(), rv.as_text()))),
                 BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Lte | BinOp::Gt | BinOp::Gte => {
                     let Some(ord) = cmp_vals(&lv, &rv) else {
@@ -2047,6 +2102,9 @@ fn eval_expr(expr: &Expr, row: &[Val], group: Option<&[&[Val]]>) -> Result<Val> 
             list,
             negated,
         } => {
+            if list.is_empty() {
+                return Ok(Val::Bool(*negated));
+            }
             let v = eval_expr(expr, row, group)?;
             if v.is_null() {
                 return Ok(Val::Null);
@@ -2211,9 +2269,6 @@ fn eval_scalar(name: &str, args: &[Expr], row: &[Val], group: Option<&[&[Val]]>)
     let eval = |i: usize| eval_expr(&args[i], row, group);
     match name {
         "LOWER" => {
-            if args.len() != 1 {
-                return Err("LOWER requiere 1 argumento.".into());
-            }
             let v = eval(0)?;
             Ok(if v.is_null() {
                 Val::Null
@@ -2222,9 +2277,6 @@ fn eval_scalar(name: &str, args: &[Expr], row: &[Val], group: Option<&[&[Val]]>)
             })
         }
         "UPPER" => {
-            if args.len() != 1 {
-                return Err("UPPER requiere 1 argumento.".into());
-            }
             let v = eval(0)?;
             Ok(if v.is_null() {
                 Val::Null
@@ -2233,9 +2285,6 @@ fn eval_scalar(name: &str, args: &[Expr], row: &[Val], group: Option<&[&[Val]]>)
             })
         }
         "TRIM" => {
-            if args.len() != 1 {
-                return Err("TRIM requiere 1 argumento.".into());
-            }
             let v = eval(0)?;
             Ok(if v.is_null() {
                 Val::Null
@@ -2244,9 +2293,6 @@ fn eval_scalar(name: &str, args: &[Expr], row: &[Val], group: Option<&[&[Val]]>)
             })
         }
         "LEN" | "LENGTH" => {
-            if args.len() != 1 {
-                return Err(format!("{name} requiere 1 argumento."));
-            }
             let v = eval(0)?;
             Ok(if v.is_null() {
                 Val::Null
@@ -2255,9 +2301,6 @@ fn eval_scalar(name: &str, args: &[Expr], row: &[Val], group: Option<&[&[Val]]>)
             })
         }
         "COALESCE" => {
-            if args.is_empty() {
-                return Err("COALESCE requiere al menos 1 argumento.".into());
-            }
             for i in 0..args.len() {
                 let v = eval(i)?;
                 if !v.is_null() {
@@ -2267,9 +2310,6 @@ fn eval_scalar(name: &str, args: &[Expr], row: &[Val], group: Option<&[&[Val]]>)
             Ok(Val::Null)
         }
         "IF" => {
-            if args.len() != 3 {
-                return Err("IF requiere 3 argumentos: IF(condición, si_verdadero, si_falso).".into());
-            }
             if eval(0)?.is_truthy() {
                 eval(1)
             } else {
@@ -2277,9 +2317,6 @@ fn eval_scalar(name: &str, args: &[Expr], row: &[Val], group: Option<&[&[Val]]>)
             }
         }
         "ROUND" => {
-            if !(1..=2).contains(&args.len()) {
-                return Err("ROUND requiere 1 o 2 argumentos.".into());
-            }
             let v = eval(0)?;
             let Some(n) = v.as_num() else {
                 return Ok(Val::Null);
@@ -2306,21 +2343,12 @@ fn eval_scalar(name: &str, args: &[Expr], row: &[Val], group: Option<&[&[Val]]>)
             })
         }
         "ABS" => {
-            if args.len() != 1 {
-                return Err("ABS requiere 1 argumento.".into());
-            }
             Ok(eval(0)?.as_num().map_or(Val::Null, |n| Val::Num(n.abs())))
         }
         "FLOOR" => {
-            if args.len() != 1 {
-                return Err("FLOOR requiere 1 argumento.".into());
-            }
             Ok(eval(0)?.as_num().map_or(Val::Null, |n| Val::Num(n.floor())))
         }
         "CEIL" | "CEILING" => {
-            if args.len() != 1 {
-                return Err(format!("{name} requiere 1 argumento."));
-            }
             Ok(eval(0)?.as_num().map_or(Val::Null, |n| Val::Num(n.ceil())))
         }
         "CONCAT" => {
@@ -2331,9 +2359,6 @@ fn eval_scalar(name: &str, args: &[Expr], row: &[Val], group: Option<&[&[Val]]>)
             Ok(Val::Text(out))
         }
         "SUBSTR" | "SUBSTRING" => {
-            if !(2..=3).contains(&args.len()) {
-                return Err(format!("{name} requiere 2 o 3 argumentos."));
-            }
             let v = eval(0)?;
             if v.is_null() {
                 return Ok(Val::Null);
@@ -2365,7 +2390,9 @@ fn eval_scalar(name: &str, args: &[Expr], row: &[Val], group: Option<&[&[Val]]>)
                 return Ok(Val::Text(String::new()));
             }
             if start_idx < 0 {
-                take_len += start_idx;
+                if len_opt.is_some() {
+                    take_len += start_idx;
+                }
                 start_idx = 0;
             }
             if take_len <= 0 || start_idx >= n {
@@ -2376,21 +2403,19 @@ fn eval_scalar(name: &str, args: &[Expr], row: &[Val], group: Option<&[&[Val]]>)
             Ok(Val::Text(chars[s_u..e_u].iter().collect()))
         }
         "REPLACE" => {
-            if args.len() != 3 {
-                return Err("REPLACE requiere 3 argumentos.".into());
-            }
             let v = eval(0)?;
             let from = eval(1)?;
             let to = eval(2)?;
             if v.is_null() || from.is_null() || to.is_null() {
                 return Ok(Val::Null);
             }
-            Ok(Val::Text(v.as_text().replace(&from.as_text(), &to.as_text())))
+            let pattern = from.as_text();
+            if pattern.is_empty() {
+                return Ok(Val::Text(v.as_text()));
+            }
+            Ok(Val::Text(v.as_text().replace(&pattern, &to.as_text())))
         }
         "YEAR" | "MONTH" | "DAY" => {
-            if args.len() != 1 {
-                return Err(format!("{name} requiere 1 argumento."));
-            }
             let v = eval(0)?;
             let Some((y, m, d)) = extract_date_parts(&v.as_text()) else {
                 return Ok(Val::Null);
@@ -2441,31 +2466,35 @@ fn run_join(
 
     let mut parts = Vec::new();
     split_and(&on, &mut parts);
-    let mut left_keys = Vec::new();
-    let mut right_keys = Vec::new();
-    let mut residual = Vec::new();
-    for p in parts {
-        if let Expr::Binary {
-            op: BinOp::Eq,
-            left,
-            right,
-        } = &p
-        {
-            let (ll, lr) = expr_refs_side(left, left_width);
-            let (rl, rr) = expr_refs_side(right, left_width);
-            if ll && !lr && !rl && rr {
-                left_keys.push((**left).clone());
-                right_keys.push((**right).clone());
-                continue;
+    let mut keys = Vec::new();
+    for p in &parts {
+        if let Expr::Binary { op: BinOp::Eq, left, right } = p {
+            let pair = match (expr_refs_side(left, left_width), expr_refs_side(right, left_width)) {
+                ((true, false), (false, true)) => (left.as_ref(), right.as_ref()),
+                ((false, true), (true, false)) => (right.as_ref(), left.as_ref()),
+                _ => continue,
+            };
+            keys.push(pair);
+        }
+    }
+
+    let join_key = |row: &[Val], left_side: bool| -> Result<Option<String>> {
+        let mut key = String::new();
+        for &(left, right) in &keys {
+            let v = eval_expr(if left_side { left } else { right }, row, None)?;
+            if v.is_null() {
+                return Ok(None);
             }
-            if !ll && lr && rl && !rr {
-                left_keys.push((**right).clone());
-                right_keys.push((**left).clone());
-                continue;
+            // Source columns are text or NULL. Keep exact ID keys in the
+            // common column-to-column case to avoid unnecessary collisions.
+            if matches!((left, right), (Expr::ResolvedCol(_), Expr::ResolvedCol(_))) {
+                v.frame_into(&mut key);
+            } else {
+                v.frame_join_candidate(&mut key);
             }
         }
-        residual.push(p);
-    }
+        Ok(Some(key))
+    };
 
     let left_nulls = vec![Val::Null; left_width];
     let right_nulls = vec![Val::Null; right_width];
@@ -2484,7 +2513,7 @@ fn run_join(
         Ok(())
     };
 
-    if !left_keys.is_empty() {
+    if !keys.is_empty() {
         let mut index: HashMap<String, Vec<usize>> = HashMap::new();
         for (ri, rrow) in right_rows.iter().enumerate() {
             if ri.is_multiple_of(4096) {
@@ -2493,17 +2522,7 @@ fn run_join(
             scratch.clear();
             scratch.extend_from_slice(&left_nulls);
             scratch.extend_from_slice(rrow);
-            let mut key = String::new();
-            let mut has_null = false;
-            for rk in &right_keys {
-                let v = eval_expr(rk, &scratch, None)?;
-                if v.is_null() {
-                    has_null = true;
-                    break;
-                }
-                v.frame_into(&mut key);
-            }
-            if !has_null {
+            if let Some(key) = join_key(&scratch, false)? {
                 index.entry(key).or_default().push(ri);
             }
         }
@@ -2514,18 +2533,8 @@ fn run_join(
             scratch.clear();
             scratch.extend_from_slice(lrow);
             scratch.extend_from_slice(&right_nulls);
-            let mut key = String::new();
-            let mut has_null = false;
-            for lk in &left_keys {
-                let v = eval_expr(lk, &scratch, None)?;
-                if v.is_null() {
-                    has_null = true;
-                    break;
-                }
-                v.frame_into(&mut key);
-            }
             let mut matched = false;
-            if !has_null {
+            if let Some(key) = join_key(&scratch, true)? {
                 if let Some(cands) = index.get(&key) {
                     for &ri in cands {
                         probes += 1;
@@ -2540,14 +2549,7 @@ fn run_join(
                         scratch.clear();
                         scratch.extend_from_slice(lrow);
                         scratch.extend_from_slice(&right_rows[ri]);
-                        let mut ok = true;
-                        for pred in &residual {
-                            if !eval_expr(pred, &scratch, None)?.is_truthy() {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        if ok {
+                        if eval_expr(&on, &scratch, None)?.is_truthy() {
                             check_cap(out.len())?;
                             out.push(scratch.clone());
                             right_matched[ri] = true;
@@ -2708,6 +2710,7 @@ fn execute_raw(sources: &[SqlSource], sql: &str) -> Result<(Vec<String>, Vec<Vec
         .transpose()?;
 
     let mut projections: Vec<(String, Expr)> = Vec::new();
+    let mut aliases = Aliases::new();
     for item in &stmt.items {
         match item {
             SelectItem::All => {
@@ -2728,21 +2731,16 @@ fn execute_raw(sources: &[SqlSource], sql: &str) -> Result<(Vec<String>, Vec<Vec
             SelectItem::Expr { expr, alias } => {
                 let name = alias.clone().unwrap_or_else(|| expr_label(expr));
                 let bound = bind_expr(expr, &schema, true, None)?;
+                if alias.is_some() {
+                    aliases.entry(name.to_lowercase())
+                        .and_modify(|entry| *entry = None)
+                        .or_insert_with(|| Some((projections.len(), bound.clone())));
+                }
                 projections.push((name, bound));
             }
         }
     }
     let out_cols: Vec<String> = projections.iter().map(|(n, _)| n.clone()).collect();
-    let alias_expr_map: HashMap<String, Expr> = projections
-        .iter()
-        .map(|(n, e)| (n.to_lowercase(), e.clone()))
-        .collect();
-    let alias_idx_map: HashMap<String, usize> = out_cols
-        .iter()
-        .enumerate()
-        .map(|(i, n)| (n.to_lowercase(), i))
-        .collect();
-
     let mut bound_group_by = Vec::with_capacity(stmt.group_by.len());
     for ge in &stmt.group_by {
         if let Expr::Num(n) = ge {
@@ -2762,7 +2760,7 @@ fn execute_raw(sources: &[SqlSource], sql: &str) -> Result<(Vec<String>, Vec<Vec
                 continue;
             }
         }
-        let b = bind_expr(ge, &schema, false, Some(&alias_expr_map))?;
+        let b = bind_expr(ge, &schema, false, Some(&aliases))?;
         if has_agg(&b) {
             return Err("No se permiten funciones agregadas en GROUP BY.".into());
         }
@@ -2772,7 +2770,7 @@ fn execute_raw(sources: &[SqlSource], sql: &str) -> Result<(Vec<String>, Vec<Vec
     let bound_having = stmt
         .having
         .as_ref()
-        .map(|h| bind_expr(h, &schema, true, Some(&alias_expr_map)))
+        .map(|h| bind_expr(h, &schema, true, Some(&aliases)))
         .transpose()?;
 
     enum BoundOrder {
@@ -2795,12 +2793,12 @@ fn execute_raw(sources: &[SqlSource], sql: &str) -> Result<(Vec<String>, Vec<Vec
             }
         }
         if let Expr::Col { table: None, name } = &oe.expr {
-            if let Some(&idx) = alias_idx_map.get(&name.to_lowercase()) {
+            if let Some(&(idx, _)) = resolve_alias(&aliases, name)? {
                 bound_order.push(BoundOrder::Proj(idx, oe.desc));
                 continue;
             }
         }
-        let b = bind_expr(&oe.expr, &schema, true, Some(&alias_expr_map))?;
+        let b = bind_expr(&oe.expr, &schema, true, Some(&aliases))?;
         bound_order.push(BoundOrder::Expr(b, oe.desc));
     }
 
@@ -3085,10 +3083,7 @@ pub fn export_sql(sources: &[SqlSource], sql: &str, format: &str, path: &Path) -
     if path.file_name().is_none() {
         return Err("Ruta de destino no válida.".into());
     }
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
+    let parent = output_parent(path)?;
     let (columns, rows) = execute_raw(sources, sql)?;
     for s in sources {
         s.doc.check_source()?;

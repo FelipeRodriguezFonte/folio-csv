@@ -393,3 +393,39 @@ fn formula_and_structure_audit_adversarial_checks() {
         .unwrap();
     assert!(removed["sorts"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn accuracy_formula_numbers_flags_and_text_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::default();
+    let id = open_doc(&ws, dir.path(), "exact.csv",
+        "n,x,flag,a,b,short,long\n-4,0.00000000001,TRUE,1000000000000000001,1000000000000000002,001,1\n");
+    for (expr, expected) in [
+        ("[n] % 2 = 0", "true"),
+        ("CEIL(-0.5) = 0", "true"),
+        ("CEIL(-0.5) < 0", "false"),
+        ("[x] = 0.00000000001", "true"),
+        ("[x] = 0", "false"),
+        ("[x] * 1", "0.00000000001"),
+        ("[flag] = TRUE", "true"),
+        ("FALSE = [flag]", "false"),
+        ("[a] == [b]", "false"),
+        ("[a] < [b]", "true"),
+        ("[short] == [long]", "false"),
+        ("NUM([short]) = 1", "true"),
+        ("[long] = 1", "true"),
+    ] {
+        let res = ws
+            .dispatch(Action::Formula {
+                id,
+                options: FormulaRequest {
+                    expression: expr.into(),
+                    new_column_name: Some("Result".into()),
+                    dry_run: true,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        assert_eq!(res["preview"][0]["value"], expected, "{expr}");
+    }
+}

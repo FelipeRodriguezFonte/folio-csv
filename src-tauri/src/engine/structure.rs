@@ -125,31 +125,29 @@ impl Layout {
                 new_spans.push(Span { start, source });
             }
         };
-        let total = self.total;
-        let n_spans = self.spans.len();
-        let mut si = 0usize;
-        let mut removed = 0u64;
-        for &(at, _) in rows {
-            while si < n_spans && self.spans[si].start < at {
-                let s = &self.spans[si];
-                push(s.start - removed, s.source);
-                si += 1;
-            }
-            removed += 1;
-            let resume = at + 1;
-            if resume < total && (si >= n_spans || self.spans[si].start > resume) {
-                let is_next_removed = rows.binary_search_by_key(&resume, |r| r.0).is_ok();
-                if !is_next_removed {
-                    push(resume - removed, self.source(resume));
+        // Work in original coordinates. Emit only nonempty surviving ranges,
+        // so a deletion at a span boundary never re-emits the deleted source.
+        let mut removed = 0;
+        for (i, span) in self.spans.iter().enumerate() {
+            let end = self.spans.get(i + 1).map_or(self.total, |next| next.start);
+            let mut cursor = span.start;
+            while let Some(&(at, _)) = rows.get(removed) {
+                if at >= end {
+                    break;
                 }
+                debug_assert!(at >= cursor);
+                if cursor < at {
+                    push(cursor - removed as u64, span.source + (cursor - span.start));
+                }
+                cursor = at + 1;
+                removed += 1;
+            }
+            if cursor < end {
+                push(cursor - removed as u64, span.source + (cursor - span.start));
             }
         }
-        while si < n_spans {
-            let s = &self.spans[si];
-            push(s.start - removed, s.source);
-            si += 1;
-        }
-        self.total -= removed;
+        debug_assert_eq!(removed, rows.len());
+        self.total -= removed as u64;
         self.spans = new_spans;
     }
     /// Re-inserts a sorted-ascending batch of `(target_logical_at, source)` rows in O(spans + R).
@@ -169,25 +167,21 @@ impl Layout {
         let n_spans = self.spans.len();
         let mut si = 0usize;
         let mut added = 0u64;
-        let mut old_cursor = 0u64;
-        for &(target, src) in rows {
+        for (i, &(target, src)) in rows.iter().enumerate() {
             let need_old = target.saturating_sub(added);
             while si < n_spans && self.spans[si].start < need_old {
                 let s = &self.spans[si];
                 push(s.start + added, s.source);
-                old_cursor = s.start;
                 si += 1;
             }
             push(target, src);
             added += 1;
-            if need_old < self.total && (si >= n_spans || self.spans[si].start > need_old) {
-                let next_need_old = rows
-                    .binary_search_by_key(&(target + 1), |r| r.0)
-                    .is_ok();
-                if !next_need_old {
-                    push(target + 1, self.source(need_old));
-                    old_cursor = need_old;
-                }
+            if need_old < self.total
+                && (si >= n_spans || self.spans[si].start > need_old)
+                && rows.get(i + 1).is_none_or(|r| r.0 != target + 1)
+            {
+                let span = &self.spans[si - 1];
+                push(target + 1, span.source + (need_old - span.start));
             }
         }
         while si < n_spans {
@@ -195,7 +189,6 @@ impl Layout {
             push(s.start + added, s.source);
             si += 1;
         }
-        let _ = old_cursor;
         self.total += added;
         self.spans = new_spans;
     }
@@ -415,7 +408,8 @@ impl Document {
     ) -> Result<()> {
         self.check_source()?;
         let mut v = self.view.write().unwrap();
-        self.cancel();
+        // Invalidate readers without cancelling the recipe that owns this edit.
+        self.generation.fetch_add(1, Relaxed);
         v.cache.clear();
         v.reusable = false;
         self.apply_mutation(h, &mut v, change, forward)?;
@@ -652,5 +646,57 @@ impl View {
         self.sorts.clear();
         self.ids = None;
         self.execution = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integrity_every_batch_on_fragmented_layout_round_trips() {
+        let original = [0, 1, 10, 2, 3, 7, 8, 11, 9];
+        let mut base = Layout::default();
+        base.columns.push(Slot {
+            key: 0,
+            column: Column {
+                name: "id".into(),
+                kind: "text".into(),
+                width: 10,
+            },
+            initial: String::new(),
+        });
+        for &source in &original {
+            base.splice(base.total, source, true);
+        }
+        let check = |layout: &Layout, expected: &[u64]| {
+            assert_eq!(layout.total as usize, expected.len());
+            assert_eq!(
+                layout.spans.first().map(|s| s.start),
+                expected.first().map(|_| 0)
+            );
+            assert!(layout.spans.windows(2).all(|w| w[0].start < w[1].start));
+            assert!(layout.spans.iter().all(|s| s.start < layout.total));
+            let actual: Vec<_> = (0..layout.total).map(|id| layout.source(id)).collect();
+            assert_eq!(actual, expected);
+        };
+        for mask in 0..(1 << original.len()) {
+            let mut layout = base.clone();
+            let mut removed = Vec::new();
+            let mut kept = Vec::new();
+            for (i, &source) in original.iter().enumerate() {
+                if mask & (1 << i) != 0 {
+                    removed.push((i as u64, source));
+                } else {
+                    kept.push(source);
+                }
+            }
+            layout.remove_rows_batch(&removed);
+            check(&layout, &kept);
+            layout.insert_rows_batch(&removed);
+            check(&layout, &original);
+            layout.remove_rows_batch(&removed);
+            check(&layout, &kept);
+        }
     }
 }

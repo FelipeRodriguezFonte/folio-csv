@@ -1400,3 +1400,460 @@ test('consola SQL pagina resultados y receta permite escribir comas en deduplica
   await colsInput.fill('Id, Grupo')
   await expect(colsInput).toHaveValue('Id, Grupo')
 })
+
+test('un reemplazo inmediato cancela la vista previa pendiente', async ({ page }) => {
+  await page.getByRole('button', { name: 'Reemplazar', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  await page.evaluate(() => {
+    const w = window as any
+    const engine = w.engine
+    w.replaceModes = []
+    w.engine = async (request: any) => {
+      if (request.action === 'replace') {
+        w.replaceModes.push(request.options.dryRun)
+        if (!request.options.dryRun) await new Promise((resolve) => setTimeout(resolve, 350))
+      }
+      return engine(request)
+    }
+  })
+  await dialog.getByLabel('Reemplazar por', { exact: true }).fill('En reparto')
+  await dialog.getByLabel('Buscar', { exact: true }).evaluate((input) => {
+    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
+    set.call(input, 'En tránsito')
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await dialog.getByRole('button', { name: 'Reemplazar todo' }).click()
+  await expect(page.locator('.toast')).toContainText('Reemplazadas')
+  expect(await page.evaluate(() => (window as any).replaceModes)).toEqual([false])
+})
+
+test('cancelar la apertura conserva la pestaña activa', async ({ page }) => {
+  writeFileSync(delimited, 'id;v\n1;sample\n')
+  await page.evaluate(() => {
+    const w = window as any
+    const engine = w.engine
+    let cancel: () => void
+    w.engine = (request: any) => {
+      if (request.action === 'open')
+        return new Promise((resolve) => {
+          cancel = () => resolve({ error: 'Apertura cancelada.' })
+        })
+      if (request.action === 'cancel_opening') cancel()
+      return engine(request)
+    }
+  })
+  await page.getByRole('button', { name: 'Abrir con vista previa' }).click()
+  await page.getByRole('dialog').getByRole('button', { name: 'Abrir archivo', exact: true }).click()
+  await page.getByRole('button', { name: 'Cancelar apertura', exact: true }).click()
+  await expect(page.getByRole('alert')).toContainText('Apertura cancelada')
+  await expect(page.getByText('PED-34850', { exact: true })).toBeVisible()
+})
+
+test('cancelar la exportación SVG permite cerrar el diálogo', async ({ page }) => {
+  await openTable(page, 'Cat;X\nA;1\nB;2\n')
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page.getByRole('button', { name: 'Tablas dinámicas y gráficos…' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('tab', { name: 'Gráficos' }).click()
+  await dialog.getByRole('button', { name: 'Generar gráfico' }).click()
+  await page.evaluate(() => {
+    const api = (window as any).__TAURI_INTERNALS__
+    const invoke = api.invoke
+    let end: () => void
+    api.invoke = (method: string, args: any) => {
+      if (method === 'export_chart_svg')
+        return new Promise((resolve) => {
+          end = () => resolve(null)
+        })
+      if (args?.request?.action === 'cancel') end()
+      return invoke(method, args)
+    }
+  })
+  await dialog.getByRole('button', { name: 'Exportar SVG…' }).click()
+  await dialog.locator('footer').getByRole('button', { name: 'Cancelar' }).click()
+  await dialog.locator('footer').getByRole('button', { name: 'Cerrar' }).click()
+  await expect(dialog).toHaveCount(0)
+})
+
+test('fase 4 · pegar TSV conserva comillas, tabulaciones y saltos al deshacer y rehacer', async ({
+  page,
+}) => {
+  await openTable(page, 'a,b,c\n"uno\tdos","dice ""hola""\nfin",x\nantiguo,otro,y\n')
+  const rows = page.locator('.tr')
+  await rows.first().locator('.td').first().click()
+  await page.keyboard.press('Shift+ArrowRight')
+  const text = await dispatchCopy(page)
+  expect(text).toBe('"uno\tdos"\t"dice ""hola""\nfin"')
+  await rows.nth(1).locator('.td').first().click()
+  await page.getByRole('grid').evaluate((grid, raw) => {
+    const clipboardData = new DataTransfer()
+    clipboardData.setData('text/plain', raw + '\r\n')
+    grid.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }))
+  }, text)
+  const cells = rows.nth(1).locator('.td')
+  await expect(cells.nth(1)).toHaveText('dice "hola" fin')
+  await cells.first().click()
+  await page.keyboard.press('Shift+ArrowRight')
+  expect(await dispatchCopy(page)).toBe(text)
+  await page.getByTitle(/Deshacer/).click()
+  await expect(cells.first()).toHaveText('antiguo')
+  await expect(cells.nth(1)).toHaveText('otro')
+  await page.getByTitle(/Rehacer/).click()
+  await expect(cells.nth(1)).toHaveText('dice "hola" fin')
+})
+
+test('fase 4 · el menú de otra fila copia sus columnas visibles', async ({ page }) => {
+  const copied = await mockClipboard(page)
+  await openTable(page, 'a,b,c\nuno,dos,tres\ncuatro,cinco,seis\n')
+  await page.locator('.tr').first().locator('.td').first().click()
+  await page.keyboard.press('Shift+ArrowRight')
+  await page.locator('.tr').nth(1).locator('.rowactions').click()
+  await page.getByRole('button', { name: 'Copiar como JSON' }).click()
+  await expect.poll(async () => (await copied()).length).toBe(1)
+  expect(JSON.parse((await copied())[0])).toEqual([{ a: 'cuatro', b: 'cinco', c: 'seis' }])
+})
+
+test('fase 4 · agrupar avisa si se deniega el portapapeles', async ({ page }) => {
+  await mockClipboard(page)
+  await page.evaluate(() => {
+    navigator.clipboard.writeText = async () => {
+      throw new Error('denegado')
+    }
+  })
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page.getByRole('button', { name: 'Agrupar por…' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('button', { name: 'Copiar TSV' }).click()
+  await expect(dialog.getByRole('alert')).toContainText('portapapeles')
+})
+
+test('fase 4 · una celda con tabulador se pega sin ocupar la siguiente', async ({ page }) => {
+  await openTable(page, 'a,b,c\n"uno\tdos",tres,x\nantiguo,otro,y\n')
+  const rows = page.locator('.tr')
+  await rows.first().locator('.td').first().click()
+  const text = await dispatchCopy(page)
+  const cells = rows.nth(1).locator('.td')
+  await cells.first().click()
+  await page.getByRole('grid').evaluate((grid, raw) => {
+    const clipboardData = new DataTransfer()
+    clipboardData.setData('text/plain', raw)
+    grid.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }))
+  }, text)
+  await expect(cells.first()).toHaveText('uno dos')
+  await expect(cells.nth(1)).toHaveText('otro')
+})
+
+async function analysisDialog(page: import('@playwright/test').Page, name: string) {
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page.getByRole('button', { name, exact: true }).click()
+  return page.getByRole('dialog')
+}
+
+test('fase 5 · redimensionar no arrastra ni sigue cambiando al cancelar', async ({ page }) => {
+  await page.setViewportSize({ width: 850, height: 720 })
+  const header = page.getByRole('columnheader').first()
+  const handle = header.locator('.resize')
+  const box = (await handle.boundingBox())!
+  const width = (await header.boundingBox())!.width
+  await page.evaluate(() =>
+    document.addEventListener('dragstart', () => {
+      ;(window as any).dragged = true
+    }),
+  )
+  const x = box.x + box.width / 2,
+    y = box.y + 10
+  await page.mouse.move(x, y)
+  await page.mouse.down()
+  await page.mouse.move(x + 65, y, { steps: 6 })
+  await expect.poll(async () => (await header.boundingBox())!.width).toBeGreaterThan(width + 45)
+  await handle.dispatchEvent('pointercancel', { pointerId: 1 })
+  const resized = (await header.boundingBox())!.width
+  await page.mouse.move(x + 120, y)
+  await page.mouse.up()
+  expect((await header.boundingBox())!.width).toBe(resized)
+  expect(await page.evaluate(() => !!(window as any).dragged)).toBe(false)
+})
+
+test('fase 5 · recetas mantienen el foco y muestran las columnas correctas al reordenar', async ({
+  page,
+}) => {
+  const d = await analysisDialog(page, 'Automatización y recetas…')
+  for (const kind of ['deduplicate', 'merge_columns']) {
+    await d.getByLabel('Tipo de paso a añadir').selectOption(kind)
+    const inputs = d.getByPlaceholder(
+      kind === 'deduplicate' ? 'Columnas clave separadas por coma' : 'Columnas (separadas por coma)',
+    )
+    for (const text of ['Cliente, Ciudad', 'Pedido, Fecha']) {
+      await d.getByRole('button', { name: 'Añadir paso' }).click()
+      await inputs.last().fill('')
+      await expect(inputs.last()).toBeFocused()
+      await inputs.last().pressSequentially(text)
+      await expect(inputs.last()).toHaveValue(text)
+    }
+    await d.getByRole('button', { name: 'Subir paso ' + (kind === 'deduplicate' ? 2 : 4) }).click()
+    await expect(inputs.first()).toHaveValue('Pedido, Fecha')
+    await expect(inputs.last()).toHaveValue('Cliente, Ciudad')
+  }
+})
+
+test('fase 5 · la búsqueda conserva una ordenación completada mientras se escribe', async ({ page }) => {
+  await page.evaluate(() => {
+    const w = window as any,
+      engine = w.engine
+    w.queries = []
+    w.engine = async (req: any) => {
+      if (req.action !== 'query') return engine(req)
+      w.queries.push(req)
+      const result = await engine(req)
+      if (w.queries.length === 1)
+        await new Promise((resolve) => {
+          w.finishSort = resolve
+        })
+      return result
+    }
+  })
+  await page.getByRole('button', { name: 'Ciudad', exact: true }).click()
+  await page.getByRole('button', { name: 'Orden ascendente' }).click()
+  await page.waitForFunction(() => !!(window as any).finishSort)
+  await page.getByLabel('Buscar en la tabla').fill('Madrid')
+  await page.evaluate(() => (window as any).finishSort())
+  await expect(page.locator('.query-time')).toContainText('Filtro y orden')
+  const queries = await page.evaluate(() => (window as any).queries)
+  expect(queries[1].sorts).toEqual(queries[0].sorts)
+})
+
+test('fase 5 · sectores distinguen Otros real del grupo de categorías restantes', async ({ page }) => {
+  await openTable(page, 'Cat;Valor\nOtros;100\nA;90\nB;10\nC;5\n')
+  const d = await analysisDialog(page, 'Tablas dinámicas y gráficos…')
+  await d.getByRole('tab', { name: 'Gráficos' }).click()
+  await d.getByLabel('Tipo de gráfico').selectOption('pie')
+  await d.getByLabel('Agregación del gráfico').selectOption('avg')
+  await d.getByLabel('Eje Y').selectOption('1')
+  await d.getByLabel('Máx. elementos').fill('2')
+  await d.getByRole('button', { name: 'Generar gráfico' }).click()
+  await expect(d).toContainText('2 categorías adicionales omitidas')
+  await expect(d).not.toContainText('agrupadas en')
+  await d.getByLabel('Agregación del gráfico').selectOption('sum')
+  await d.getByRole('button', { name: 'Generar gráfico' }).click()
+  const slices = d.locator('.chartsvg path')
+  await expect(slices).toHaveCount(3)
+  await expect(slices.last()).toHaveCSS('cursor', 'default')
+  await slices.last().dispatchEvent('click')
+  await expect(d).toBeVisible()
+  await expect(d).toContainText('agrupadas en «Otros (resto)»')
+  await slices.first().dispatchEvent('click')
+  await expect(d).toHaveCount(0)
+  await expect(page.locator('.activebar')).toContainText('Otros')
+  await expect(page.locator('.tr')).toHaveCount(1)
+})
+
+test('fase 5 · editar una columna fijada respeta su posición tras hacer scroll', async ({ page }) => {
+  await page.setViewportSize({ width: 830, height: 720 })
+  await page.getByRole('button', { name: 'Fecha', exact: true }).click()
+  await page.getByRole('button', { name: 'Fijar hasta aquí' }).click()
+  const grid = page.getByRole('grid')
+  await grid.evaluate((el) => {
+    el.scrollLeft = 210
+  })
+  const cell = page.locator('.tr').first().locator('.td.frozen').nth(1)
+  await expect(cell).toBeVisible()
+  expect(await grid.evaluate((el) => el.scrollLeft)).toBeGreaterThan(100)
+  await cell.dblclick()
+  const editor = page.getByLabel('Editar celda')
+  await expect(editor).toBeVisible()
+  expect(Math.abs((await editor.boundingBox())!.x - (await cell.boundingBox())!.x)).toBeLessThan(3)
+})
+
+test('fase 5 · teclear en una celda truncada conserva todas las pulsaciones', async ({ page }) => {
+  const long = 'a'.repeat(5000)
+  await openTable(page, 'id;texto\n1;' + long + '\n')
+  await page.evaluate(() => {
+    const w = window as any,
+      engine = w.engine
+    w.engine = async (req: any) => {
+      if (req.action === 'cell') await new Promise((resolve) => setTimeout(resolve, 200))
+      return engine(req)
+    }
+  })
+  const cell = page.locator('.tr').first().locator('.td').nth(1)
+  await cell.click()
+  await page.keyboard.type('nuevo')
+  await expect(page.getByLabel('Editar celda')).toHaveValue('nuevo')
+  await page.keyboard.press('Enter')
+  await expect(cell).toHaveText('nuevo')
+  await page.getByTitle(/Deshacer/).click()
+  await cell.dblclick()
+  await expect(page.getByLabel('Editar celda')).toHaveValue(long)
+})
+
+test('fase 5 · ocultar el inicio de la selección permite volver a extenderla', async ({ page }) => {
+  await page.locator('.tr').first().locator('.td').first().click()
+  await page.keyboard.press('Shift+ArrowRight')
+  await page.getByRole('button', { name: 'Pedido', exact: true }).click()
+  await page.getByRole('button', { name: 'Ocultar columna' }).click()
+  await page.getByRole('grid').focus()
+  await page.keyboard.press('Shift+ArrowRight')
+  await expect(page.locator('.selsummary')).toContainText('2 celdas')
+})
+
+test('fase 5 · validar regex distingue mayúsculas y añadir reglas invalida la exportación', async ({
+  page,
+}) => {
+  await openTable(page, 'Estado;id\nOK;1\nok;2\n')
+  const d = await analysisDialog(page, 'Auditoría y calidad…')
+  await d.getByRole('tab', { name: 'Reglas de validación' }).click()
+  await d.getByLabel('Regla 1', { exact: true }).selectOption('regex')
+  await d.getByLabel('Patrón regla 1').fill('^OK$')
+  await d.getByRole('checkbox', { name: 'Aa' }).check()
+  await d.getByRole('button', { name: 'Validar datos' }).click()
+  const exportBtn = d.getByRole('button', { name: 'Exportar incidencias CSV' })
+  await expect(exportBtn).toBeVisible()
+  await expect(d.locator('.statcard').nth(1)).toContainText('1')
+  await d.getByRole('button', { name: 'Añadir regla' }).click()
+  await expect(exportBtn).toHaveCount(0)
+})
+
+test('fase 5 · las columnas reservadas de SQL se insertan y ejecutan como identificadores', async ({
+  page,
+}) => {
+  await openTable(page, 'case;null;true;false;not\nuno;dos;tres;cuatro;cinco\n')
+  const d = await analysisDialog(page, 'Consola SQL…')
+  const editor = d.getByLabel('Editor SQL')
+  await expect(d.getByLabel('Tablas disponibles')).toContainText('separadores')
+  await editor.fill('SELECT ')
+  for (const name of ['case', 'null', 'true', 'false', 'not']) {
+    if (name !== 'case') await page.keyboard.type(', ')
+    await d.getByTitle('Insertar separadores.' + name, { exact: true }).click()
+    await expect(editor).toHaveValue(new RegExp('"' + name + '"$'))
+  }
+  await editor.press('End')
+  await page.keyboard.type(' FROM separadores')
+  await d.getByRole('button', { name: 'Ejecutar', exact: true }).click()
+  await expect(d.locator('.grouptable tbody tr td')).toHaveText(['uno', 'dos', 'tres', 'cuatro', 'cinco'])
+})
+
+test('fase 5 · una vista previa antigua no sustituye a la última transformación', async ({ page }) => {
+  await page.getByRole('button', { name: 'Ciudad', exact: true }).click()
+  await page.getByRole('button', { name: 'Transformar columna…' }).click()
+  const d = page.getByRole('dialog')
+  await page.evaluate(() => {
+    const w = window as any,
+      engine = w.engine
+    w.engine = async (req: any) => {
+      if (req.action === 'transform_column' && req.options.op === 'trim') {
+        return new Promise((resolve) => {
+          w.finishPreview = () => resolve({ data: { cells: 123, rows: 123, capped: false } })
+        })
+      }
+      return engine(req)
+    }
+  })
+  const preview = d.getByRole('button', { name: 'Previsualizar', exact: true })
+  await preview.click()
+  await page.waitForFunction(() => !!(window as any).finishPreview)
+  await d.getByLabel('Transformación', { exact: true }).selectOption('upper')
+  await preview.click()
+  const status = d.locator('.replacepreview')
+  await expect(status).toContainText('Cambiarán')
+  const result = await status.textContent()
+  await page.evaluate(async () => {
+    ;(window as any).finishPreview()
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
+  })
+  await expect(status).toHaveText(result!)
+})
+
+test('fase 5 · fórmulas envían enteros válidos para partes y grupos de captura', async ({ page }) => {
+  const d = await analysisDialog(page, 'Fórmulas y columnas…')
+  await page.evaluate(() => {
+    const w = window as any,
+      engine = w.engine
+    w.ops = []
+    w.engine = async (req: any) => {
+      if (req.action === 'advanced_transform') w.ops.push(req.options.op)
+      return engine(req)
+    }
+  })
+  await d.getByRole('tab', { name: 'Dividir columna' }).click()
+  await d.getByLabel('Máximo de partes').fill('29.5')
+  await d.getByRole('button', { name: 'Vista previa', exact: true }).click()
+  await expect.poll(() => page.evaluate(() => (window as any).ops[0]?.maxParts)).toBe(20)
+  await d.getByRole('tab', { name: 'Extraer regex' }).click()
+  await d.getByLabel('Patrón regex').fill('(PED)')
+  await d.getByLabel('Grupo de captura').fill('-1.5')
+  await d.getByRole('button', { name: 'Vista previa', exact: true }).click()
+  await expect.poll(() => page.evaluate(() => (window as any).ops[1]?.group)).toBe(0)
+})
+
+test('fase 5 · los gráficos mantienen coordenadas finitas con valores extremos', async ({ page }) => {
+  await openTable(page, 'Cat;X;Y\nA;-1e308;1e308\nB;1e308;-1e308\n')
+  const d = await analysisDialog(page, 'Tablas dinámicas y gráficos…')
+  await d.getByRole('tab', { name: 'Gráficos' }).click()
+  await d.getByLabel('Agregación del gráfico').selectOption('sum')
+  await d.getByLabel('Eje Y').selectOption('1')
+  const generate = d.getByRole('button', { name: 'Generar gráfico' })
+  await generate.click()
+  const svg = d.locator('.chartsvg')
+  await expect(svg.locator('rect')).toHaveCount(3)
+  expect(await svg.innerHTML()).not.toMatch(/NaN|Infinity/)
+  await d.getByLabel('Tipo de gráfico').selectOption('scatter')
+  await d.getByLabel('Eje X').selectOption('1')
+  await d.getByLabel('Eje Y').selectOption('2')
+  await generate.click()
+  await expect(svg.locator('circle')).toHaveCount(2)
+  expect(await svg.innerHTML()).not.toMatch(/NaN|Infinity/)
+})
+
+test('fase 5 · la receta permite escribir 12 partes y acota valores inválidos', async ({ page }) => {
+  const d = await analysisDialog(page, 'Automatización y recetas…')
+  await d.getByLabel('Tipo de paso a añadir').selectOption('split_column')
+  await d.getByRole('button', { name: 'Añadir paso' }).click()
+  const limit = d.getByLabel('Máximo de partes paso 1')
+  await limit.fill('')
+  await limit.pressSequentially('12')
+  await limit.blur()
+  await expect(limit).toHaveValue('12')
+  await limit.fill('-2.5')
+  await limit.blur()
+  await expect(limit).toHaveValue('2')
+  await limit.fill('35')
+  await limit.blur()
+  await expect(limit).toHaveValue('20')
+})
+
+test('fase 5 · el menú de una cabecera parcialmente oculta permanece en pantalla', async ({ page }) => {
+  await page.setViewportSize({ width: 830, height: 720 })
+  const grid = page.getByRole('grid')
+  const header = page.getByRole('columnheader').first()
+  const button = header.getByRole('button')
+  const handle = (await header.locator('.resize').boundingBox())!
+  await page.mouse.move(handle.x + 3, handle.y + 10)
+  await page.mouse.down()
+  await page.mouse.move(handle.x + 350, handle.y + 10, { steps: 5 })
+  await page.mouse.up()
+  await expect.poll(async () => (await button.boundingBox())!.width).toBeGreaterThan(400)
+  const left = (await button.boundingBox())!.x
+  await grid.evaluate(
+    (el, x) =>
+      new Promise<void>((resolve) => {
+        el.addEventListener('scroll', () => resolve(), { once: true })
+        el.scrollLeft = x + 5
+      }),
+    left,
+  )
+  const box = (await button.boundingBox())!
+  expect(box.x).toBeLessThan(0)
+  await page.mouse.click(box.x + box.width - 30, box.y + 10, { button: 'right' })
+  const menu = page.locator('.gridmenu')
+  await expect(menu).toBeVisible()
+  expect((await menu.boundingBox())!.x).toBeGreaterThanOrEqual(6)
+})
+
+test('fase 6 · el resumen solo agrega números decimales y científicos', async ({ page }) => {
+  await openTable(page, 'dato;id\n0x10;1\n0B11;2\n0o10;3\n+1,5;4\n2.5e1;5\n.5;6\n')
+  await page.locator('.tr').first().locator('.td').first().click()
+  await page.keyboard.press('Shift+End')
+  const summary = page.locator('.selsummary')
+  await expect(summary).toContainText('6 celdas')
+  await expect(summary).toContainText('Suma 27 · Media 9')
+})

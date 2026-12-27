@@ -57,17 +57,33 @@ pub(super) fn read_gzip_sample(reader: impl Read, max_bytes: usize) -> Result<(V
     Ok((buf, more))
 }
 
-pub(super) fn decompress_gzip(reader: impl Read) -> Result<(tempfile::NamedTempFile, u64)> {
+pub(super) const GZIP_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+pub(super) fn decompress_gzip(
+    reader: impl Read,
+    limit: u64,
+    cancelled: impl Fn() -> bool,
+) -> Result<(tempfile::NamedTempFile, u64)> {
     let mut decoder = MultiGzDecoder::new(reader);
     let mut tmp = tempfile::NamedTempFile::new().map_err(err)?;
-    let size = {
-        let mut w = BufWriter::with_capacity(128 * 1024, tmp.as_file_mut());
-        let n = std::io::copy(&mut decoder, &mut w)
+    let mut size = 0u64;
+    let mut buf = vec![0; 128 * 1024];
+    loop {
+        if cancelled() {
+            return Err("Apertura cancelada.".into());
+        }
+        let n = decoder.read(&mut buf)
             .map_err(|e| format!("No se pudo descomprimir el archivo .gz: {e}"))?;
-        w.flush().map_err(err)?;
-        n
-    };
-    tmp.as_file_mut().seek(SeekFrom::Start(0)).map_err(err)?;
+        if n == 0 {
+            break;
+        }
+        size += n as u64;
+        if size > limit {
+            return Err(format!("El archivo .gz supera el límite de {limit} bytes descomprimidos."));
+        }
+        tmp.write_all(&buf[..n]).map_err(err)?;
+    }
+    tmp.rewind().map_err(err)?;
     Ok((tmp, size))
 }
 
@@ -110,6 +126,9 @@ fn cell_to_string(cell: &Data) -> String {
     }
 }
 
+const FOLIO_ROWS: &str = "_FolioExportRows";
+const MAX_DENSE_CELLS: u64 = 8_000_000;
+
 fn excel_sheet(
     path: &Path,
     requested: Option<&str>,
@@ -120,35 +139,45 @@ fn excel_sheet(
     if sheets.is_empty() {
         return Err("El libro de Excel no contiene hojas.".into());
     }
+    let wb_last_row = wb.defined_names().iter()
+        .find(|(key, _)| key == FOLIO_ROWS)
+        .and_then(|(_, value)| value.trim_start_matches('=').parse::<u32>().ok())
+        .and_then(|rows| rows.checked_sub(1));
     for name in &sheets {
         if requested.is_some_and(|s| s != name) {
             continue;
         }
         let range = if let calamine::Sheets::Xlsx(book) = &mut wb {
-            // worksheet_range discards every blank, even explicitly written
-            // trailing records. Keep row markers in column A without extending
-            // the sheet to include formatting on unused columns.
+            // A styled blank in column A is not evidence of a record. Folio
+            // exports mark the last intentional row separately in the workbook.
+            let marked_end = wb_last_row.filter(|_| sheets.len() == 1);
             let mut reader = match book.worksheet_cells_reader(name) {
                 Ok(reader) => reader,
                 Err(calamine::XlsxError::NotAWorksheet(_)) => continue,
                 Err(e) => return Err(format!("No se pudo leer la hoja «{name}»: {e}")),
             };
             let mut cells = Vec::new();
+            let (mut first_row, mut first_col) = (u32::MAX, u32::MAX);
+            let (mut last_row, mut last_col) = (0, 0);
             while let Some(cell) = reader.next_cell().map_err(err)? {
                 let pos = cell.get_position();
-                if pos.1 == 0 || !matches!(cell.get_value(), calamine::DataRef::Empty) {
-                    cells.push(calamine::Cell::new(
-                        pos,
-                        Data::from(cell.get_value().clone()),
-                    ));
+                if matches!(cell.get_value(), calamine::DataRef::Empty)
+                    && !(pos.1 == 0 && marked_end.is_some_and(|last| pos.0 == 0 || pos.0 == last))
+                {
+                    continue;
                 }
-            }
-            // A sheet with only cell formatting has no records to open.
-            if cells
-                .iter()
-                .all(|cell| matches!(cell.get_value(), Data::Empty))
-            {
-                cells.clear();
+                first_row = first_row.min(pos.0);
+                first_col = first_col.min(pos.1);
+                last_row = last_row.max(pos.0);
+                last_col = last_col.max(pos.1);
+                let height = u64::from(last_row - first_row) + 1;
+                let width = u64::from(last_col - first_col) + 1;
+                if last_row as usize >= EXCEL_MAX_ROWS || last_col as usize >= EXCEL_MAX_COLS
+                    || height * width > MAX_DENSE_CELLS || cells.len() as u64 >= MAX_DENSE_CELLS
+                {
+                    return Err(format!("La hoja «{name}» excede el límite de {MAX_DENSE_CELLS} celdas en memoria."));
+                }
+                cells.push(calamine::Cell::new(pos, Data::from(cell.get_value().clone())));
             }
             calamine::Range::from_sparse(cells).map_err(err)?
         } else {
@@ -348,17 +377,34 @@ pub(super) fn export_xlsx(
         excel_row += 1;
         written += 1;
     }
+    wb.define_name(FOLIO_ROWS, &format!("={excel_row}")).map_err(err)?;
     wb.save(path).map_err(err)?;
     Ok(written)
 }
 
 // ---------- Apache Parquet (.parquet) ----------
 
-pub(super) fn is_parquet(path: Option<&Path>, bytes: &[u8], format: &Format) -> bool {
-    if format.kind.as_deref() == Some("parquet") {
-        return true;
+pub(super) fn is_parquet(path: Option<&Path>, bytes: &[u8], format: &Format) -> Result<bool> {
+    if let Some(kind) = format.kind.as_deref() {
+        return Ok(kind == "parquet");
     }
-    bytes.starts_with(b"PAR1") || ext_lower(path).as_deref() == Some("parquet")
+    if ext_lower(path).as_deref() == Some("parquet") {
+        return Ok(true);
+    }
+    let Some(path) = path.filter(|_| bytes.starts_with(b"PAR1")) else {
+        return Ok(false);
+    };
+    // A delimited header can start with PAR1. Check the footer and metadata bounds.
+    let mut file = File::open(path).map_err(err)?;
+    let size = file.metadata().map_err(err)?.len();
+    if size < 12 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::End(-8)).map_err(err)?;
+    let mut footer = [0; 8];
+    file.read_exact(&mut footer).map_err(err)?;
+    let len = u32::from_le_bytes(footer[..4].try_into().unwrap()) as u64;
+    Ok(&footer[4..] == b"PAR1" && len > 0 && len <= size - 12)
 }
 
 fn map_parquet_err(e: parquet::errors::ParquetError) -> String {
@@ -514,4 +560,34 @@ pub(super) fn transcode_parquet(path: &Path) -> Result<(tempfile::NamedTempFile,
     let size = tmp.as_file_mut().seek(SeekFrom::End(0)).map_err(err)?;
     tmp.as_file_mut().seek(SeekFrom::Start(0)).map_err(err)?;
     Ok((tmp, size))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{write::GzEncoder, Compression};
+
+    #[test]
+    fn robust_gzip_limits_all_members_and_checks_cancellation_between_chunks() {
+        let mut bytes = Vec::new();
+        for _ in 0..2 {
+            let mut writer = GzEncoder::new(&mut bytes, Compression::fast());
+            writer.write_all(&vec![42; 150_000]).unwrap();
+            writer.finish().unwrap();
+        }
+        let (tmp, size) = decompress_gzip(&bytes[..], 300_000, || false).unwrap();
+        assert_eq!(size, 300_000);
+        let path = tmp.path().to_owned();
+        drop(tmp);
+        assert!(!path.exists());
+        let err = decompress_gzip(&bytes[..], 299_999, || false).unwrap_err();
+        assert!(err.contains("límite"));
+        let checks = std::cell::Cell::new(0);
+        let err = decompress_gzip(&bytes[..], 300_000, || {
+            checks.set(checks.get() + 1);
+            checks.get() > 1
+        })
+        .unwrap_err();
+        assert!(err.contains("cancelada"));
+    }
 }

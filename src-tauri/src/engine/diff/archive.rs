@@ -122,7 +122,7 @@ impl DiffArchive {
 
     pub(crate) fn patch(&self, path: &Path, owner: &Document) -> Result<u64> {
         let token = owner.start();
-        let parent = path.parent().ok_or("Ruta de destino no válida.")?;
+        let parent = output_parent(path)?;
         let mut tmp = NamedTempFile::new_in(parent).map_err(err)?;
         let mut out = BufWriter::new(tmp.as_file_mut());
         let count = self.visit("all", 0, u64::MAX, |row, n| {
@@ -159,7 +159,7 @@ impl DiffArchive {
 
     pub fn export(&self, path: &Path, filter: &str, owner: &Document) -> Result<u64> {
         let token = owner.start();
-        let parent = path.parent().ok_or("Ruta de destino no válida.")?;
+        let parent = output_parent(path)?;
         let mut tmp = NamedTempFile::new_in(parent).map_err(err)?;
         let mut out = csv::WriterBuilder::new()
             .delimiter(b'\t')

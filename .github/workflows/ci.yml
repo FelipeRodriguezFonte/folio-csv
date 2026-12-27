@@ -30,6 +30,7 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml
       - run: cargo clippy --locked --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings
       - run: npx playwright install chromium
       - run: npm test
@@ -52,6 +53,7 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml
       - run: cargo clippy --locked --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings
       - run: cargo run --locked --release --manifest-path src-tauri/Cargo.toml --example benchmark -- 100000 sort
       - run: cargo build --locked --release --manifest-path src-tauri/Cargo.toml --features custom-protocol --bin folio-csv

@@ -496,6 +496,11 @@ fn stream_json_prefix(
     limit: usize,
     mut on_item: impl FnMut(Value) -> Result<()>,
 ) -> Result<bool> {
+    // Only the last code point may be incomplete at the sample boundary.
+    let bytes = match std::str::from_utf8(bytes) {
+        Err(e) if e.error_len().is_none() => &bytes[..e.valid_up_to()],
+        _ => bytes,
+    };
     let slice = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     match kind {
         JsonKind::Root => match serde_json::from_slice::<Value>(slice) {

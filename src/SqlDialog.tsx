@@ -16,7 +16,7 @@ const MAX_HISTORY = 20
 const PAGE_SIZE = 100
 
 function quoteIdent(name: string): string {
-  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name : '"' + name.replaceAll('"', '""') + '"'
+  return '"' + name.replaceAll('"', '""') + '"'
 }
 
 function loadHistory(): string[] {
@@ -109,12 +109,10 @@ export function SqlDialog({
     }
     const start = el.selectionStart ?? sql.length
     const end = el.selectionEnd ?? sql.length
-    const next = sql.slice(0, start) + snippet + sql.slice(end)
-    setSql(next)
-    requestAnimationFrame(() => {
-      el.focus()
-      el.setSelectionRange(start + snippet.length, start + snippet.length)
-    })
+    // Place the caret now so the next keystroke cannot race a deferred selection.
+    el.setRangeText(snippet, start, end, 'end')
+    setSql(el.value)
+    el.focus()
   }
 
   const pushHistory = (query: string) => {

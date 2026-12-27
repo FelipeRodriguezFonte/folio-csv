@@ -6,6 +6,8 @@ default-run = "folio-csv"
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 [dependencies]
+quick-xml = "0.42"
+same-file = "1"
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

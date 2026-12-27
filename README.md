@@ -39,8 +39,8 @@ Pulsa el icono de la lupa junto a **Abrir archivo** o usa **⌘ Mayús O** en Ma
 
 Folio abre archivos `.json` (arrays de objetos, contenedores de API como `{"total": 50, "data": [...]}` y objetos únicos) y `.jsonl` / `.ndjson` (un objeto JSON por línea), también en Windows-1252 y UTF-16LE/BE y comprimidos con gzip (`.gz`).
 
-- **Gzip (`.csv.gz`, `.tsv.gz`, `.json.gz`, `.jsonl.gz`)**: detección por cabecera mágica, vista previa de la muestra descomprimida y lectura completa en streaming (incluido gzip multi-miembro).
-- **Excel** admite .xlsx, .xlsm, .xlsb, .xls y .ods. La vista previa lee la primera hoja con datos y permite elegir otra o desactivar la cabecera. La exportación a .xlsx conserva las filas vacías finales y guarda como texto los códigos con ceros a la izquierda y los números con más de 15 dígitos significativos. Se admiten hasta 1.048.576 filas, incluida la cabecera, y 16.384 columnas.
+- **Gzip (`.csv.gz`, `.tsv.gz`, `.json.gz`, `.jsonl.gz`)**: detección por cabecera mágica, vista previa de la muestra descomprimida y lectura por bloques de hasta 8 GiB descomprimidos por archivo, sumando todos los miembros. La apertura usa espacio temporal en disco. Puedes cancelarla desde el aviso de apertura.
+- **Excel** admite .xlsx, .xlsm, .xlsb, .xls y .ods. La vista previa lee la primera hoja con datos y permite elegir otra o desactivar la cabecera. La exportación a .xlsx conserva las filas vacías finales y guarda como texto los códigos con ceros a la izquierda y los números con más de 15 dígitos significativos. Excel admite hasta 1.048.576 filas, incluida la cabecera, y 16.384 columnas. Al abrir o previsualizar XLSX y XLSM, Folio limita el rectángulo de datos a 8.000.000 de celdas, incluidos los huecos interiores. El formato por sí solo no añade filas al final. Las nuevas exportaciones XLSX de Folio registran la última fila en el nombre definido `_FolioExportRows` para recuperar las filas vacías intencionadas.
 - **Apache Parquet (`.parquet`)**: lectura nativa de archivos Parquet (Snappy, Brotli, Gzip, LZ4) con vista previa, filtros, agrupación y exportación a CSV, Excel o JSON. Los archivos con compresión Zstd muestran un aviso explícito.
 
 - En la vista previa, **JSON (array o respuesta de API)** extrae los registros de la lista de objetos. Si un pedido contiene una lista de productos, elige **JSON (objeto completo)** para conservar además el identificador, la moneda y los demás campos del pedido. Para un registro por línea elige **JSON Lines**.
@@ -106,6 +106,7 @@ Desde **Analizar → Auditoría y calidad…** puedes perfilar la salud del arch
 Desde **Analizar → Fórmulas y columnas…** puedes crear columnas calculadas y aplicar transformaciones estructurales con vista previa y **un único Deshacer atómico** (`Mutation::Batch`, límite de 200.000 celdas modificadas por operación):
 
 - **Motor de fórmulas**: parser propio de descenso recursivo con profundidad acotada (`64`), referencias `[Columna]` (con escape `\]` y `\\`), operadores aritméticos, de comparación, `&` y lógicos (`AND`/`OR`/`NOT`), y funciones de matemáticas (`ABS`, `ROUND`, `FLOOR`, `CEIL`, `MIN`, `MAX`, `POW`, `SQRT`, `NUM`), texto (`LEN`, `UPPER`, `LOWER`, `TITLE`, `TRIM`, `CONCAT`, `LEFT`, `RIGHT`, `MID`, `REPLACE`, `CONTAINS`, `STARTSWITH`, `ENDSWITH`, `SPLIT_PART`, `REGEX_EXTRACT`, `TEXT`), lógica (`IF` perezoso, `IFERROR`, `COALESCE`, `ISBLANK`, `ISNUMBER`), fechas (`YEAR`, `MONTH`, `DAY`, `DATE_DIFF`, `FORMAT_DATE` en una sola pasada) y `ROW()`. Los errores no capturados escriben `#ERROR` y se reportan explícitamente en el resumen.
+- **Comparación de celdas**. Los identificadores `001` y `1` son distintos. Para comparar su valor numérico, usa `NUM([Código]) = 1`. Las comparaciones directas de decimales escritos en las celdas conservan los dígitos de los enteros largos. Las operaciones aritméticas y los literales numéricos usan coma flotante de 64 bits.
 - **Dividir columna**: por separador literal o regex hasta 20 partes, conservando cualquier resto íntegro en la última columna (con aviso `overflowRows`), recorte opcional y opción de eliminar la columna original en el mismo Deshacer.
 - **Combinar columnas**: concatena dos o más columnas con separador configurable, omisión opcional de vacíos y eliminación atómica de las columnas originales.
 - **Rellenar huecos**: hacia abajo (`forward-fill`), hacia arriba (`backward-fill`) o con un valor fijo, opcionalmente sobre la vista filtrada actual.
@@ -116,7 +117,7 @@ Desde **Analizar → Fórmulas y columnas…** puedes crear columnas calculadas 
 Desde **Analizar → Automatización y recetas…** puedes encadenar hasta 50 pasos reutilizables, guardarlos localmente o en archivos `.json` portables (máximo 1 MiB) y ejecutarlos sobre el documento activo o por lotes:
 
 - **11 tipos de paso**: transformar columna, buscar y reemplazar, eliminar duplicados, fórmula, dividir columna, combinar columnas, rellenar huecos, extraer regex, conservar filas por filtro (límite 200.000 eliminaciones), añadir columna y eliminar columna.
-- **Validación de esquema previa**: simula la evolución de las columnas paso a paso antes de tocar los datos.
+- **Validación de esquema previa**. Si la receta divide columnas, Folio simula los pasos hasta la última división en una copia aislada de los datos editados. Así puede comprobar los nombres reales de las columnas resultantes sin modificar el documento ni su historial. El máximo de partes es un límite y cada división crea al menos dos columnas.
 - **Ejecución atómica con un único Deshacer**: si algún paso falla, revierte automáticamente todos los pasos previos; si termina bien, colapsa el flujo completo en una sola entrada de Deshacer/Rehacer.
 - **Ejecución por lotes**: procesa hasta 200 archivos en una carpeta de salida (CSV, TSV, Excel `.xlsx`, JSON o JSON Lines, con sufijo y BOM opcional), desambiguando nombres sin distinguir mayúsculas, rechazando enlaces simbólicos y respetando archivos existentes si no se activa «Sobrescribir».
 
@@ -125,7 +126,8 @@ Desde **Analizar → Automatización y recetas…** puedes encadenar hasta 50 pa
 Desde **Analizar → Tablas dinámicas y gráficos…** puedes cruzar datos en matrices 1D/2D y generar gráficos SVG locales sin enviar datos fuera del equipo:
 
 - **Tabla dinámica**: filas, columnas opcionales, agregaciones (`recuento`, `no vacíos`, `suma`, `promedio` ponderado exacto, `mínimo`, `máximo`), ordenación, vista filtrada opcional, límites explícitos (`top_rows` / `top_cols`, hasta 500×50) con agrupación explícita de excedentes en **«Otros»**, clic para filtrar la tabla principal, copia TSV y exportación atómica CSV/TSV.
-- **Gráficos SVG interactivos**: **barras**, **líneas** (con orden cronológico real para fechas ISO y `DD/MM/AAAA`), **sectores** (rechaza valores negativos y agrupa excedentes en «Otros»), **histograma** (intervalos iguales y conteo de filas omitidas) y **dispersión** (correlación de Pearson `r` exacta sobre todos los pares válidos y muestreo determinístico para el dibujo). Permite filtrar al hacer clic en barras o sectores y exportar el gráfico como **SVG** validado.
+- **Totales de la tabla dinámica**. El detalle conserva hasta 100.000 claves de fila. El total general y los totales por columna incluyen todas las filas de la entrada seleccionada, incluso las que exceden ese límite.
+- **Gráficos SVG interactivos**: **barras**, **líneas** (con orden cronológico real para fechas ISO y `DD/MM/AAAA`), **sectores** (rechaza valores negativos y agrupa los excedentes de recuento y suma cuando aportan un valor positivo), **histograma** (intervalos iguales y conteo de filas omitidas) y **dispersión** (correlación de Pearson `r` exacta sobre todos los pares válidos y muestreo determinístico para el dibujo). Permite filtrar al hacer clic en barras o sectores y exportar el gráfico como **SVG** validado. Si una categoría se llama «Otros», se puede filtrar como cualquier otra. El sector agrupado se identifica por separado y queda fuera del filtro por clic. La exportación acepta los elementos y atributos estáticos que genera Folio y conserva las etiquetas de texto, incluidas las que contienen signos de igualdad.
 
 ## Motor SQL integrado y CLI `folio-cli` (2.0.0)
 
@@ -133,7 +135,15 @@ Desde **Analizar → Consola SQL…** puedes ejecutar consultas `SELECT` de solo
 
 - **Dialecto soportado**: `SELECT [DISTINCT]`, `FROM`, `INNER` / `LEFT` / `RIGHT` / `FULL [OUTER] JOIN ... ON` (hash join automático para igualdades y nested-loop acotado para condiciones generales), `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` (por alias, ordinal 1-based o expresión; `NULL` al final en `ASC`), `LIMIT` y `OFFSET`.
 - **Expresiones y funciones**: `AND`/`OR`/`NOT`, `=`, `!=`/`<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] NULL`, `[NOT] LIKE`/`ILIKE` (iterativo `O(n·m)` sin backtracking exponencial), `[NOT] IN`, `[NOT] BETWEEN`, `||`, aritmética con coma decimal española, `CASE WHEN`, agregados (`COUNT(*)`, `COUNT(col)`, `COUNT(DISTINCT col)`, `SUM`, `AVG`, `MIN`, `MAX`) y funciones escalares (`LOWER`, `UPPER`, `TRIM`, `LEN`/`LENGTH`, `COALESCE`, `IF`, `ROUND`, `ABS`, `FLOOR`, `CEIL`, `CONCAT`, `SUBSTR`/`SUBSTRING` Unicode, `REPLACE`, `YEAR`, `MONTH`, `DAY`).
+- Folio valida los nombres de las funciones SQL y el número de argumentos antes de evaluar las filas, incluso si el filtro deja el resultado vacío.
+- **Comparaciones mixtas**. Al comparar con un número, Folio convierte el texto numérico y ordena el resto del texto después de los números. Así, `'abc' != 10` y `'abc' > 10` son verdaderos. Una celda vacía se interpreta como `NULL` y se comprueba con `IS NULL`. Si la lista de `NOT IN` contiene `NULL`, una fila sin coincidencias da un resultado desconocido y queda fuera de `WHERE`.
 - **Seguridad y límites**: rechaza sentencias de escritura/DDL (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `CREATE`, etc.), múltiples sentencias, columnas ambiguas en `JOIN`, profundidad > 64 y enlaces simbólicos en exportación. La interfaz muestra hasta 5.000 filas con aviso explícito; la exportación **CSV / TSV / JSON / JSON Lines** guarda el 100% de las filas de forma atómica.
+
+### Destinos de exportación
+
+En `convert`, `recipe` y la ejecución por lotes, la salida CSV usa coma y la salida TSV usa tabulador, incluso cuando el archivo de entrada tiene otro separador. Para conservar el separador original, usa **Guardar como → CSV** en la aplicación. En `split --column`, se busca primero el nombre exacto y después se comparan las letras sin distinguir mayúsculas y minúsculas, incluidas las acentuadas. Si hay varias coincidencias, indica el nombre exacto.
+
+Puedes indicar un nombre relativo como `salida.csv`. Folio comprueba el archivo de destino y las carpetas de la ruta. Rechaza enlaces simbólicos en la ruta y protege los archivos de entrada incluso si el destino es un enlace físico al mismo archivo. En macOS admite los alias del sistema `/tmp`, `/var` y `/etc` cuando apuntan a sus ubicaciones habituales en `/private`. En lotes y divisiones distingue los nombres que colisionarían por mayúsculas o por la representación Unicode de los acentos mediante sufijos numéricos.
 
 ### Uso de `folio-cli`
 
@@ -273,6 +283,7 @@ El comando de escritorio inicia Vite y la ventana Tauri. La aplicación usa los 
 
 ```sh
 npm run build
+cargo test --locked --manifest-path src-tauri/Cargo.toml
 cargo test --locked --release --manifest-path src-tauri/Cargo.toml
 cargo clippy --locked --release --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings
 npx playwright install chromium

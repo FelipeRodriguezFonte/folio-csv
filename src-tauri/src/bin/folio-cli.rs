@@ -49,10 +49,10 @@ SUBCOMANDOS:
       Ejecuta la auditoría de calidad de datos.
 
   recipe <receta.json> <archivo> -o <salida> [--format csv|tsv|json|jsonl|xlsx] [--bom]
-      Aplica una receta portable y guarda el resultado.
+      Aplica una receta portable y guarda el resultado. CSV usa coma y TSV usa tabulador.
 
   convert <entrada> -o <salida> [--format csv|tsv|json|jsonl|xlsx] [--bom] [--sheet <hoja>]
-      Convierte desde CSV, TSV, JSON, JSONL, Excel o Parquet a CSV, TSV, JSON, JSONL o Excel.
+      Convierte desde CSV, TSV, JSON, JSONL, Excel o Parquet a CSV (coma), TSV (tabulador), JSON, JSONL o Excel.
 
   split <archivo> -d <carpeta> (--rows <N> | --parts <N> | --column <col>) [--prefix <p>] [--format csv|tsv] [--overwrite]
       Divide un archivo en múltiples archivos."
@@ -112,38 +112,10 @@ fn open_ready(path: &Path, sheet: Option<String>) -> Result<Arc<Document>> {
 
 fn validate_cli_dest(dest: &Path, inputs: &[PathBuf]) -> Result<()> {
     let clean = strip_trailing_seps(dest);
-    if clean.file_name().is_none() {
-        return Err("Ruta de destino no válida.".into());
-    }
-    let parent = match clean.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    if parent
-        .symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_symlink())
-    {
-        return Err("La carpeta de destino no puede ser un enlace simbólico.".into());
-    }
-    if !parent.is_dir() {
-        return Err(format!(
-            "La carpeta de destino no existe: '{}'.",
-            parent.display()
-        ));
-    }
-    if let Ok(meta) = clean.symlink_metadata() {
-        if meta.file_type().is_symlink() {
-            return Err("El destino no puede ser un enlace simbólico.".into());
-        }
-        if meta.is_dir() {
-            return Err("El destino no puede ser una carpeta existente.".into());
-        }
-    }
-    if let Ok(canon_dest) = clean.canonicalize() {
-        for inp in inputs {
-            if inp.canonicalize().ok().as_ref() == Some(&canon_dest) {
-                return Err("El destino no puede sobrescribir un archivo de entrada.".into());
-            }
+    folio_csv::engine::output_parent(&clean)?;
+    for input in inputs {
+        if same_file::is_same_file(&clean, input).unwrap_or(false) {
+            return Err("El destino no puede sobrescribir un archivo de entrada.".into());
         }
     }
     Ok(())
@@ -471,7 +443,7 @@ fn cmd_recipe(args: &[String]) -> std::result::Result<(), ExitErr> {
     let recipe = load_recipe(&positional[0])?;
     let doc = open_ready(&positional[1], None)?;
     let res = doc.run_recipe(recipe)?;
-    doc.save_with(
+    doc.convert_with(
         &out,
         SaveOptions {
             filtered: false,
@@ -538,7 +510,7 @@ fn cmd_convert(args: &[String]) -> std::result::Result<(), ExitErr> {
     )?;
     validate_cli_dest(&out, std::slice::from_ref(&input))?;
     let doc = open_ready(&input, sheet)?;
-    let rows = doc.save_with(
+    let rows = doc.convert_with(
         &out,
         SaveOptions {
             filtered: false,
@@ -621,20 +593,7 @@ fn cmd_split(args: &[String]) -> std::result::Result<(), ExitErr> {
     }
     let fmt = resolve_format(None, format.as_deref(), &["csv", "tsv"], "csv")?;
     let dir_clean = strip_trailing_seps(&dir_raw);
-    if dir_clean
-        .symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_symlink())
-    {
-        return Err(ExitErr::Runtime(
-            "La carpeta de destino no puede ser un enlace simbólico.".into(),
-        ));
-    }
-    if !dir_clean.is_dir() {
-        return Err(ExitErr::Runtime(format!(
-            "La carpeta de destino no existe: '{}'.",
-            dir_clean.display()
-        )));
-    }
+    folio_csv::engine::validate_output_dir(&dir_clean)?;
     let doc = open_ready(&input, None)?;
     let (mode, col_idx) = if rows.is_some() {
         ("by_rows".to_owned(), None)
@@ -642,11 +601,8 @@ fn cmd_split(args: &[String]) -> std::result::Result<(), ExitErr> {
         ("by_parts".to_owned(), None)
     } else {
         let target = column_name.unwrap();
-        let cols = doc.info().columns;
-        let idx = cols
-            .iter()
-            .position(|c| c.name.eq_ignore_ascii_case(&target))
-            .ok_or_else(|| ExitErr::Runtime(format!("Columna no encontrada: '{target}'.")))?;
+        let names: Vec<_> = doc.info().columns.into_iter().map(|c| c.name).collect();
+        let idx = folio_csv::engine::resolve_col(&names, &target)?;
         ("by_column".to_owned(), Some(idx))
     };
     let req = SplitRequest {

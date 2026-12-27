@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { ArrowDown, ArrowUp, Plus, Trash2, Workflow } from 'lucide-react'
 import { Dialog } from './controls'
 import {
+  integerInRange,
   type BatchOptions,
   type BatchRunResult,
   type Doc,
@@ -75,6 +76,63 @@ function makeDefaultStep(kind: StepKind, firstCol: string, secondCol: string): R
     case 'remove_column':
       return { kind, column: firstCol }
   }
+}
+
+// Keep commas and whitespace while typing. A different step or recipe supplies
+// a different array, so it immediately replaces the local draft.
+function ColumnList({
+  columns,
+  placeholder,
+  onChange,
+}: {
+  columns: string[]
+  placeholder: string
+  onChange: (columns: string[]) => void
+}) {
+  const [draft, setDraft] = useState<{ columns: string[]; text: string }>()
+  return (
+    <input
+      placeholder={placeholder}
+      value={draft?.columns === columns ? draft.text : columns.join(', ')}
+      onChange={(e) => {
+        const text = e.target.value
+        const next = text
+          .split(',')
+          .map((name) => name.trim())
+          .filter(Boolean)
+        setDraft({ columns: next, text })
+        onChange(next)
+      }}
+    />
+  )
+}
+
+function SplitLimit({
+  index,
+  step,
+  update,
+}: {
+  index: number
+  step: Extract<RecipeStep, { kind: 'split_column' }>
+  update: (step: RecipeStep) => void
+}) {
+  const [draft, setDraft] = useState<{ step: RecipeStep; text: string }>()
+  return (
+    <input
+      type="number"
+      min={2}
+      max={20}
+      aria-label={'Máximo de partes paso ' + (index + 1)}
+      value={draft?.step === step ? draft.text : step.maxParts}
+      onChange={(e) => {
+        const text = e.target.value
+        const next = { ...step, maxParts: integerInRange(text, 2, 20) }
+        setDraft({ step: next, text })
+        update(next)
+      }}
+      onBlur={() => setDraft(undefined)}
+    />
+  )
 }
 
 export function RecipeDialog({
@@ -494,20 +552,10 @@ export function RecipeDialog({
                       </>
                     )}
                     {step.kind === 'deduplicate' && (
-                      <input
+                      <ColumnList
                         placeholder="Columnas clave separadas por coma"
-                        defaultValue={step.columns.join(', ')}
-                        key={`dedup-${idx}-${step.columns.length === 0 ? 'empty' : 'set'}`}
-                        onChange={(e) => {
-                          const raw = e.target.value
-                          updateStep(idx, {
-                            ...step,
-                            columns: raw
-                              .split(',')
-                              .map((s) => s.trim())
-                              .filter(Boolean),
-                          })
-                        }}
+                        columns={step.columns}
+                        onChange={(columns) => updateStep(idx, { ...step, columns })}
                       />
                     )}
                     {step.kind === 'formula' && (
@@ -547,32 +595,15 @@ export function RecipeDialog({
                           value={step.delimiter}
                           onChange={(e) => updateStep(idx, { ...step, delimiter: e.target.value })}
                         />
-                        <input
-                          type="number"
-                          min={2}
-                          max={20}
-                          value={step.maxParts}
-                          onChange={(e) =>
-                            updateStep(idx, { ...step, maxParts: Number(e.target.value) || 2 })
-                          }
-                        />
+                        <SplitLimit index={idx} step={step} update={(next) => updateStep(idx, next)} />
                       </>
                     )}
                     {step.kind === 'merge_columns' && (
                       <>
-                        <input
+                        <ColumnList
                           placeholder="Columnas (separadas por coma)"
-                          defaultValue={step.columns.join(', ')}
-                          key={`merge-${idx}-${step.columns.length === 0 ? 'empty' : 'set'}`}
-                          onChange={(e) =>
-                            updateStep(idx, {
-                              ...step,
-                              columns: e.target.value
-                                .split(',')
-                                .map((s) => s.trim())
-                                .filter(Boolean),
-                            })
-                          }
+                          columns={step.columns}
+                          onChange={(columns) => updateStep(idx, { ...step, columns })}
                         />
                         <input
                           placeholder="Separador"
@@ -762,8 +793,8 @@ export function RecipeDialog({
                   value={batchFormat}
                   onChange={(e) => setBatchFormat(e.target.value as BatchOptions['format'])}
                 >
-                  <option value="csv">CSV</option>
-                  <option value="tsv">TSV</option>
+                  <option value="csv">CSV (coma)</option>
+                  <option value="tsv">TSV (tabulador)</option>
                   <option value="xlsx">Excel (.xlsx)</option>
                   <option value="json">JSON</option>
                   <option value="jsonl">JSON Lines</option>

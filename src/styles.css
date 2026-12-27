@@ -997,6 +997,7 @@ em {
   opacity: 1;
 }
 .resize {
+  touch-action: none;
   width: 7px;
   z-index: 2;
   position: absolute;

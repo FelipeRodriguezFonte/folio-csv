@@ -1670,3 +1670,140 @@ fn exact_group_filter_and_tsv_export_keep_case_tabs_and_newlines() {
         b"\xef\xbb\xbfnote\tkey\n\"a\tb\nc\"\tALFA\n"
     );
 }
+
+#[test]
+fn integrity_sorted_duplicates_remove_first_logical_row_and_restore_history() {
+    use folio_csv::engine::DuplicateRequest;
+    let (_f, d) = open(b"key,value\nA,1\nA,2\nB,3\n", Format::default());
+    d.query(
+        Query::default(),
+        Some(Sort {
+            column: 1,
+            desc: true,
+        }),
+    )
+    .unwrap();
+    let values = || {
+        d.page(0, 10, 0, 2)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.cells[1].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(values(), ["3", "2", "1"]);
+    d.duplicates(DuplicateRequest {
+        columns: vec![0],
+        filtered_only: true,
+        mode: "remove".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(values(), ["3", "2"]);
+    d.history(false).unwrap();
+    assert_eq!(values(), ["3", "2", "1"]);
+    d.history(true).unwrap();
+    assert_eq!(values(), ["3", "2"]);
+}
+
+#[test]
+fn integrity_batch_filter_across_inserted_spans_and_history() {
+    use folio_csv::engine::{Recipe, RecipeStep, Structure};
+    let (_f, d) = open(b"name,Total\nLuis,0\nAna,20\nMarta,21\n", Format::default());
+    let filter = |limit: &str| Recipe {
+        steps: vec![RecipeStep::FilterKeep {
+            column: "Total".into(),
+            op: "gt".into(),
+            value: limit.into(),
+            value2: String::new(),
+            case_sensitive: false,
+        }],
+        ..Default::default()
+    };
+    let names = || {
+        (0..d.status().total)
+            .map(|i| d.cell(i, 0).unwrap())
+            .collect::<Vec<_>>()
+    };
+    d.run_recipe(filter("0")).unwrap();
+    assert_eq!(names(), ["Ana", "Marta"]);
+    d.history(false).unwrap();
+    assert_eq!(names(), ["Luis", "Ana", "Marta"]);
+    d.history(true).unwrap();
+    d.structure(Structure::AddRow {
+        at: 1,
+        values: vec!["Extra".into(), "0".into()],
+    })
+    .unwrap();
+    d.run_recipe(filter("0")).unwrap();
+    assert_eq!(names(), ["Ana", "Marta"]);
+    d.history(false).unwrap();
+    assert_eq!(names(), ["Ana", "Extra", "Marta"]);
+    d.history(true).unwrap();
+    assert_eq!(names(), ["Ana", "Marta"]);
+    d.run_recipe(filter("30")).unwrap();
+    assert!(names().is_empty());
+    d.history(false).unwrap();
+    assert_eq!(names(), ["Ana", "Marta"]);
+    d.history(true).unwrap();
+    assert!(names().is_empty());
+}
+
+#[test]
+fn accuracy_group_overflow_never_returns_nonfinite_totals() {
+    let (_f, d) = open(b"key,n\nx,1e308\nx,1e308\n", Format::default());
+    let result = d
+        .group_by(folio_csv::engine::GroupRequest {
+            column: 0,
+            value_column: Some(1),
+            filtered_only: false,
+        })
+        .unwrap();
+    let group = &result.groups[0];
+    assert_eq!(group.numeric_count, 2);
+    assert_eq!(group.sum, None);
+    assert_eq!(group.avg, None);
+    assert_eq!(group.max, Some(1e308));
+}
+
+#[test]
+fn accuracy_capped_previews_count_only_reported_cells() {
+    use folio_csv::engine::{FormulaRequest, ReplaceRequest, TransformRequest};
+    let csv = "v\n".to_owned() + &"xx\n".repeat(200_001);
+    let (_f, d) = open(csv.as_bytes(), Format::default());
+    let replace = d
+        .replace_all(ReplaceRequest {
+            find: "x".into(),
+            replace: "y".into(),
+            dry_run: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(replace.capped);
+    assert_eq!(
+        (replace.rows, replace.cells, replace.matches),
+        (200_000, 200_000, 400_000)
+    );
+    let transform = d
+        .transform_column(TransformRequest {
+            op: "upper".into(),
+            dry_run: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(transform.capped);
+    assert_eq!((transform.rows, transform.cells), (200_000, 200_000));
+    let formula = d
+        .apply_formula(FormulaRequest {
+            expression: "1".into(),
+            new_column_name: Some("n".into()),
+            dry_run: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(formula.capped);
+    assert_eq!(
+        (formula.affected_rows, formula.cells_changed),
+        (200_000, 200_000)
+    );
+    assert!(!d.status().undo);
+}

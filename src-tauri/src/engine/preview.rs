@@ -42,7 +42,7 @@ impl Document {
             if formats::is_excel(Some(p), &bytes, &format) {
                 return formats::preview_excel(p, &format);
             }
-            if formats::is_parquet(Some(p), &bytes, &format) {
+            if formats::is_parquet(Some(p), &bytes, &format)? {
                 return formats::preview_parquet(p);
             }
         }
@@ -55,7 +55,7 @@ impl Document {
             bytes.truncate(SAMPLE_BYTES);
             (false, bytes, more, path.clone())
         };
-        let encoding = Encoding::detect(&bytes, format.encoding.as_deref())?;
+        let encoding = Encoding::detect(&bytes, format.encoding.as_deref(), more)?;
         let decoded;
         let bytes = if encoding.is_utf16() {
             decoded = delimited::decode_utf16_sample(&bytes, encoding, more);
@@ -75,6 +75,7 @@ impl Document {
         let mut preview = Preview {
             format: Format {
                 compressed,
+                kind: format.kind.clone(),
                 ..delimiter.format(encoding, format.no_header)
             },
             columns: vec![],

@@ -456,6 +456,7 @@ fn main() {
                 .extend(urls.iter().filter_map(|u| u.to_file_path().ok()).filter(|p| p.is_file()));
             let _ = app.emit("open-files", ());
         }
+        RunEvent::Exit => ws.shutdown(),
         RunEvent::ExitRequested {
             code: None, api, ..
         } if ws.dirty() && app.get_webview_window("main").is_some() => {

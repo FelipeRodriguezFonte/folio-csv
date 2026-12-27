@@ -590,7 +590,7 @@ export function AuditDialog({
                       onChange={(e) => updateRule(idx, { param: e.target.value })}
                     />
                   )}
-                  {(r.kind === 'unique' || r.kind === 'allowed_values') && (
+                  {(r.kind === 'unique' || r.kind === 'allowed_values' || r.kind === 'regex') && (
                     <label className="check" title="Distinguir mayúsculas">
                       <input
                         type="checkbox"
@@ -619,7 +619,10 @@ export function AuditDialog({
                 type="button"
                 className="link"
                 disabled={!!busy}
-                onClick={() => setRules([...rules, defaultRule(0)])}
+                onClick={() => {
+                  setRules([...rules, defaultRule(0)])
+                  setValidation(null)
+                }}
               >
                 <Plus />
                 Añadir regla

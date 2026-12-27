@@ -318,3 +318,162 @@ fn recipe_json_validation_and_batch_execution_safety() {
         })
         .is_err());
 }
+
+#[test]
+fn accuracy_split_validation_uses_actual_parts_and_prior_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::default();
+    let id = open_doc(&ws, dir.path(), "parts.csv", "raw,key\na:b,1\nc:d,2\n");
+    let split = RecipeStep::SplitColumn {
+        column: "raw".into(),
+        delimiter: ":".into(),
+        regex: false,
+        max_parts: 4,
+        prefix: "p".into(),
+        trim_parts: false,
+        keep_original: false,
+    };
+    let transform = RecipeStep::TransformColumn {
+        column: "p_3".into(),
+        op: "upper".into(),
+    };
+    let validate = |steps| {
+        ws.dispatch(Action::ValidateRecipe {
+            id,
+            recipe: Recipe {
+                steps,
+                ..Default::default()
+            },
+        })
+    };
+    assert!(validate(vec![split.clone(), transform.clone()]).is_err());
+    let add = RecipeStep::AddColumn {
+        name: "p_3".into(),
+        initial: "ok".into(),
+    };
+    let valid = validate(vec![split.clone(), add]).unwrap();
+    assert_eq!(
+        valid["finalColumns"],
+        serde_json::json!(["p_1", "p_2", "key", "p_3"])
+    );
+    let steps = vec![
+        RecipeStep::Replace {
+            column: Some("raw".into()),
+            find: "b".into(),
+            replace: "b:more".into(),
+            regex: false,
+            case_sensitive: true,
+        },
+        split,
+        transform,
+        RecipeStep::SplitColumn {
+            column: "p_3".into(),
+            delimiter: "[OR]".into(),
+            regex: true,
+            max_parts: 5,
+            prefix: "q".into(),
+            trim_parts: false,
+            keep_original: true,
+        },
+    ];
+    let predicted = validate(steps.clone()).unwrap();
+    assert_eq!(cell(&ws, id, 0, 0), "a:b");
+    assert_eq!(
+        ws.dispatch(Action::Info { id }).unwrap()["status"]["undo"],
+        false
+    );
+    let actual = ws
+        .dispatch(Action::RunRecipe {
+            id,
+            recipe: Recipe {
+                steps,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    assert_eq!(predicted["finalColumns"], actual["finalColumns"]);
+    assert_eq!(cell(&ws, id, 0, 2), "MORE");
+    assert_eq!(cell(&ws, id, 0, 5), "E");
+    ws.dispatch(Action::History { id, redo: false }).unwrap();
+    assert_eq!(cell(&ws, id, 0, 0), "a:b");
+}
+
+#[test]
+fn accuracy_split_preserves_case_folded_name_reservations() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::default();
+    let id = open_doc(&ws, dir.path(), "headers.csv", "P_1,p_1\na:b,keep\n");
+    let recipe = Recipe {
+        steps: vec![RecipeStep::SplitColumn {
+            column: "P_1".into(),
+            delimiter: ":".into(),
+            regex: false,
+            max_parts: 2,
+            prefix: "p".into(),
+            trim_parts: false,
+            keep_original: false,
+        }],
+        ..Default::default()
+    };
+    let predicted = ws
+        .dispatch(Action::ValidateRecipe {
+            id,
+            recipe: recipe.clone(),
+        })
+        .unwrap();
+    let actual = ws.dispatch(Action::RunRecipe { id, recipe }).unwrap();
+    assert_eq!(
+        actual["finalColumns"],
+        serde_json::json!(["p_1_2", "p_2", "p_1"])
+    );
+    assert_eq!(predicted["finalColumns"], actual["finalColumns"]);
+    assert_eq!(cell(&ws, id, 0, 2), "keep");
+}
+
+#[test]
+fn robust_batch_reserves_suffix_and_disambiguates_normalized_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::default();
+    let mut inputs = Vec::new();
+    let long = "x".repeat(64);
+    for (i, stem) in [long.as_str(), "café", "cafe\u{301}", "ος", "οσ"]
+        .iter()
+        .enumerate()
+    {
+        let sub = dir.path().join(i.to_string());
+        std::fs::create_dir(&sub).unwrap();
+        let path = sub.join(format!("{stem}.csv"));
+        std::fs::write(&path, format!("id,v\n{i},sample\n")).unwrap();
+        inputs.push(path);
+    }
+    let report = ws
+        .run_recipe_batch(
+            &inputs,
+            dir.path(),
+            &Recipe {
+                steps: vec![RecipeStep::TransformColumn {
+                    column: "v".into(),
+                    op: "upper".into(),
+                }],
+                ..Default::default()
+            },
+            &BatchOptions {
+                suffix: "_ok".into(),
+                overwrite: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(report.succeeded, 5);
+    for (i, file) in report.files.iter().enumerate() {
+        let name = file.output_name.as_deref().unwrap();
+        assert!(name.ends_with(if i == 2 || i == 4 {
+            "_ok_2.csv"
+        } else {
+            "_ok.csv"
+        }));
+        assert!(std::fs::read_to_string(dir.path().join(name))
+            .unwrap()
+            .contains(&format!("{i},SAMPLE")));
+    }
+}

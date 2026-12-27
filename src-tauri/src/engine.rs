@@ -3,6 +3,8 @@ mod analytics;
 mod audit;
 mod combine;
 mod delimited;
+mod destination;
+pub use destination::{output_parent, validate_output_dir};
 mod diff;
 mod formats;
 mod formula;
@@ -44,7 +46,7 @@ pub use pivot::{
     PivotRequest, PivotResult, PivotRow,
 };
 pub use recipe::{
-    load_recipe, run_recipe_batch, save_recipe, BatchFileReport, BatchOptions, BatchRunResult,
+    load_recipe, resolve_col, run_recipe_batch, save_recipe, BatchFileReport, BatchOptions, BatchRunResult,
     Recipe, RecipeRunResult, RecipeStep, StepReport, RECIPE_VERSION,
 };
 use query::Cache;
@@ -251,10 +253,12 @@ pub struct Document {
     compressed: bool,
     header: Option<ByteRecord>,
     columns: Vec<Column>,
-    index: RwLock<Index>,
+    index: Arc<RwLock<Index>>,
     history: Mutex<History>,
     view: RwLock<View>,
     generation: AtomicU64,
+    cancel_epoch: Arc<AtomicU64>,
+    validation_epoch: Option<u64>,
     work: AtomicU64,
     closed: AtomicBool,
 }
@@ -432,6 +436,14 @@ fn kind(s: &str) -> &'static str {
 
 impl Document {
     pub fn open(path: Option<PathBuf>, format: Format) -> Result<Arc<Self>> {
+        Self::open_cancellable(path, format, || false)
+    }
+
+    pub(crate) fn open_cancellable(
+        path: Option<PathBuf>,
+        format: Format,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Arc<Self>> {
         let sample = path.is_none().then(demo);
         let meta = path
             .as_ref()
@@ -467,7 +479,7 @@ impl Document {
                     Some(chosen_sheet),
                     false,
                 )
-            } else if formats::is_parquet(path.as_deref(), &bytes, &format) {
+            } else if formats::is_parquet(path.as_deref(), &bytes, &format)? {
                 let p = path
                     .as_deref()
                     .ok_or("Selecciona un archivo Parquet válido.")?;
@@ -488,7 +500,7 @@ impl Document {
             } else {
                 let (gz_tmp, logical_size, logical_bytes, logical_path, compressed) =
                     if formats::is_gzip(&bytes) {
-                        let (tmp, gz_size) = formats::decompress_gzip(file)?;
+                        let (tmp, gz_size) = formats::decompress_gzip(file, formats::GZIP_MAX_BYTES, &cancelled)?;
                         let mut head = vec![0; gz_size.min(SAMPLE_BYTES as u64) as usize];
                         let mut reopened = tmp.reopen().map_err(err)?;
                         reopened.read_exact(&mut head).map_err(err)?;
@@ -502,13 +514,14 @@ impl Document {
                     } else {
                         (None, source_size, bytes, path.clone(), false)
                     };
-                let encoding = Encoding::detect(&logical_bytes, format.encoding.as_deref())?;
+                let more = logical_size > logical_bytes.len() as u64;
+                let encoding = Encoding::detect(&logical_bytes, format.encoding.as_deref(), more)?;
                 let decoded_probe;
                 let probe_bytes = if encoding.is_utf16() {
                     decoded_probe = delimited::decode_utf16_sample(
                         &logical_bytes,
                         encoding,
-                        logical_size > logical_bytes.len() as u64,
+                        more,
                     );
                     decoded_probe.as_slice()
                 } else {
@@ -564,7 +577,7 @@ impl Document {
                         format.no_header,
                         None,
                         false,
-                        None,
+                        format.kind.clone(),
                         None,
                         compressed,
                     )
@@ -579,13 +592,16 @@ impl Document {
                         format.no_header,
                         None,
                         false,
-                        None,
+                        format.kind.clone(),
                         None,
                         compressed,
                     )
                 }
             };
         let file = source(&path, &sample, &backing)?;
+        if cancelled() {
+            return Err("Apertura cancelada.".into());
+        }
         let mut csv = Reader::new(file, &delimiter, 32 * 1024);
         let mut first = ByteRecord::new();
         let header = if !no_header && csv.read_byte_record(&mut first).map_err(err)? {
@@ -669,10 +685,12 @@ impl Document {
             compressed,
             header,
             columns,
-            index: RwLock::new(ix),
+            index: Arc::new(RwLock::new(ix)),
             history: Mutex::default(),
             view: RwLock::default(),
             generation: AtomicU64::default(),
+            cancel_epoch: Arc::default(),
+            validation_epoch: None,
             work: AtomicU64::default(),
             closed: AtomicBool::default(),
         });
@@ -808,19 +826,10 @@ impl Document {
                     sheet: None,
                     compressed: self.compressed,
                 }
-            } else if let Some(kind) = &self.source_kind {
-                Format {
-                    separator: Some(",".into()),
-                    collapse_spaces: false,
-                    encoding: Some(self.encoding.label().into()),
-                    no_header: self.header.is_none(),
-                    kind: Some(kind.clone()),
-                    flatten: None,
-                    sheet: self.sheet.clone(),
-                    compressed: self.compressed,
-                }
             } else {
                 Format {
+                    kind: self.source_kind.clone(),
+                    sheet: self.sheet.clone(),
                     compressed: self.compressed,
                     ..self.delimiter.format(self.encoding, self.header.is_none())
                 }
@@ -862,6 +871,7 @@ impl Document {
         self.cancel();
     }
     pub fn cancel(&self) {
+        self.cancel_epoch.fetch_add(1, Relaxed);
         self.generation.fetch_add(1, Relaxed);
     }
     fn record(
@@ -1063,6 +1073,7 @@ impl Document {
     }
     pub fn edit_row(&self, id: u64, values: Vec<(usize, String)>) -> Result<Status> {
         let mut h = self.history.lock().unwrap();
+        self.ready(&h)?;
         let fields: BTreeMap<_, _> = values.into_iter().collect();
         if let Some(&last) = fields.keys().last() {
             let row = self.raw(&h, id, last)?;
@@ -1095,6 +1106,7 @@ impl Document {
     }
     pub fn history(&self, redo: bool) -> Result<Status> {
         let mut h = self.history.lock().unwrap();
+        self.ready(&h)?;
         if let Some(change) = if redo { h.redo.last() } else { h.undo.last() }.cloned() {
             self.apply_change(&mut h, &change, redo)?;
             if redo {
@@ -1172,7 +1184,10 @@ impl Document {
         self.generation.fetch_add(1, Relaxed) + 1
     }
     fn active(&self, token: u64) -> Result<()> {
-        if self.generation.load(Relaxed) != token || self.closed.load(Relaxed) {
+        if self.generation.load(Relaxed) != token
+            || self.closed.load(Relaxed)
+            || self.validation_epoch.is_some_and(|epoch| self.cancel_epoch.load(Relaxed) != epoch)
+        {
             Err("Operación cancelada.".into())
         } else {
             Ok(())
@@ -1225,10 +1240,17 @@ impl Document {
     }
 
     pub fn save_with(&self, path: &Path, options: SaveOptions) -> Result<u64> {
+        self.write_output(path, options, false)
+    }
+
+    /// CLI and batch conversions use a comma for CSV, regardless of the source.
+    pub fn convert_with(&self, path: &Path, options: SaveOptions) -> Result<u64> {
+        self.write_output(path, options, true)
+    }
+
+    fn write_output(&self, path: &Path, options: SaveOptions, convert: bool) -> Result<u64> {
         if let Some(source) = &self.path {
-            if path
-                .canonicalize()
-                .is_ok_and(|p| source.canonicalize().ok() == Some(p))
+            if same_file::is_same_file(path, source).unwrap_or(false)
             {
                 return Err("Elige otro nombre para conservar el original.".into());
             }
@@ -1263,11 +1285,8 @@ impl Document {
         }
         let count = ids.as_ref().map_or(total, |m| m.len() as u64);
         let mut r = self.new_reader()?;
-        let mut tmp = tempfile::NamedTempFile::new_in(match path.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        })
-        .map_err(err)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(output_parent(path)?)
+            .map_err(err)?;
         {
             if export_format == "xlsx" {
                 let all_headers: Vec<String> = if layout.live() {
@@ -1348,8 +1367,11 @@ impl Document {
                     tmp.as_file_mut().write_all(b"\xef\xbb\xbf").map_err(err)?;
                 }
                 let tab = Delimiter::from_raw("\t".into(), vec![b'\t'], false);
+                let comma = Delimiter::from_raw(",".into(), vec![b','], false);
                 let delimiter = if export_format == "tsv" {
                     &tab
+                } else if convert {
+                    &comma
                 } else {
                     &self.delimiter
                 };
@@ -1541,5 +1563,33 @@ impl Run {
             });
         }
         Ok(Some(Key { id, parts }))
+    }
+}
+
+#[cfg(test)]
+mod robustness_tests {
+    use super::*;
+
+    #[test]
+    fn robust_edits_and_history_require_a_complete_valid_index() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "id,value\n1,a\n").unwrap();
+        let d = Document::open(Some(file.path().into()), Format::default()).unwrap();
+        assert!(d.status().ready);
+        d.edit(0, 1, "b".into()).unwrap();
+        for (ready, error) in [(false, None), (true, Some("index error".to_string()))] {
+            {
+                let mut ix = d.index.write().unwrap();
+                ix.ready = ready;
+                ix.error = error;
+            }
+            assert!(d.edit(0, 0, "2".into()).is_err());
+            assert!(d.edit_row(0, vec![(1, "c".into())]).is_err());
+            assert!(d.history(false).is_err());
+            assert_eq!(d.cell(0, 1).unwrap(), "b");
+        }
+        d.index.write().unwrap().error = None;
+        d.history(false).unwrap();
+        assert_eq!(d.cell(0, 1).unwrap(), "a");
     }
 }

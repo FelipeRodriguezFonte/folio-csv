@@ -304,14 +304,17 @@ impl Document {
         let mut groups: Vec<GroupRow> = merged
             .entries
             .into_iter()
-            .map(|(value, acc)| GroupRow {
-                value,
-                count: acc.count,
-                numeric_count: acc.numeric_count,
-                sum: (acc.numeric_count > 0).then_some(acc.sum),
-                avg: (acc.numeric_count > 0).then_some(acc.sum / acc.numeric_count as f64),
-                min: acc.min,
-                max: acc.max,
+            .map(|(value, acc)| {
+                let sum = (acc.numeric_count > 0 && acc.sum.is_finite()).then_some(acc.sum);
+                GroupRow {
+                    value,
+                    count: acc.count,
+                    numeric_count: acc.numeric_count,
+                    sum,
+                    avg: sum.map(|n| n / acc.numeric_count as f64),
+                    min: acc.min,
+                    max: acc.max,
+                }
             })
             .collect();
         groups.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.value.cmp(&b.value)));
@@ -557,12 +560,12 @@ impl Document {
             if next_val == current {
                 continue;
             }
-            cells += 1;
-            touched_rows.insert(id);
-            if cells > REPLACE_CELL_CAP as u64 {
+            if cells >= REPLACE_CELL_CAP as u64 {
                 capped = true;
                 break;
             }
+            cells += 1;
+            touched_rows.insert(id);
             if !req.dry_run {
                 let source = layout.source(id);
                 let before = edits.get(&source).and_then(|m| m.get(&key)).cloned();

@@ -44,6 +44,7 @@ pub enum Action {
     Close {
         id: u32,
     },
+    CancelOpening,
     Cancel {
         id: u32,
     },
@@ -217,6 +218,8 @@ pub struct Workspace {
     report: Mutex<Option<Report>>,
     docs: Mutex<HashMap<u32, Arc<Document>>>,
     next: AtomicU32,
+    opening_epoch: AtomicU32,
+    register: Mutex<()>,
     pub pending: Mutex<Vec<PathBuf>>,
 }
 impl Workspace {
@@ -236,6 +239,7 @@ impl Workspace {
             .any(|d| d.status().changes > 0)
     }
     pub fn shutdown(&self) {
+        self.opening_epoch.fetch_add(1, Relaxed);
         let docs: Vec<Arc<Document>> = self.docs.lock().unwrap().drain().map(|(_, d)| d).collect();
         for d in docs {
             d.close();
@@ -244,28 +248,8 @@ impl Workspace {
     }
     fn validate_destination(&self, path: &Path) -> Result<()> {
         let clean: PathBuf = path.components().collect();
-        if clean.file_name().is_none() {
-            return Err("Ruta de destino no válida.".into());
-        }
-        let parent = match clean.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        };
-        if parent
-            .symlink_metadata()
-            .is_ok_and(|m| m.file_type().is_symlink())
-        {
-            return Err("La carpeta de destino no puede ser un enlace simbólico.".into());
-        }
-        if let Ok(meta) = clean.symlink_metadata() {
-            if meta.file_type().is_symlink() {
-                return Err("El destino no puede ser un enlace simbólico.".into());
-            }
-            if meta.is_dir() {
-                return Err("El destino no puede ser una carpeta existente.".into());
-            }
-        }
-        // Snapshot open paths OUTSIDE the docs mutex so slow network canonicalize() can't block the workspace.
+        crate::engine::output_parent(&clean)?;
+        // Compare file identities outside the docs mutex, including hard links.
         let open_paths: Vec<PathBuf> = self
             .docs
             .lock()
@@ -273,27 +257,9 @@ impl Workspace {
             .values()
             .filter_map(|d| d.path().map(Path::to_path_buf))
             .collect();
-        let canon_dest = clean.canonicalize().ok();
-        #[cfg(unix)]
-        let dest_id = std::fs::metadata(&clean).ok().map(|m| {
-            use std::os::unix::fs::MetadataExt;
-            (m.dev(), m.ino())
-        });
         for src in open_paths {
-            if let Some(ref cd) = canon_dest {
-                if src.canonicalize().ok().as_ref() == Some(cd) {
-                    return Err("Selecciona un destino distinto de los archivos abiertos.".into());
-                }
-            }
-            #[cfg(unix)]
-            if let Some(did) = dest_id {
-                if std::fs::metadata(&src).ok().map(|m| {
-                    use std::os::unix::fs::MetadataExt;
-                    (m.dev(), m.ino())
-                }) == Some(did)
-                {
-                    return Err("Selecciona un destino distinto de los archivos abiertos.".into());
-                }
+            if same_file::is_same_file(&clean, src).unwrap_or(false) {
+                return Err("Selecciona un destino distinto de los archivos abiertos.".into());
             }
         }
         Ok(())
@@ -476,42 +442,52 @@ impl Workspace {
                 format,
                 replace,
             } => {
-                let canon_new = path.as_ref().and_then(|p| p.canonicalize().ok());
+                let epoch = self.opening_epoch.load(Relaxed);
+                let cancelled = || self.opening_epoch.load(Relaxed) != epoch;
+                let canon = path.as_deref().and_then(|p| p.canonicalize().ok());
+                let existing = || {
+                    let target = canon.as_ref()?;
+                    let open: Vec<_> = self.docs.lock().unwrap().iter()
+                        .map(|(&id, d)| (id, d.clone())).collect();
+                    open.into_iter().find(|(_, d)| {
+                        d.path().and_then(|p| p.canonicalize().ok()).as_ref() == Some(target)
+                    })
+                };
                 if replace.is_none() {
-                    if let Some(ref canon) = canon_new {
-                        let open: Vec<(u32, Arc<Document>)> = self
-                            .docs
-                            .lock()
-                            .unwrap()
-                            .iter()
-                            .map(|(&id, d)| (id, d.clone()))
-                            .collect();
-                        if let Some((id, d)) = open.into_iter().find(|(_, d)| {
-                            d.path().and_then(|s| s.canonicalize().ok()).as_ref() == Some(canon)
-                        }) {
-                            return Ok(json!({"id": id, "info": d.info()}));
-                        }
+                    if let Some((id, doc)) = existing() {
+                        return Ok(json!({"id": id, "info": doc.info()}));
                     }
                 }
-                let d = Document::open(path, format)?;
-                let id = self.next.fetch_add(1, Relaxed) + 1;
+                let d = Document::open_cancellable(path, format, cancelled)?;
                 let info = d.info();
-                let mut guard = self.docs.lock().unwrap();
+                // Serialize only the second duplicate check and registration.
+                // Filesystem calls and document locks never hold the docs map.
+                let _registration = self.register.lock().unwrap();
                 if replace.is_none() {
-                    if let Some(ref canon) = canon_new {
-                        if let Some((&existing_id, existing_doc)) = guard.iter().find(|(_, ed)| {
-                            ed.path().and_then(|s| s.canonicalize().ok()).as_ref() == Some(canon)
-                        }) {
-                            let existing_info = existing_doc.info();
-                            drop(guard);
-                            d.close();
-                            return Ok(json!({"id": existing_id, "info": existing_info}));
-                        }
+                    if let Some((id, doc)) = existing() {
+                        d.close();
+                        return Ok(json!({"id": id, "info": doc.info()}));
                     }
                 }
-                guard.insert(id, d);
-                drop(guard);
+                let mut docs = self.docs.lock().unwrap();
+                if cancelled() {
+                    drop(docs);
+                    d.close();
+                    return Err("Apertura cancelada.".into());
+                }
+                let id = self.next.fetch_add(1, Relaxed) + 1;
+                let old = replace.and_then(|prev| docs.remove(&prev));
+                docs.insert(id, d);
+                drop(docs);
+                if let (Some(prev), Some(old)) = (replace, old) {
+                    old.close();
+                    self.report.lock().unwrap().take_if(|r| r.owner == prev || r.other == prev);
+                }
                 json!({"id":id,"info":info})
+            }
+            Action::CancelOpening => {
+                self.opening_epoch.fetch_add(1, Relaxed);
+                Value::Null
             }
             Action::Preview { path, format } => json!(Document::preview(path, format)?),
             Action::Info { id } => json!(self.get(id)?.info()),
@@ -684,5 +660,55 @@ impl Workspace {
                 json!(self.get(id)?.query_multi(query, list)?)
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+
+    #[test]
+    fn robust_reopen_and_clean_shutdown_release_documents_and_archives() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.csv.gz");
+        let mut compressed =
+            GzEncoder::new(std::fs::File::create(&source).unwrap(), Compression::fast());
+        compressed.write_all(b"id,v\n1,a\n").unwrap();
+        compressed.finish().unwrap();
+        let other = dir.path().join("other.csv");
+        std::fs::write(&other, "id,v\n1,b\n").unwrap();
+        let ws = Workspace::default();
+        let open = |path: &Path, replace| {
+            let result = ws
+                .dispatch(Action::Open {
+                    path: Some(path.into()),
+                    format: Format::default(),
+                    replace,
+                })
+                .unwrap();
+            result["id"].as_u64().unwrap() as u32
+        };
+        let first = open(&source, None);
+        let old = Arc::downgrade(&ws.get(first).unwrap());
+        let id = open(&source, Some(first));
+        assert!(old.upgrade().is_none());
+        let b = open(&other, None);
+        let current = Arc::downgrade(&ws.get(id).unwrap());
+        ws.dispatch(Action::DiffOffline {
+            id,
+            other: b,
+            options: DiffRequest::default(),
+        })
+        .unwrap();
+        let report = Arc::downgrade(&ws.report.lock().unwrap().as_ref().unwrap().data);
+        assert!(!ws.dirty());
+        ws.shutdown();
+        ws.shutdown();
+        assert!(current.upgrade().is_none());
+        assert!(report.upgrade().is_none());
+        assert!(ws.get(id).is_err());
+        assert!(source.exists());
     }
 }

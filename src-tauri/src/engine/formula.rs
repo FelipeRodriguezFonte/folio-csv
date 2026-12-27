@@ -57,18 +57,7 @@ fn format_number(n: f64) -> String {
     if !n.is_finite() {
         return String::new();
     }
-    let n = if n == 0.0 { 0.0 } else { n };
-    if n.fract() == 0.0 && n.abs() < 1e15 {
-        format!("{:.0}", n)
-    } else {
-        let s = format!("{:.10}", n);
-        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-        if trimmed == "-0" {
-            "0".into()
-        } else {
-            trimmed.to_owned()
-        }
-    }
+    if n == 0.0 { "0".into() } else { n.to_string() }
 }
 
 impl Value {
@@ -791,15 +780,34 @@ struct EvalCtx<'a> {
 }
 
 fn cmp_values(l: &Value, r: &Value) -> std::cmp::Ordering {
-    if let (Value::Number(a), Value::Number(b)) = (l, r) {
-        return a.total_cmp(b);
+    match (l, r) {
+        (Value::Number(a), Value::Number(b)) => {
+            return a.partial_cmp(b).unwrap_or_else(|| a.total_cmp(b));
+        }
+        (Value::Bool(b), Value::Text(t)) | (Value::Text(t), Value::Bool(b))
+            if t.trim().eq_ignore_ascii_case(if *b { "true" } else { "false" }) =>
+        {
+            return std::cmp::Ordering::Equal;
+        }
+        _ => {}
     }
     let lt = l.as_text();
     let rt = r.as_text();
-    if let (Some(a), Some(b)) = (parse_num_flex(&lt), parse_num_flex(&rt)) {
-        return a.total_cmp(&b);
+    // Compare normalized plain decimals without rounding either text operand
+    // through f64. Leading-zero IDs deliberately fall back to text comparison.
+    if let (Some(a), Some(b)) = (
+        filter::canonical_decimal(lt.trim()),
+        filter::canonical_decimal(rt.trim()),
+    ) {
+        let magnitude = |s: &str| s.find('.').unwrap_or(s.len());
+        let negative = a.starts_with('-');
+        if negative != b.starts_with('-') {
+            return negative.cmp(&b.starts_with('-')).reverse();
+        }
+        let ord = magnitude(&a).cmp(&magnitude(&b)).then_with(|| a.cmp(&b));
+        return if negative { ord.reverse() } else { ord };
     }
-    if let (Some(a), Some(b)) = (filter::parse_date(&lt), filter::parse_date(&rt)) {
+    if let (Some(a), Some(b)) = (filter::parse_date(lt.trim()), filter::parse_date(rt.trim())) {
         return a.cmp(&b);
     }
     lt.cmp(&rt)
@@ -1377,7 +1385,6 @@ impl Document {
         let mut sample_errors = Vec::new();
         let mut error_count = 0u64;
         let mut cells_changed = 0u64;
-        let mut affected_rows = 0u64;
         let mut capped = false;
         let mut computed: Vec<(u64, u64, Option<String>, String)> = Vec::new();
         let target_key = req.target_column.map(|c| layout.key(c));
@@ -1423,7 +1430,6 @@ impl Document {
             if creating {
                 if !out_val.is_empty() {
                     cells_changed += 1;
-                    affected_rows += 1;
                     if cells_changed > FORMULA_CELL_CAP as u64 {
                         capped = true;
                         if req.dry_run {
@@ -1438,7 +1444,6 @@ impl Document {
                 let current = text(&row, col);
                 if out_val != current {
                     cells_changed += 1;
-                    affected_rows += 1;
                     if cells_changed > FORMULA_CELL_CAP as u64 {
                         capped = true;
                         if req.dry_run {
@@ -1463,7 +1468,7 @@ impl Document {
         if req.dry_run {
             return Ok(FormulaResult {
                 columns_created: new_name.into_iter().collect(),
-                affected_rows,
+                affected_rows: cells_changed.min(FORMULA_CELL_CAP as u64),
                 cells_changed: cells_changed.min(FORMULA_CELL_CAP as u64),
                 error_count,
                 sample_errors,
@@ -1541,7 +1546,7 @@ impl Document {
         drop(h);
         Ok(FormulaResult {
             columns_created: cols_created,
-            affected_rows,
+            affected_rows: cells_changed,
             cells_changed,
             error_count,
             sample_errors,
@@ -1725,10 +1730,12 @@ impl Document {
         } else {
             prefix.trim()
         };
-        let mut reserved: HashSet<String> = names.iter().map(|n| n.to_lowercase()).collect();
-        if !keep_original {
-            reserved.remove(&names[column].to_lowercase());
-        }
+        let mut reserved: HashSet<String> = names
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| keep_original || *i != column)
+            .map(|(_, name)| name.to_lowercase())
+            .collect();
         let col_names: Vec<String> = (1..=num_new)
             .map(|i| unique_column_name(&mut reserved, &format!("{base_prefix}_{i}")))
             .collect();

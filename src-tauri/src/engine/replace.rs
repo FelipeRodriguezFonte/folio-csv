@@ -105,13 +105,13 @@ impl Document {
                 if replaced == current {
                     continue;
                 }
-                matches += count;
-                cells += 1;
-                touched_rows.insert(id);
-                if cells > REPLACE_CELL_CAP as u64 {
+                if cells >= REPLACE_CELL_CAP as u64 {
                     capped = true;
                     break;
                 }
+                matches += count;
+                cells += 1;
+                touched_rows.insert(id);
                 if !req.dry_run {
                     let key = layout.key(col);
                     let before = edits.get(&source).and_then(|m| m.get(&key)).cloned();

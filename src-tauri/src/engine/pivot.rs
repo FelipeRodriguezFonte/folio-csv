@@ -69,6 +69,14 @@ impl AggAcc {
     }
 }
 
+// Avoid allocating a key for every input row when groups repeat.
+fn group_entry<'a, T: Default>(map: &'a mut HashMap<String, T>, key: &str) -> &'a mut T {
+    if !map.contains_key(key) {
+        map.insert(key.to_owned(), T::default());
+    }
+    map.get_mut(key).unwrap()
+}
+
 fn unique_label(existing: &[String], base: &str) -> String {
     if !existing.iter().any(|k| k == base) {
         return base.to_owned();
@@ -243,54 +251,21 @@ pub fn pivot_table(doc: &Arc<Document>, req: &PivotRequest) -> Result<PivotResul
             row_totals.insert(rk.to_owned(), acc);
             true
         };
-        if !r_exists {
-            continue;
-        }
+        // The row cap limits stored matrix cells, never the input to totals.
         grand.observe(val);
-
         if let Some(cc) = req.col_column {
             let ck = text(&row, cc);
-            if let Some(c_acc) = col_totals.get_mut(ck) {
-                c_acc.observe(val);
-                if let Some(rm) = matrix.get_mut(rk) {
-                    if let Some(cell) = rm.get_mut(ck) {
-                        cell.observe(val);
-                    } else {
-                        let mut a = AggAcc::default();
-                        a.observe(val);
-                        rm.insert(ck.to_owned(), a);
-                    }
-                } else {
-                    let mut inner = HashMap::new();
-                    let mut a = AggAcc::default();
-                    a.observe(val);
-                    inner.insert(ck.to_owned(), a);
-                    matrix.insert(rk.to_owned(), inner);
-                }
-            } else if col_totals.len() >= PIVOT_COL_CAP {
+            if col_totals.len() >= PIVOT_COL_CAP && !col_totals.contains_key(ck) {
                 cols_capped = true;
                 capped_other_total.observe(val);
-                if let Some(ra) = capped_other_by_row.get_mut(rk) {
-                    ra.observe(val);
-                } else {
-                    let mut a = AggAcc::default();
-                    a.observe(val);
-                    capped_other_by_row.insert(rk.to_owned(), a);
+                if r_exists {
+                    group_entry(&mut capped_other_by_row, rk).observe(val);
                 }
             } else {
-                let mut ca = AggAcc::default();
-                ca.observe(val);
-                col_totals.insert(ck.to_owned(), ca);
-                if let Some(rm) = matrix.get_mut(rk) {
-                    let mut a = AggAcc::default();
-                    a.observe(val);
-                    rm.insert(ck.to_owned(), a);
-                } else {
-                    let mut inner = HashMap::new();
-                    let mut a = AggAcc::default();
-                    a.observe(val);
-                    inner.insert(ck.to_owned(), a);
-                    matrix.insert(rk.to_owned(), inner);
+                group_entry(&mut col_totals, ck).observe(val);
+                if r_exists {
+                    let cells = group_entry(&mut matrix, rk);
+                    group_entry(cells, ck).observe(val);
                 }
             }
         }
@@ -425,10 +400,7 @@ pub fn export_pivot(
         _ => return Err("Formato no válido. Elige CSV o TSV.".into()),
     };
     let result = pivot_table(doc, req)?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or("Ruta de destino no válida.")?;
+    let parent = output_parent(path)?;
     let mut tmp = NamedTempFile::new_in(parent).map_err(err)?;
     {
         let mut w = csv::WriterBuilder::new()
@@ -495,6 +467,7 @@ pub struct ChartRequest {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChartPoint {
+    pub grouped: bool,
     pub label: String,
     pub value: f64,
     pub count: u64,
@@ -566,7 +539,8 @@ pub fn chart_data(doc: &Arc<Document>, req: &ChartRequest) -> Result<ChartData> 
             }
             let series = if min == max {
                 vec![ChartPoint {
-                    label: format!("{min:.2}").trim_end_matches('0').trim_end_matches('.').to_owned(),
+                    grouped: false,
+                    label: if min == 0.0 { "0".into() } else { min.to_string() },
                     value: numeric_count as f64,
                     count: numeric_count,
                     x: Some(min),
@@ -633,6 +607,7 @@ pub fn chart_data(doc: &Arc<Document>, req: &ChartRequest) -> Result<ChartData> 
                             (lo + hi) * 0.5
                         };
                         ChartPoint {
+                            grouped: false,
                             label: format!("{lo:.prec$}–{hi:.prec$}"),
                             value: c as f64,
                             count: c,
@@ -725,6 +700,7 @@ pub fn chart_data(doc: &Arc<Document>, req: &ChartRequest) -> Result<ChartData> 
             let series: Vec<ChartPoint> = reservoir
                 .into_iter()
                 .map(|(x, y)| ChartPoint {
+                    grouped: false,
                     label: format!("({x}, {y})"),
                     value: y,
                     count: 1,
@@ -831,6 +807,7 @@ pub fn chart_data(doc: &Arc<Document>, req: &ChartRequest) -> Result<ChartData> 
             let mut series: Vec<ChartPoint> = items
                 .into_iter()
                 .map(|(label, acc, value)| ChartPoint {
+                    grouped: false,
                     label,
                     value,
                     count: acc.count,
@@ -843,6 +820,7 @@ pub fn chart_data(doc: &Arc<Document>, req: &ChartRequest) -> Result<ChartData> 
                     if v > 0.0 {
                         let existing: Vec<String> = series.iter().map(|p| p.label.clone()).collect();
                         series.push(ChartPoint {
+                            grouped: true,
                             label: unique_label(&existing, "Otros"),
                             value: v,
                             count: other_acc.count,
@@ -874,64 +852,96 @@ pub fn chart_data(doc: &Arc<Document>, req: &ChartRequest) -> Result<ChartData> 
     }
 }
 
+// The desktop serializes a small, static SVG vocabulary. Validate the XML
+// structure, keeping user-provided labels separate from element attributes.
+fn validate_chart_svg(svg: &str) -> Result<()> {
+    use quick_xml::{events::Event, Reader, XmlVersion};
+    const INVALID: &str = "El gráfico SVG es inválido o contiene elementos no permitidos.";
+    if svg.chars().any(|c| c < ' ' && !matches!(c, '\n' | '\r' | '\t')) {
+        return Err(INVALID.into());
+    }
+    let mut reader = Reader::from_str(svg);
+    let mut depth = 0usize;
+    let mut root = false;
+    loop {
+        let event = reader.read_event().map_err(|_| INVALID)?;
+        match &event {
+            Event::Start(tag) | Event::Empty(tag) => {
+                if depth == 0 {
+                    if root || tag.name().as_ref() != "svg" {
+                        return Err(INVALID.into());
+                    }
+                    root = true;
+                } else if depth >= 64
+                    || !matches!(
+                        tag.name().as_ref(),
+                        "g" | "rect" | "text" | "title" | "line" | "circle" | "path" | "polyline"
+                    )
+                {
+                    return Err(INVALID.into());
+                }
+                for (i, attr) in tag.attributes().enumerate() {
+                    if i >= 32 {
+                        return Err(INVALID.into());
+                    }
+                    let attr = attr.map_err(|_| INVALID)?;
+                    let value = attr
+                        .normalized_value(XmlVersion::Implicit1_0)
+                        .map_err(|_| INVALID)?;
+                    let allowed = match attr.key.as_ref() {
+                        "xmlns" => depth == 0 && value == "http://www.w3.org/2000/svg",
+                        "style" => matches!(
+                            value.trim().trim_end_matches(';'),
+                            "cursor: pointer"
+                                | "cursor: default"
+                                | "cursor:pointer"
+                                | "cursor:default"
+                        ),
+                        "fill" | "stroke" => {
+                            value == "none"
+                                || value.strip_prefix('#').is_some_and(|hex| {
+                                    matches!(hex.len(), 3 | 6 | 8)
+                                        && hex.bytes().all(|c| c.is_ascii_hexdigit())
+                                })
+                        }
+                        "class" | "role" | "aria-label" | "viewBox" | "width" | "height" | "x"
+                        | "y" | "x1" | "y1" | "x2" | "y2" | "cx" | "cy" | "rx" | "ry" | "r"
+                        | "d" | "transform" | "points" | "font-family" | "font-size"
+                        | "text-anchor" | "stroke-width" | "fill-opacity" => true,
+                        _ => false,
+                    };
+                    if !allowed {
+                        return Err(INVALID.into());
+                    }
+                }
+                if matches!(event, Event::Start(_)) {
+                    depth += 1;
+                }
+            }
+            Event::End(_) => depth = depth.checked_sub(1).ok_or(INVALID)?,
+            Event::Text(t) if depth > 0 || t.trim().is_empty() => {}
+            Event::GeneralRef(r)
+                if depth > 0
+                    && (matches!(r.as_ref(), "amp" | "lt" | "gt" | "quot" | "apos")
+                        || r.resolve_char_ref().map_err(|_| INVALID)?.is_some()) => {}
+            Event::Eof if root && depth == 0 => return Ok(()),
+            _ => return Err(INVALID.into()),
+        }
+    }
+}
+
 pub fn export_svg(svg: &str, path: &Path) -> Result<()> {
     if svg.len() > MAX_SVG_BYTES {
         return Err("El gráfico SVG supera el tamaño máximo permitido (10 MiB).".into());
     }
     let no_bom = svg.strip_prefix('\u{FEFF}').unwrap_or(svg);
     let trimmed = no_bom.trim_start();
-    if trimmed.len() < 5 || !trimmed[..4].eq_ignore_ascii_case("<svg") {
-        return Err("El contenido no es un gráfico SVG válido.".into());
-    }
-    let next_ch = trimmed.as_bytes()[4];
-    if !next_ch.is_ascii_whitespace() && next_ch != b'>' && next_ch != b'/' {
-        return Err("El contenido no es un gráfico SVG válido.".into());
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if !lower.contains("</svg>") && !trimmed.trim_end().ends_with("/>") {
-        return Err("El archivo SVG está incompleto.".into());
-    }
-    for forbidden in [
-        "<script",
-        "<!doctype",
-        "<!entity",
-        "<foreignobject",
-        "javascript:",
-        "vbscript:",
-        "<?xml-stylesheet",
-    ] {
-        if lower.contains(forbidden) {
-            return Err("El SVG contiene contenido activo o no permitido.".into());
-        }
-    }
-    // Reject inline event handler attributes (e.g. onload=, onclick=, onerror=).
-    let lb = lower.as_bytes();
-    for i in 0..lb.len().saturating_sub(4) {
-        if lb[i] == b'o'
-            && lb[i + 1] == b'n'
-            && (i == 0 || lb[i - 1].is_ascii_whitespace() || lb[i - 1] == b'"' || lb[i - 1] == b'\'')
-        {
-            let mut j = i + 2;
-            while j < lb.len() && lb[j].is_ascii_alphabetic() {
-                j += 1;
-            }
-            if j > i + 2 {
-                let mut k = j;
-                while k < lb.len() && lb[k].is_ascii_whitespace() {
-                    k += 1;
-                }
-                if k < lb.len() && lb[k] == b'=' {
-                    return Err("El SVG contiene manejadores de eventos no permitidos.".into());
-                }
-            }
-        }
-    }
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
+    validate_chart_svg(trimmed)?;
+    let parent = output_parent(path)?;
     let mut tmp = NamedTempFile::new_in(parent).map_err(err)?;
-    tmp.as_file_mut().write_all(trimmed.as_bytes()).map_err(err)?;
+    tmp.as_file_mut()
+        .write_all(trimmed.as_bytes())
+        .map_err(err)?;
     tmp.as_file().sync_all().map_err(err)?;
     tmp.persist(path).map_err(err)?;
     Ok(())

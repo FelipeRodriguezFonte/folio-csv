@@ -42,11 +42,19 @@ const palette = [
 
 function fmtNum(v: number | null): string {
   if (v === null || !Number.isFinite(v)) return '—'
+  if (Math.abs(v) >= 1e12 || (v !== 0 && Math.abs(v) < 0.01)) return v.toExponential(2)
   return v.toLocaleString('es-ES', { maximumFractionDigits: 2 })
 }
 
 function shortLabel(s: string, max = 14): string {
   return s.length > max ? s.slice(0, max - 1) + '…' : s
+}
+
+// Scale both ends before subtracting if the full range exceeds Number.MAX_VALUE.
+function axisPosition(value: number, min: number, max: number) {
+  if (min === max) return 0.5
+  const scale = Number.isFinite(max - min) ? 1 : 2
+  return (value / scale - min / scale) / (max / scale - min / scale)
 }
 
 function ChartSvg({
@@ -72,13 +80,14 @@ function ChartSvg({
   }
 
   if (data.kind === 'pie') {
-    const total = data.series.reduce((acc, p) => acc + Math.max(0, p.value), 0) || 1
+    const scale = Math.max(...data.series.map((p) => p.value)) || 1
+    const total = data.series.reduce((acc, p) => acc + Math.max(0, p.value) / scale, 0) || 1
     const cx = 190
     const cy = 160
     const r = 115
     let angle = -Math.PI / 2
     const slices = data.series.map((pt, i) => {
-      const frac = Math.max(0, pt.value) / total
+      const frac = Math.max(0, pt.value) / scale / total
       const start = angle
       const end = angle + frac * Math.PI * 2
       angle = end
@@ -111,9 +120,9 @@ function ChartSvg({
               fill={color}
               stroke="#ffffff"
               strokeWidth="1.5"
-              style={{ cursor: onSelectCategory && pt.label !== 'Otros' ? 'pointer' : 'default' }}
+              style={{ cursor: onSelectCategory && !pt.grouped ? 'pointer' : 'default' }}
               onClick={() => {
-                if (onSelectCategory && pt.label !== 'Otros') onSelectCategory(pt.label)
+                if (onSelectCategory && !pt.grouped) onSelectCategory(pt.label)
               }}
             >
               <title>{`${pt.label || '∅'}: ${fmtNum(pt.value)} (${(frac * 100).toFixed(1)}%)`}</title>
@@ -151,10 +160,8 @@ function ChartSvg({
     const maxY = Math.max(...ys)
     const degX = maxX === minX
     const degY = maxY === minY
-    const spanX = degX ? 1 : maxX - minX
-    const spanY = degY ? 1 : maxY - minY
-    const sx = (v: number) => (degX ? padL + innerW / 2 : padL + ((v - minX) / spanX) * innerW)
-    const sy = (v: number) => (degY ? padT + innerH / 2 : padT + innerH - ((v - minY) / spanY) * innerH)
+    const sx = (v: number) => padL + axisPosition(v, minX, maxX) * innerW
+    const sy = (v: number) => padT + innerH - axisPosition(v, minY, maxY) * innerH
     return (
       <div className="chartwrap">
         <svg
@@ -201,8 +208,7 @@ function ChartSvg({
   const vals = data.series.map((p) => (Number.isFinite(p.value) ? p.value : 0))
   const minV = Math.min(0, ...vals)
   const maxV = Math.max(0, ...vals)
-  const spanV = maxV - minV || 1
-  const yOf = (v: number) => padT + innerH - ((v - minV) / spanV) * innerH
+  const yOf = (v: number) => padT + innerH - axisPosition(v, minV, maxV) * innerH
   const zeroY = yOf(0)
   const stepX = innerW / data.series.length
 
@@ -218,7 +224,7 @@ function ChartSvg({
       >
         <rect x="0" y="0" width={w} height={h} fill="#ffffff" />
         {[0, 0.25, 0.5, 0.75, 1].map((t) => {
-          const val = minV + t * spanV
+          const val = (1 - t) * minV + t * maxV
           const y = yOf(val)
           return (
             <g key={t}>
@@ -368,6 +374,7 @@ export function PivotChartDialog({
   const [chartAgg, setChartAgg] = useState<PivotAgg>('count')
   const [maxItems, setMaxItems] = useState('12')
   const [chart, setChart] = useState<ChartData | null>(null)
+  const grouped = chart?.series.find((point) => point.grouped)
   const svgRef = useRef<SVGSVGElement>(null)
 
   const needsValue = (a: PivotAgg) => a !== 'count'
@@ -504,6 +511,7 @@ export function PivotChartDialog({
     if (busy || !svgRef.current || !chart) return
     setError('')
     setMessage('')
+    setCanceling(false)
     setBusy(true)
     try {
       const markup = new XMLSerializer().serializeToString(svgRef.current)
@@ -516,6 +524,7 @@ export function PivotChartDialog({
       setError(String(e))
     } finally {
       setBusy(false)
+      setCanceling(false)
     }
   }
 
@@ -941,8 +950,9 @@ export function PivotChartDialog({
             {(chart.omitted > 0 || chart.sampled || chart.capped) && (
               <div className="hint">
                 {chart.omitted > 0 &&
-                  `${n(chart.omitted)} categorías adicionales omitidas` +
-                    (chart.kind === 'pie' ? ' (agrupadas en «Otros»). ' : '. ')}
+                  (grouped
+                    ? `${n(chart.omitted)} categorías adicionales agrupadas en «${grouped.label}». `
+                    : `${n(chart.omitted)} categorías adicionales omitidas. `)}
                 {chart.sampled && 'Muestreo determinístico aplicado para el dibujo (r usa el 100% de pares). '}
                 {chart.capped && 'Se alcanzó el límite de 100.000 grupos.'}
               </div>

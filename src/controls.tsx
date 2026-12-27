@@ -521,6 +521,7 @@ export function ReplaceDialog({
   const [running, setRunning] = useState(false)
 
   useEffect(() => {
+    if (running) return
     if (!find) {
       setPreview(null)
       setError('')
@@ -557,7 +558,7 @@ export function ReplaceDialog({
       stale = true
       window.clearTimeout(timer)
     }
-  }, [id, find, replace, column, caseSensitive, regex, filteredOnly, hasFilter])
+  }, [id, find, replace, column, caseSensitive, regex, filteredOnly, hasFilter, running])
 
   async function submit() {
     if (!find || running || preview?.capped) return
@@ -1120,7 +1121,7 @@ export function GroupDialog({
     void compute(column, valueColumn, filteredOnly)
   }, [])
 
-  function copyTsv() {
+  async function copyTsv() {
     if (!result) return
     const hasVal = result.valueColumn !== null
     const header = hasVal
@@ -1140,10 +1141,15 @@ export function GroupDialog({
       }
       lines.push(tsvLine(base))
     }
-    void navigator.clipboard.writeText(lines.join('\n')).then(() => {
+    setError('')
+    try {
+      await navigator.clipboard.writeText(lines.join('\n'))
       setCopied(true)
       window.setTimeout(() => setCopied(false), 1800)
-    })
+    } catch {
+      setCopied(false)
+      setError('No se pudo copiar al portapapeles. Comprueba los permisos y vuelve a intentarlo.')
+    }
   }
 
   return (
@@ -1493,7 +1499,15 @@ export function TransformDialog({
   const [running, setRunning] = useState(false)
   const [error, setError] = useState('')
 
+  const previewVersion = useRef(0)
+  function clearPreview() {
+    previewVersion.current++
+    setPreview(null)
+    setError('')
+  }
+
   async function runPreview(col = column, nextOp = op, fOnly = filteredOnly) {
+    const version = ++previewVersion.current
     setError('')
     try {
       const res = await request<ReplaceResult>('transform_column', {
@@ -1505,8 +1519,9 @@ export function TransformDialog({
           dryRun: true,
         },
       })
-      setPreview(res)
+      if (version === previewVersion.current) setPreview(res)
     } catch (e) {
+      if (version !== previewVersion.current) return
       setError(String(e))
       setPreview(null)
     }
@@ -1514,6 +1529,7 @@ export function TransformDialog({
 
   async function submit() {
     if (running || preview?.capped) return
+    previewVersion.current++
     setRunning(true)
     setError('')
     try {
@@ -1551,7 +1567,7 @@ export function TransformDialog({
                 value={String(column)}
                 onChange={(e) => {
                   setColumn(Number(e.target.value))
-                  setPreview(null)
+                  clearPreview()
                 }}
               >
                 {cols.map((c, i) => (
@@ -1568,7 +1584,7 @@ export function TransformDialog({
                 value={op}
                 onChange={(e) => {
                   setOp(e.target.value as TransformOp)
-                  setPreview(null)
+                  clearPreview()
                 }}
               >
                 {transformOptions.map((o) => (
@@ -1587,7 +1603,7 @@ export function TransformDialog({
                   checked={filteredOnly}
                   onChange={(e) => {
                     setFilteredOnly(e.target.checked)
-                    setPreview(null)
+                    clearPreview()
                   }}
                 />
                 Solo filas filtradas

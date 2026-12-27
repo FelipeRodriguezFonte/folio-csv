@@ -305,6 +305,7 @@ struct ColAcc {
     type_counts: [u64; 8],
     unique_values: HashSet<String>,
     case_groups: HashMap<String, CaseState>,
+    mixed_groups: u64,
     capped: bool,
     // Welford online variance accumulator
     num_n: u64,
@@ -326,6 +327,7 @@ impl ColAcc {
             type_counts: [0; 8],
             unique_values: HashSet::new(),
             case_groups: HashMap::new(),
+            mixed_groups: 0,
             capped: false,
             num_n: 0,
             num_mean: 0.0,
@@ -401,6 +403,7 @@ impl ColAcc {
                         if let CaseState::Single(first) = state {
                             if first != value.trim() {
                                 *state = CaseState::Mixed;
+                                self.mixed_groups += 1;
                             }
                         }
                     })
@@ -605,14 +608,8 @@ pub fn audit_document(doc: &Arc<Document>, req: &AuditRequest) -> Result<AuditRe
 
     for (c, acc) in accs.into_iter().enumerate() {
         let (inferred_type, _, mixed_type_issues) = inferred[c].clone();
-        let inconsistent_case_groups = if acc.capped {
-            0
-        } else {
-            acc.case_groups
-                .values()
-                .filter(|s| matches!(s, CaseState::Mixed))
-                .count() as u64
-        };
+        // A lower bound survives even when the per-value maps have been released.
+        let inconsistent_case_groups = acc.mixed_groups;
         let unique = if acc.capped {
             cap as u64
         } else {
@@ -1187,10 +1184,7 @@ fn check_report_format(format: &str) -> Result<&str> {
 
 pub fn export_audit_report(report: &AuditReport, format: &str, path: &Path) -> Result<u64> {
     let fmt = check_report_format(format)?;
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
+    let parent = output_parent(path)?;
     let mut tmp = NamedTempFile::new_in(parent).map_err(err)?;
     if fmt == "json" {
         let mut out = BufWriter::new(tmp.as_file_mut());
@@ -1217,6 +1211,7 @@ pub fn export_audit_report(report: &AuditReport, format: &str, path: &Path) -> R
             "Tipo mixto",
             "Mayúsculas mixtas",
             "Atípicos",
+            "Únicas acotadas",
         ])
         .map_err(err)?;
         for col in &report.columns {
@@ -1235,6 +1230,7 @@ pub fn export_audit_report(report: &AuditReport, format: &str, path: &Path) -> R
                 &col.mixed_type_issues.to_string(),
                 &col.inconsistent_case_groups.to_string(),
                 &col.outlier_count.to_string(),
+                if col.unique_capped { "Sí" } else { "No" },
             ])
             .map_err(err)?;
         }
@@ -1263,10 +1259,7 @@ pub fn export_validation(
     path: &Path,
 ) -> Result<u64> {
     let fmt = check_report_format(format)?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or("Ruta de destino no válida.")?;
+    let parent = output_parent(path)?;
     let mut tmp = NamedTempFile::new_in(parent).map_err(err)?;
     let count = if fmt == "json" {
         let mut out = BufWriter::with_capacity(128 * 1024, tmp.as_file_mut());

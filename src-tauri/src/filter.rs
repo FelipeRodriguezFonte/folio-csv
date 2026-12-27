@@ -178,23 +178,16 @@ impl CompiledRule {
                         }
                     }
                     TextOp::Exact => hay == value,
-                    TextOp::Eq => {
-                        if !case_sensitive && hay.is_ascii() {
-                            hay.eq_ignore_ascii_case(value)
-                        } else if case_sensitive {
+                    TextOp::Eq | TextOp::Neq => {
+                        let equal = if case_sensitive {
                             hay == value
+                        } else if hay.is_ascii() {
+                            // A Unicode pattern such as K can lowercase to ASCII.
+                            hay.eq_ignore_ascii_case(folded)
                         } else {
                             hay.to_lowercase() == *folded
-                        }
-                    }
-                    TextOp::Neq => {
-                        if !case_sensitive && hay.is_ascii() {
-                            !hay.eq_ignore_ascii_case(value)
-                        } else if case_sensitive {
-                            hay != value
-                        } else {
-                            hay.to_lowercase() != *folded
-                        }
+                        };
+                        equal == matches!(op, TextOp::Eq)
                     }
                     TextOp::Starts => {
                         if case_sensitive {
@@ -518,6 +511,38 @@ fn civil_seconds(year: i64, month: i64, day: i64) -> Option<i64> {
     Some(civil_days(year, month, day) * 86400)
 }
 
+// Compare plain decimal strings exactly, without rounding long integers.
+// Leading zero identifiers are intentionally kept as text.
+pub(crate) fn canonical_decimal(s: &str) -> Option<String> {
+    let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let (whole, frac) = match unsigned.split_once([',', '.']) {
+        Some((_, "")) => return None,
+        Some(parts) => parts,
+        None => (unsigned, ""),
+    };
+    let whole = if whole.is_empty() && !frac.is_empty() { "0" } else { whole };
+    if whole.is_empty()
+        || (whole.len() > 1 && whole.starts_with('0'))
+        || !whole
+            .bytes()
+            .chain(frac.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let frac = frac.trim_end_matches('0');
+    let sign = if s.starts_with('-') && (whole != "0" || !frac.is_empty()) {
+        "-"
+    } else {
+        ""
+    };
+    Some(if frac.is_empty() {
+        format!("{sign}{whole}")
+    } else {
+        format!("{sign}{whole}.{frac}")
+    })
+}
+
 pub(crate) fn decimal(s: &str) -> Option<f64> {
     let s = s.trim();
     if let Some(i) = s.find(',') {
@@ -563,7 +588,7 @@ fn parse_iso_date(s: &str) -> Option<i128> {
     if b.len() == 10 {
         return Some(i128::from(seconds) * 1_000_000_000);
     }
-    if b.len() < 19 || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+    if b.len() < 19 || !b[10].eq_ignore_ascii_case(&b'T') || b[13] != b':' || b[16] != b':' {
         return None;
     }
     let h = digits(&b[11..13])? as i64;
@@ -594,7 +619,7 @@ fn parse_iso_date(s: &str) -> Option<i128> {
         }
     }
     if i < b.len() {
-        if b[i] == b'Z' {
+        if b[i].eq_ignore_ascii_case(&b'Z') {
             i += 1;
         } else if b[i] == b'+' || b[i] == b'-' {
             let sign = if b[i] == b'+' { 1 } else { -1 };
@@ -684,6 +709,24 @@ mod tests {
         assert!(f.matches(&row(&["Éclair"])));
         assert!(f.matches(&row(&["norte"])));
         assert!(!f.matches(&row(&["abc"])));
+    }
+
+    #[test]
+    fn edge6_unicode_equality_is_symmetric_for_ascii_cells() {
+        for (text, pattern) in [("K", "K"), ("K", "k"), ("kelvin", "KELVIN")] {
+            for (op, expected) in [("eq", true), ("neq", false)] {
+                let mut q = Query {
+                    groups: vec![Group {
+                        rules: vec![rule(op, pattern)],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                assert_eq!(compile(&q, 1).unwrap().matches(&row(&[text])), expected);
+                q.case_sensitive = true;
+                assert_eq!(compile(&q, 1).unwrap().matches(&row(&[text])), !expected);
+            }
+        }
     }
 
     #[test]

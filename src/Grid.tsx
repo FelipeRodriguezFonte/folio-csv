@@ -34,6 +34,8 @@ import {
   formatRowsAsSql,
   getSorts,
   parseCellNumber,
+  clipboardCell,
+  parseTsvRow,
   tsvLine,
   request,
   n,
@@ -113,7 +115,7 @@ type Props = {
 type Selection = Point & { id: number }
 type Editor = Selection & {
   value: string
-  original: string
+  original: string | undefined
   left: number
   top: number
   width: number
@@ -148,6 +150,11 @@ export function Grid({
   const [selected, select] = useState<Selection | null>(null)
   const [anchor, setAnchor] = useState<Point | null>(null)
   const dragging = useRef(false)
+  const resize = useRef<{ pointer: number; x: number; width: number } | null>(null)
+  const editRequest = useRef(0)
+  useLayoutEffect(() => {
+    editRequest.current++
+  }, [selected, revision, busy, id])
   const [dragCol, setDragCol] = useState<number | null>(null)
   const [dropTarget, setDropTarget] = useState<{ col: number; after: boolean } | null>(null)
   const [editor, setEditor] = useState<Editor | null>(null)
@@ -374,6 +381,7 @@ export function Grid({
   // Never leave destructive keyboard actions pointing at its replacement.
   useLayoutEffect(() => {
     if (!selected) return
+    if (anchor && !cols.some((c) => c.i === anchor.col)) setAnchor(null)
     const row = getRow(selected.index)
     if (
       selected.index >= count ||
@@ -383,7 +391,7 @@ export function Grid({
       select(null)
       setAnchor(null)
     } else if (row && selected.id === -1) select({ ...selected, id: row.id })
-  }, [selected, data, revision, count, cols])
+  }, [selected, anchor, data, revision, count, cols])
   function moveColumn(col: number, targetCol: number, after: boolean) {
     if (col === targetCol) return
     const next = fullOrder.filter((i) => i !== col)
@@ -430,8 +438,12 @@ export function Grid({
     select({ index, col, id: getRow(index)?.id ?? -1 })
     el.focus({ preventScroll: true })
   }
-  function rowMenu(row: Row, x: number, y: number, col = -1) {
+  function rowMenu(row: Row, index: number, x: number, y: number, col = -1) {
     if (busy || !info.status.ready) return
+    if (col < 0 && range && (index < range.r0 || index > range.r1)) {
+      setAnchor(null)
+      select({ index, col: cols[range.c0].i, id: row.id })
+    }
     setMenu({
       row: row.id,
       col,
@@ -440,10 +452,6 @@ export function Grid({
     })
   }
   const editing = useRef(false)
-  const full = (row: Row, col: number) =>
-    row.truncated.includes(col)
-      ? request<string>('cell', { id, row: row.id, column: col })
-      : Promise.resolve(row.cells[col - data!.from] ?? '')
   function selectionRows(s: NonNullable<typeof selection>) {
     return s.partial ? request<string[][]>('range_values', s.params) : Promise.resolve(s.local)
   }
@@ -481,25 +489,32 @@ export function Grid({
   async function begin(index: number, col: number, replace?: string) {
     const row = getRow(index),
       c = cols.find((c) => c.i === col)
-    if (!row || !c || busy || !data || col < data.from || col >= data.to) return
+    if (!row || !c || busy || !info.status.ready || !data || col < data.from || col >= data.to) return
     const rect = root.current!.getBoundingClientRect()
     const width = Math.min(Math.max(c.w, 215), window.innerWidth - 22)
     const left = Math.max(
       rect.left + gutter,
-      Math.min(rect.left + c.left - vp.x, window.innerWidth - width - 10),
+      Math.min(rect.left + c.left - (cols.indexOf(c) < frozen ? 0 : vp.x), window.innerWidth - width - 10),
     )
     const top = Math.max(
       rect.top + HEAD,
       Math.min(rect.top + HEAD + index * rh - vp.y, window.innerHeight - 110),
     )
+    const ticket = ++editRequest.current
     try {
-      const original = await full(row, col)
+      // Typing replaces the whole value. Mount the editor before the next keystroke.
+      let original: string | undefined = row.cells[col - data.from]
+      if (row.truncated.includes(col)) {
+        original =
+          replace === undefined ? await request<string>('cell', { id, row: row.id, column: col }) : undefined
+      }
+      if (ticket !== editRequest.current || !root.current) return
       editing.current = true
       setEditor({
         index,
         col,
         id: row.id,
-        value: replace ?? original,
+        value: replace ?? original ?? '',
         original,
         left,
         top,
@@ -507,7 +522,7 @@ export function Grid({
         initial: replace === undefined,
       })
     } catch (e) {
-      report(String(e))
+      if (ticket === editRequest.current) report(String(e))
     }
   }
   function finish(save: boolean) {
@@ -538,11 +553,11 @@ export function Grid({
               disabled={busy || !info.status.ready}
               onClick={(e) => {
                 const box = e.currentTarget.getBoundingClientRect()
-                rowMenu(row, box.right - 5, box.top)
+                rowMenu(row, i, box.right - 5, box.top)
               }}
               onContextMenu={(e) => {
                 e.preventDefault()
-                rowMenu(row, e.clientX, e.clientY)
+                rowMenu(row, i, e.clientX, e.clientY)
               }}
             >
               {n(row.id + 1)}
@@ -607,7 +622,7 @@ export function Grid({
                     setAnchor(null)
                     select({ index: i, col, id: row.id })
                   }
-                  rowMenu(row, e.clientX, e.clientY, col)
+                  rowMenu(row, i, e.clientX, e.clientY, col)
                 }}
                 onDoubleClick={() => begin(i, col)}
               >
@@ -634,20 +649,23 @@ export function Grid({
       aria-rowcount={count}
       aria-colcount={cols.length}
       className="grid"
+      onBlur={() => {
+        editRequest.current++
+      }}
       onScroll={() => {
+        editRequest.current++
         refresh()
         if (editor) finish(true)
         if (menu) setMenu(null)
       }}
       onPaste={(e) => {
-        if (!editor && selected && !busy) {
+        if (!editor && selected && !busy && info.status.ready) {
           const row = getRow(selected.index)
           if (row) {
             e.preventDefault()
             const raw = e.clipboardData.getData('text/plain')
-            const line = raw.replace(/\r?\n$/, '')
-            if (line.includes('\t') && !/[\n\r]/.test(line)) {
-              const fields = line.split('\t')
+            const fields = parseTsvRow(raw)
+            if (fields) {
               const offset = cols.findIndex((c) => c.i === selected.col)
               if (offset < 0 || offset + fields.length > cols.length)
                 report('El contenido supera el número de columnas visibles.')
@@ -684,7 +702,7 @@ export function Grid({
           selected.col < data.to &&
           !row.truncated.includes(selected.col)
         ) {
-          e.clipboardData.setData('text/plain', row.cells[selected.col - data.from])
+          e.clipboardData.setData('text/plain', clipboardCell(row.cells[selected.col - data.from]))
         } else {
           const values = request<string[][]>('range_values', {
             id,
@@ -693,7 +711,9 @@ export function Grid({
             count: 1,
             columns: [selected.col],
           })
-          void writeClipboard(values.then((rows) => rows[0][0])).catch((e) => report(String(e)))
+          void writeClipboard(values.then((rows) => clipboardCell(rows[0][0]))).catch((e) =>
+            report(String(e)),
+          )
         }
       }}
       onKeyDown={(e) => {
@@ -743,7 +763,7 @@ export function Grid({
             break
           case 'Backspace':
           case 'Delete':
-            if (selected && !busy && !e.repeat) {
+            if (selected && !busy && info.status.ready && !e.repeat) {
               const row = getRow(index)
               if (row) edit(row.id, col, '')
             }
@@ -772,6 +792,10 @@ export function Grid({
               key={c.i}
               draggable
               onDragStart={(e) => {
+                if (resize.current) {
+                  e.preventDefault()
+                  return
+                }
                 setDragCol(c.i)
                 e.dataTransfer.effectAllowed = 'move'
               }}
@@ -808,8 +832,8 @@ export function Grid({
                   const r = e.currentTarget.getBoundingClientRect()
                   setMenu({
                     col: c.i,
-                    x: Math.min(window.innerWidth - 241, r.left),
-                    y: Math.min(window.innerHeight - 420, r.bottom + 4),
+                    x: Math.max(6, Math.min(window.innerWidth - 241, r.left)),
+                    y: Math.max(6, Math.min(window.innerHeight - 420, r.bottom + 4)),
                   })
                 }}
                 onClick={(e) => {
@@ -820,8 +844,8 @@ export function Grid({
                   const r = e.currentTarget.getBoundingClientRect()
                   setMenu({
                     col: c.i,
-                    x: Math.min(window.innerWidth - 241, r.left),
-                    y: Math.min(window.innerHeight - 420, r.bottom + 4),
+                    x: Math.max(6, Math.min(window.innerWidth - 241, r.left)),
+                    y: Math.max(6, Math.min(window.innerHeight - 420, r.bottom + 4)),
                   })
                 }}
               >
@@ -841,14 +865,24 @@ export function Grid({
                 title="Arrastra para cambiar el ancho"
                 onDoubleClick={() => adjust(c.i, c.width)}
                 onPointerDown={(e) => {
-                  const x = e.clientX
-                  const move = (ev: PointerEvent) => adjust(c.i, c.w + ev.clientX - x)
-                  window.addEventListener('pointermove', move)
-                  window.addEventListener(
-                    'pointerup',
-                    () => window.removeEventListener('pointermove', move),
-                    { once: true },
-                  )
+                  if (e.button !== 0 || !e.isPrimary) return
+                  e.preventDefault()
+                  e.stopPropagation()
+                  e.currentTarget.setPointerCapture(e.pointerId)
+                  resize.current = { pointer: e.pointerId, x: e.clientX, width: c.w }
+                }}
+                onPointerMove={(e) => {
+                  const start = resize.current
+                  if (start?.pointer === e.pointerId) adjust(c.i, start.width + e.clientX - start.x)
+                }}
+                onPointerCancel={() => {
+                  resize.current = null
+                }}
+                onPointerUp={() => {
+                  resize.current = null
+                }}
+                onLostPointerCapture={() => {
+                  resize.current = null
                 }}
               />
             </div>

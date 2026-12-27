@@ -192,7 +192,7 @@ fn validate_recipe_struct(recipe: &Recipe) -> Result<()> {
     Ok(())
 }
 
-fn resolve_col(names: &[String], target: &str) -> Result<usize> {
+pub fn resolve_col(names: &[String], target: &str) -> Result<usize> {
     let exact: Vec<usize> = names
         .iter()
         .enumerate()
@@ -219,23 +219,6 @@ fn resolve_col(names: &[String], target: &str) -> Result<usize> {
     }
 }
 
-fn unique_sim_name(reserved: &mut HashSet<String>, base: &str) -> String {
-    let trimmed = base.trim();
-    let base = if trimmed.is_empty() { "Columna" } else { trimmed };
-    let mut candidate = base.to_owned();
-    if reserved.insert(candidate.to_lowercase()) {
-        return candidate;
-    }
-    let mut n = 2usize;
-    loop {
-        candidate = format!("{base}_{n}");
-        if reserved.insert(candidate.to_lowercase()) {
-            return candidate;
-        }
-        n += 1;
-    }
-}
-
 fn valid_transform_op(op: &str) -> bool {
     matches!(
         op,
@@ -255,10 +238,54 @@ impl Document {
         Ok((total, cols.into_iter().map(|c| c.name).collect()))
     }
 
+    // A split depends on actual cell values, including edits and all prior
+    // recipe steps. Share the source and ready index, but isolate mutations,
+    // undo/redo and view state from the open document.
+    fn validation_copy(&self) -> Result<Self> {
+        let h = self.history.lock().unwrap();
+        self.ready(&h)?;
+        Ok(Self {
+            path: self.path.clone(),
+            backing: self.backing.clone(),
+            sample: self.sample.clone(),
+            size: self.size,
+            source_size: self.source_size,
+            modified: self.modified,
+            delimiter: self.delimiter.clone(),
+            encoding: self.encoding,
+            latin: self.latin,
+            json_kind: self.json_kind,
+            flatten: self.flatten,
+            source_kind: self.source_kind.clone(),
+            sheet: self.sheet.clone(),
+            compressed: self.compressed,
+            header: self.header.clone(),
+            columns: self.columns.clone(),
+            index: self.index.clone(),
+            history: Mutex::new(History {
+                edits: h.edits.clone(),
+                layout: h.layout.clone(),
+                changes: h.changes,
+                structural: h.structural,
+                ..History::default()
+            }),
+            view: RwLock::default(),
+            generation: AtomicU64::default(),
+            cancel_epoch: self.cancel_epoch.clone(),
+            validation_epoch: Some(self.cancel_epoch.load(Relaxed)),
+            work: AtomicU64::default(),
+            closed: AtomicBool::default(),
+        })
+    }
+
     pub fn validate_recipe(&self, recipe: &Recipe) -> Result<RecipeRunResult> {
         validate_recipe_struct(recipe)?;
-        let (total, mut sim_names) = self.column_names()?;
-        let mut reports = Vec::with_capacity(recipe.steps.len());
+        let (mut total, mut sim_names) = self.column_names()?;
+        let generation = self.generation.load(Relaxed);
+        let epoch = self.cancel_epoch.load(Relaxed);
+        let mut simulation = None;
+        let mut simulated = 0;
+        let mut reports: Vec<StepReport> = Vec::with_capacity(recipe.steps.len());
 
         for (i, step) in recipe.steps.iter().enumerate() {
             let num = i + 1;
@@ -331,48 +358,22 @@ impl Document {
                         ("formula", format!("Nueva columna «{name}» por fórmula"))
                     }
                 }
-                RecipeStep::SplitColumn {
-                    column,
-                    delimiter,
-                    regex,
-                    max_parts,
-                    prefix,
-                    keep_original,
-                    ..
-                } => {
-                    let idx =
-                        resolve_col(&sim_names, column).map_err(|e| format!("Paso {num}: {e}"))?;
-                    if delimiter.is_empty() {
-                        return Err(format!("Paso {num}: falta el separador."));
-                    }
-                    if !(2..=20).contains(max_parts) {
-                        return Err(format!("Paso {num}: maxParts debe estar entre 2 y 20."));
-                    }
-                    if *regex {
-                        Regex::new(delimiter)
-                            .map_err(|e| format!("Paso {num}: regex no válido ({e})."))?;
-                    }
-                    let base = if prefix.trim().is_empty() {
-                        sim_names[idx].clone()
-                    } else {
-                        prefix.trim().to_owned()
+                RecipeStep::SplitColumn { column, .. } => {
+                    let copy = match &simulation {
+                        Some(copy) => copy,
+                        None => simulation.insert(self.validation_copy()?),
                     };
-                    let mut reserved: HashSet<String> =
-                        sim_names.iter().map(|n| n.to_lowercase()).collect();
-                    if !*keep_original {
-                        reserved.remove(&sim_names[idx].to_lowercase());
+                    let result = copy.execute_steps(&recipe.steps[simulated..=i], simulated, epoch)?;
+                    self.active(generation)?;
+                    for (report, actual) in reports[simulated..].iter_mut().zip(&result.steps) {
+                        report.rows_after = actual.rows_after;
+                        report.columns_after = actual.columns_after;
                     }
-                    let new_cols: Vec<String> = (1..=*max_parts)
-                        .map(|k| unique_sim_name(&mut reserved, &format!("{base}_{k}")))
-                        .collect();
-                    let insert_at = idx + 1;
-                    for (offset, nc) in new_cols.into_iter().enumerate() {
-                        sim_names.insert(insert_at + offset, nc);
-                    }
-                    if !*keep_original {
-                        sim_names.remove(idx);
-                    }
-                    ("split_column", format!("Dividir «{column}» hasta {max_parts} partes"))
+                    simulated = i + 1;
+                    total = result.final_rows;
+                    sim_names = result.final_columns;
+                    copy.history.lock().unwrap().undo.clear();
+                    ("split_column", format!("Dividir «{column}»"))
                 }
                 RecipeStep::MergeColumns {
                     columns,
@@ -575,6 +576,8 @@ impl Document {
                 to_remove.push((id, layout.source(id)));
             }
         }
+        self.active(token)?;
+        self.check_source()?;
         let removed = to_remove.len() as u64;
         if removed == 0 {
             return Ok(0);
@@ -586,6 +589,7 @@ impl Document {
         let ix = self.index.read().unwrap();
         self.ensure_live_layout(&mut h, &ix);
         drop(ix);
+        self.active(token)?;
         let mutation = Mutation::RemoveRows(to_remove);
         self.apply_change(&mut h, &mutation, true)?;
         h.undo.push(mutation);
@@ -594,15 +598,24 @@ impl Document {
     }
 
     pub fn run_recipe(&self, recipe: Recipe) -> Result<RecipeRunResult> {
+        let epoch = self.cancel_epoch.load(Relaxed);
         self.validate_recipe(&recipe)?;
+        self.execute_steps(&recipe.steps, 0, epoch)
+    }
+
+    fn execute_steps(&self, steps: &[RecipeStep], offset: usize, epoch: u64) -> Result<RecipeRunResult> {
         let (undo_len, prev_redo) = {
             let h = self.history.lock().unwrap();
             (h.undo.len(), h.redo.clone())
         };
-        let mut reports = Vec::with_capacity(recipe.steps.len());
+        let mut reports = Vec::with_capacity(steps.len());
 
-        for (i, step) in recipe.steps.iter().enumerate() {
+        for (i, step) in steps.iter().enumerate() {
+            let i = offset + i;
             let exec_res = (|| -> Result<(&'static str, String)> {
+                if self.cancel_epoch.load(Relaxed) != epoch {
+                    return Err("Operación cancelada.".into());
+                }
                 let (_, names) = self.column_names()?;
                 match step {
                     RecipeStep::TransformColumn { column, op } => {
@@ -810,6 +823,13 @@ impl Document {
                 }
             })();
 
+            let exec_res = exec_res.and_then(|report| {
+                if self.cancel_epoch.load(Relaxed) != epoch {
+                    Err("Operación cancelada.".into())
+                } else {
+                    Ok(report)
+                }
+            });
             match exec_res {
                 Ok((kind, summary)) => {
                     let (rows_after, cols_after) = self.column_names()?;
@@ -871,10 +891,7 @@ impl Document {
 
 pub fn save_recipe(recipe: &Recipe, path: &Path) -> Result<()> {
     validate_recipe_struct(recipe)?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or("Ruta de destino no válida.")?;
+    let parent = output_parent(path)?;
     let mut tmp = NamedTempFile::new_in(parent).map_err(err)?;
     let mut out = BufWriter::new(tmp.as_file_mut());
     serde_json::to_writer_pretty(&mut out, recipe).map_err(err)?;
@@ -919,12 +936,7 @@ pub fn run_recipe_batch(
 ) -> Result<BatchRunResult> {
     validate_recipe_struct(recipe)?;
     let out_dir_clean: PathBuf = out_dir.components().collect();
-    if out_dir_clean
-        .symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_symlink())
-    {
-        return Err("La carpeta de salida no puede ser un enlace simbólico.".into());
-    }
+    validate_output_dir(&out_dir_clean)?;
     if !out_dir_clean.is_dir() {
         return Err("La carpeta de salida no existe o no es un directorio.".into());
     }
@@ -943,7 +955,10 @@ pub fn run_recipe_batch(
         _ => return Err("Formato de salida no válido.".into()),
     };
     let ext = fmt;
-    let raw_suffix = options.suffix.trim();
+    let suffix = match options.suffix.trim() {
+        "" => String::new(),
+        raw => sanitize_filename_segment(raw),
+    };
     let mut used_names: HashSet<String> = HashSet::new();
     let mut files = Vec::with_capacity(inputs.len());
     let mut succeeded = 0usize;
@@ -963,13 +978,14 @@ pub fn run_recipe_batch(
             .rsplit_once('.')
             .map(|(b, _)| b)
             .unwrap_or(stripped);
-        let base_out = sanitize_filename_segment(&format!("{stem}{raw_suffix}"));
+        let base = sanitize_filename_segment(stem);
+        let base_out = format!("{base}{suffix}");
         let mut out_name = format!("{base_out}.{ext}");
-        if !used_names.insert(out_name.to_lowercase()) {
+        if !used_names.insert(destination::filename_key(&out_name)) {
             let mut n = 2usize;
             loop {
                 let candidate = format!("{base_out}_{n}.{ext}");
-                if used_names.insert(candidate.to_lowercase()) {
+                if used_names.insert(destination::filename_key(&candidate)) {
                     out_name = candidate;
                     break;
                 }
@@ -981,7 +997,9 @@ pub fn run_recipe_batch(
         let result = (|| -> Result<(u64, u64, usize)> {
             validate_dest(&dest)?;
             if let Ok(canon_dest) = dest.canonicalize() {
-                if canon_inputs.contains(&canon_dest) {
+                if canon_inputs.contains(&canon_dest)
+                    || inputs.iter().any(|src| same_file::is_same_file(src, &dest).unwrap_or(false))
+                {
                     return Err(format!(
                         "El destino «{out_name}» coincide con un archivo de entrada del lote."
                     ));
@@ -1016,7 +1034,7 @@ pub fn run_recipe_batch(
                     return Err(e);
                 }
             };
-            let save_res = doc.save_with(
+            let save_res = doc.convert_with(
                 &dest,
                 SaveOptions {
                     filtered: false,
@@ -1064,4 +1082,41 @@ pub fn run_recipe_batch(
         failed,
         files,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn robust_explicit_cancel_survives_step_restart_and_validation_copy() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "id,value\n1,a\n").unwrap();
+        let doc = Document::open(Some(file.path().into()), Format::default()).unwrap();
+        let epoch = doc.cancel_epoch.load(Relaxed);
+        let copy = doc.validation_copy().unwrap();
+        let steps = [RecipeStep::AddColumn {
+            name: "extra".into(),
+            initial: String::new(),
+        }];
+        let validation_token = copy.start();
+        doc.cancel();
+        assert!(copy.active(validation_token).is_err());
+        for d in [doc.as_ref(), &copy] {
+            d.start();
+            assert!(d
+                .execute_steps(&steps, 1, epoch)
+                .err()
+                .unwrap()
+                .contains("cancelada"));
+            assert!(!d.status().undo);
+            assert_eq!(d.status().width, 2);
+        }
+        doc.run_recipe(Recipe {
+            steps: steps.to_vec(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(doc.status().width, 3);
+    }
 }

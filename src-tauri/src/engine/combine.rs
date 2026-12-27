@@ -475,26 +475,19 @@ fn run_join(
             }
             let row = b.read(i)?;
             let key = frame_key(row, &req.right_keys, req.case_sensitive, req.trim_keys);
-            if plan.kind != JoinKind::AntiLeft {
-                let row_bytes: usize = plan
-                    .right_cols
-                    .iter()
-                    .map(|&c| text(row, c).len() + 24)
-                    .sum();
-                map_bytes = map_bytes.saturating_add(key.len() + row_bytes + 48);
-                if map_bytes > HASH_BYTE_CAP {
-                    spilled = true;
-                    break;
-                }
+            let row_bytes = if plan.kind == JoinKind::AntiLeft {
+                0
+            } else {
+                plan.right_cols.iter().map(|&c| text(row, c).len() + 24).sum::<usize>()
+            };
+            map_bytes = map_bytes.saturating_add(key.len() + row_bytes + 48);
+            if map_bytes > HASH_BYTE_CAP {
+                spilled = true;
+                break;
             }
             let entry = right_map.entry(key).or_default();
-            if plan.kind != JoinKind::AntiLeft && entry.1 >= MAX_RIGHT_GROUP as u64 {
-                return Err(format!(
-                    "Una clave del segundo archivo supera el límite de {MAX_RIGHT_GROUP} filas repetidas."
-                ));
-            }
             entry.1 += 1;
-            if plan.kind != JoinKind::AntiLeft {
+            if plan.kind != JoinKind::AntiLeft && entry.1 <= MAX_RIGHT_GROUP as u64 {
                 entry.2.push(
                     plan.right_cols
                         .iter()
@@ -519,6 +512,11 @@ fn run_join(
                     matched_rows += 1;
                     if plan.kind == JoinKind::AntiLeft {
                         continue;
+                    }
+                    if *right_count > MAX_RIGHT_GROUP as u64 {
+                        return Err(format!(
+                            "Una clave del segundo archivo supera el límite de {MAX_RIGHT_GROUP} filas repetidas."
+                        ));
                     }
                     for right_vals in matches.iter() {
                         inner_ops += 1;
@@ -932,10 +930,7 @@ pub fn join_export(
     let mut snap_a = Snapshot::open(a, false)?;
     let mut snap_b = Snapshot::open(b, false)?;
     let plan = plan_join(&snap_a, &snap_b, req)?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or("Ruta de destino no válida.")?;
+    let parent = output_parent(path)?;
     let mut tmp = NamedTempFile::new_in(parent).map_err(err)?;
     let stats = {
         if req.bom {
@@ -1335,10 +1330,7 @@ pub fn concat_export(
         .map(|d| Snapshot::open(d, req.filtered_only))
         .collect::<Result<_>>()?;
     let plan = plan_concat(&snaps, req)?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or("Ruta de destino no válida.")?;
+    let parent = output_parent(path)?;
     let mut tmp = NamedTempFile::new_in(parent).map_err(err)?;
     let (_, output_rows, duplicates_removed) = {
         if req.bom {
@@ -1405,7 +1397,7 @@ pub struct SplitPreview {
 pub type SplitResult = SplitPreview;
 
 fn is_windows_reserved(stem: &str) -> bool {
-    let base = stem.split('.').next().unwrap_or(stem);
+    let base = stem.split('.').next().unwrap_or(stem).trim_end_matches(' ');
     matches!(
         base.to_ascii_uppercase().as_str(),
         "CON"
@@ -1491,13 +1483,13 @@ fn effective_prefix(doc: &Document, raw: &str) -> String {
 fn allocate_unique_name(used: &mut HashSet<String>, prefix: &str, segment: &str, ext: &str) -> String {
     let base = format!("{prefix}_{segment}");
     let candidate = format!("{base}.{ext}");
-    if used.insert(candidate.to_lowercase()) {
+    if used.insert(destination::filename_key(&candidate)) {
         return candidate;
     }
     let mut n = 2usize;
     loop {
         let next = format!("{base}_{n}.{ext}");
-        if used.insert(next.to_lowercase()) {
+        if used.insert(destination::filename_key(&next)) {
             return next;
         }
         n += 1;
@@ -1633,6 +1625,7 @@ impl WriterPool {
             if let Some(oldest) = self.order.pop_front() {
                 if let Some(mut w) = self.open.remove(&oldest) {
                     w.flush().map_err(err)?;
+                    w.get_ref().sync_all().map_err(err)?;
                 }
             }
         }
@@ -1748,12 +1741,7 @@ pub fn split_export(
     validate_dest: impl Fn(&Path) -> Result<()>,
 ) -> Result<SplitResult> {
     let dir_clean: PathBuf = dir.components().collect();
-    if dir_clean
-        .symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_symlink())
-    {
-        return Err("La carpeta de destino no puede ser un enlace simbólico.".into());
-    }
+    validate_output_dir(&dir_clean)?;
     if !dir_clean.is_dir() {
         return Err("La carpeta de destino no existe o no es un directorio.".into());
     }

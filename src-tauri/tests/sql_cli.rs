@@ -590,3 +590,342 @@ fn sql_and_cli_audit_adversarial_regressions() {
         assert_eq!(sp.status.code(), Some(1));
     }
 }
+
+#[test]
+fn integrity_sql_aliases_do_not_replace_input_columns_or_literals() {
+    let dir = tempdir().unwrap();
+    let (_, doc) = write_and_open(dir.path(), "t.csv", "code,Total\na,0\nb,20\nb,21\n");
+    let src = [SqlSource {
+        id: 1,
+        name: "t.csv".into(),
+        doc,
+    }];
+    let query = |q| execute_sql(&src, q);
+    assert_eq!(
+        query("SELECT code, 'code', COUNT(*) FROM t GROUP BY code ORDER BY code")
+            .unwrap()
+            .rows,
+        [vec!["a", "code", "1"], vec!["b", "code", "2"]]
+    );
+    assert_eq!(
+        query("SELECT SUM(Total) AS Total FROM t HAVING SUM(Total) > 0 ORDER BY SUM(Total)")
+            .unwrap()
+            .rows,
+        [vec!["41"]]
+    );
+    assert_eq!(
+        query("SELECT code AS k, SUM(Total) AS s FROM t GROUP BY k HAVING s > 0 ORDER BY s")
+            .unwrap()
+            .rows,
+        [vec!["b", "41"]]
+    );
+    assert_eq!(
+        query("SELECT 'x' AS code, COUNT(*) FROM t GROUP BY code ORDER BY 2")
+            .unwrap()
+            .rows,
+        [vec!["x", "1"], vec!["x", "2"]]
+    );
+    assert!(query("SELECT code AS k, Total AS K FROM t ORDER BY k").is_err());
+    assert!(query("SELECT code AS k, Total AS K FROM t GROUP BY k").is_err());
+    assert!(query("SELECT SUM(SUM(Total)) FROM t").is_err());
+}
+
+#[test]
+fn integrity_sql_hash_join_matches_nested_loop_for_mixed_keys() {
+    let dir = tempdir().unwrap();
+    let (_, a) = write_and_open(dir.path(), "a.csv", "id,k\n1,x\n0,y\n0.5,x\n,missing\n");
+    let (_, b) = write_and_open(
+        dir.path(),
+        "b.csv",
+        "id,k\n01,x\n+1,x\n1e0,x\n.5,x\ntrue,x\n0,y\n1,y\n,missing\n",
+    );
+    let src = [
+        SqlSource {
+            id: 1,
+            name: "a.csv".into(),
+            doc: a,
+        },
+        SqlSource {
+            id: 2,
+            name: "b.csv".into(),
+            doc: b,
+        },
+    ];
+    let query = |q: &str| execute_sql(&src, q);
+    assert!(query("SELECT a.id,b.id FROM a LEFT JOIN b ON a.id=b.id ORDER BY id").is_err());
+    for pred in [
+        "a.id + 0 = b.id",
+        "a.id = b.id",
+        "(a.id = 1) = b.id",
+        "(a.id = 1) = b.id + 0",
+        "b.id = a.id + 0 AND a.k = b.k",
+    ] {
+        for kind in ["INNER", "LEFT", "RIGHT", "FULL"] {
+            let sql = format!("SELECT a.id, b.id, a.k, b.k FROM a {kind} JOIN b ON {pred}");
+            let hash = query(&sql).unwrap().rows;
+            let nested = query(&format!("{sql} OR 1 = 0")).unwrap().rows;
+            assert_eq!(hash, nested, "{sql}");
+        }
+    }
+    assert_eq!(
+        query("SELECT b.id FROM a JOIN b ON a.id + 0 = b.id AND a.k = b.k")
+            .unwrap()
+            .rows,
+        [vec!["01"], vec!["+1"], vec!["1e0"], vec!["0"], vec![".5"]]
+    );
+}
+
+#[test]
+fn integrity_cli_filter_keep_writes_exact_survivors() {
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("input.csv");
+    let recipe = dir.path().join("filter.json");
+    let output = dir.path().join("result.csv");
+    let original = "Nombre,Total\nLuis,0\nAna,20\nMarta,21\n";
+    fs::write(&input, original).unwrap();
+    fs::write(
+        &recipe,
+        json!({"steps": [
+            {"kind":"filter_keep","column":"Total","op":"gt","value":"0"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_folio-cli"))
+        .arg("recipe")
+        .arg(recipe)
+        .arg(&input)
+        .arg("-o")
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(fs::read_to_string(input).unwrap(), original);
+    assert_eq!(
+        fs::read_to_string(output)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["Nombre,Total", "Ana,20", "Marta,21"]
+    );
+}
+
+#[test]
+fn accuracy_sql_mixed_comparisons_preserve_unknown_only_for_null() {
+    let dir = tempdir().unwrap();
+    let (_, doc) = write_and_open(dir.path(), "t.csv", "code,k\nabc,1\n10,2\n20,3\n,4\n");
+    let src = [SqlSource {
+        id: 1,
+        name: "t.csv".into(),
+        doc,
+    }];
+    let query = |q| execute_sql(&src, q).unwrap().rows;
+    assert_eq!(
+        query("SELECT code FROM t WHERE code != 10"),
+        [vec!["abc"], vec!["20"]]
+    );
+    assert_eq!(
+        query("SELECT code FROM t WHERE 10 <> code"),
+        [vec!["abc"], vec!["20"]]
+    );
+    assert_eq!(
+        query("SELECT code FROM t WHERE code NOT IN (10,20)"),
+        [vec!["abc"]]
+    );
+    assert_eq!(query("SELECT code FROM t WHERE code > 20"), [vec!["abc"]]);
+    assert!(query("SELECT code FROM t WHERE code NOT IN (10,20,NULL)").is_empty());
+    assert_eq!(
+        query("SELECT k FROM t WHERE (code = 10) IS NULL"),
+        [vec!["4"]]
+    );
+    assert_eq!(
+        query("SELECT NULL IN (), NULL NOT IN () FROM t LIMIT 1"),
+        [vec!["false", "true"]]
+    );
+}
+
+#[test]
+fn accuracy_sql_dates_and_scalar_edge_cases() {
+    let dir = tempdir().unwrap();
+    let (_, doc) = write_and_open(
+        dir.path(),
+        "t.csv",
+        "d,k\n 2025-01-10 ,a\n2025-01-10,b\n2024-12-31,c\n",
+    );
+    let src = [SqlSource {
+        id: 1,
+        name: "t.csv".into(),
+        doc,
+    }];
+    let query = |q| execute_sql(&src, q).unwrap().rows;
+    assert_eq!(
+        query("SELECT k FROM t WHERE d = '10/01/2025' ORDER BY k"),
+        [vec!["a"], vec!["b"]]
+    );
+    assert_eq!(
+        query("SELECT COUNT(*) FROM t GROUP BY d ORDER BY d"),
+        [vec!["1"], vec!["2"]]
+    );
+    assert_eq!(
+        query("SELECT k FROM t ORDER BY d,k"),
+        [vec!["c"], vec!["a"], vec!["b"]]
+    );
+    assert_eq!(query("SELECT SUBSTR('abcdef',0), SUBSTR('abcdef',0,3), REPLACE('abc','','X'), (NULL || 'a') IS NULL, ('a' || NULL) IS NULL FROM t LIMIT 1"),
+        [vec!["abcdef","ab","abc","true","true"]]);
+}
+
+#[cfg(unix)]
+#[test]
+fn robust_destinations_check_all_ancestors_and_allow_system_temp() {
+    use std::os::unix::fs::symlink;
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("data.csv");
+    fs::write(&input, "id,v\n1,ok\n").unwrap();
+    let real = dir.path().join("real");
+    fs::create_dir_all(real.join("sub")).unwrap();
+    let alias = dir.path().join("link");
+    symlink(&real, &alias).unwrap();
+    let dest = alias.join("sub/out.csv");
+    let convert = |output: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_folio-cli"))
+            .arg("convert")
+            .arg(&input)
+            .arg("-o")
+            .arg(output)
+            .output()
+            .unwrap()
+    };
+    assert!(!convert(&dest).status.success());
+    assert!(!dest.exists());
+    let ws = Workspace::default();
+    assert!(ws
+        .export_svg("<svg/>", &alias.join("sub/chart.svg"))
+        .is_err());
+    let hard = dir.path().join("hard.csv");
+    fs::hard_link(&input, &hard).unwrap();
+    assert!(!convert(&hard).status.success());
+    let system = tempfile::Builder::new()
+        .suffix(".csv")
+        .tempfile_in("/tmp")
+        .unwrap();
+    assert!(convert(system.path()).status.success());
+    assert_eq!(fs::read_to_string(system.path()).unwrap(), "id,v\n1,ok\n");
+    assert_eq!(fs::read_to_string(input).unwrap(), "id,v\n1,ok\n");
+}
+
+#[test]
+fn io4_cli_csv_and_unicode_split() {
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("datos.tsv");
+    fs::write(&input, "REGIÓN\tvalor\nSur\ta,b\n").unwrap();
+    let output = dir.path().join("out.csv");
+    let bin = env!("CARGO_BIN_EXE_folio-cli");
+    assert!(Command::new(bin)
+        .arg("convert")
+        .arg(&input)
+        .arg("-o")
+        .arg(&output)
+        .status()
+        .unwrap()
+        .success());
+    assert_eq!(
+        fs::read_to_string(output).unwrap(),
+        "REGIÓN,valor\nSur,\"a,b\"\n"
+    );
+    assert!(Command::new(bin)
+        .arg("split")
+        .arg(&input)
+        .arg("-d")
+        .arg(dir.path())
+        .args(["--column", "región"])
+        .status()
+        .unwrap()
+        .success());
+}
+
+#[test]
+fn io4_recipe_batch_and_interactive_save_separators() {
+    use folio_csv::engine::{save_recipe, BatchOptions, Recipe, RecipeStep};
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("datos.tsv");
+    let raw = "id\tvalor\n1\ta,b\n";
+    fs::write(&input, raw).unwrap();
+    let saved = dir.path().join("save.csv");
+    open_ready(&input).save(&saved, false).unwrap();
+    assert_eq!(fs::read_to_string(saved).unwrap(), raw);
+    let recipe = Recipe {
+        steps: vec![RecipeStep::TransformColumn {
+            column: "valor".into(),
+            op: "upper".into(),
+        }],
+        ..Default::default()
+    };
+    let recipe_path = dir.path().join("recipe.json");
+    save_recipe(&recipe, &recipe_path).unwrap();
+    let output = dir.path().join("converted.csv");
+    let expected = "id,valor\n1,\"A,B\"\n";
+    assert!(Command::new(env!("CARGO_BIN_EXE_folio-cli"))
+        .arg("recipe")
+        .arg(recipe_path)
+        .arg(&input)
+        .arg("-o")
+        .arg(&output)
+        .status()
+        .unwrap()
+        .success());
+    assert_eq!(fs::read_to_string(output).unwrap(), expected);
+    let report = Workspace::default()
+        .run_recipe_batch(
+            &[input],
+            dir.path(),
+            &recipe,
+            &BatchOptions {
+                suffix: "_ok".into(),
+                format: "csv".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(report.succeeded, 1);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("datos_ok.csv")).unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn edge6_scalar_validation_is_independent_of_rows_and_branches() {
+    let dir = tempdir().unwrap();
+    let (_, doc) = write_and_open(dir.path(), "t.csv", "id,v\n1,a\n");
+    let src = [SqlSource {
+        id: 1,
+        name: "t.csv".into(),
+        doc,
+    }];
+    for (sql, name) in [
+        ("SELECT typo(v) FROM t WHERE id = 0", "TYPO"),
+        ("SELECT v FROM t ORDER BY typo(v) LIMIT 0", "TYPO"),
+        ("SELECT IF(TRUE, v, typo(v)) FROM t", "TYPO"),
+        ("SELECT LOWER(v, v) FROM t WHERE id = 0", "LOWER"),
+        ("SELECT COALESCE() FROM t WHERE id = 0", "COALESCE"),
+        ("SELECT SUBSTR(v) FROM t WHERE id = 0", "SUBSTR"),
+    ] {
+        let error = execute_sql(&src, sql).expect_err(sql);
+        assert!(error.contains(name), "{sql}: {error}");
+    }
+    let empty = execute_sql(&src, "SELECT UPPER(v), ROUND(id, 1) FROM t WHERE id = 0").unwrap();
+    assert!(empty.rows.is_empty());
+    let (_, doc) = write_and_open(dir.path(), "empty.csv", "id,v\n");
+    let empty_src = [SqlSource {
+        id: 2,
+        name: "empty.csv".into(),
+        doc,
+    }];
+    assert!(execute_sql(&empty_src, "SELECT typo(v) FROM empty")
+        .unwrap_err()
+        .contains("TYPO"));
+}

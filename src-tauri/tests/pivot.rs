@@ -309,7 +309,9 @@ fn pivot_and_chart_audit_adversarial_checks() {
         .collect();
     assert_eq!(labels.len(), 3);
     assert_eq!(labels[0], "Otros");
-    assert_ne!(labels[2], "Otros");
+    assert_eq!(labels[2], "Otros (resto)");
+    assert_eq!(pie["series"][0]["grouped"], false);
+    assert_eq!(pie["series"][2]["grouped"], true);
 
     // 4. Histogram with extreme span (-1e308..1e308) and small span (0.01..0.05) never emits NaN.
     let ext_id = open_doc(&ws, dir.path(), "ext.csv", "v\n-1e308\n0\n1e308\n");
@@ -346,4 +348,97 @@ fn pivot_and_chart_audit_adversarial_checks() {
     let first_lbl = small_h["series"][0]["label"].as_str().unwrap();
     let last_lbl = small_h["series"][4]["label"].as_str().unwrap();
     assert_ne!(first_lbl, last_lbl);
+}
+
+#[test]
+fn accuracy_pivot_includes_unretained_rows_in_all_totals() {
+    use std::fmt::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::default();
+    let mut csv = String::from("r,c,v\n");
+    for i in 0..100_000 {
+        writeln!(csv, "{i},A,1").unwrap();
+    }
+    csv.push_str("extra,A,5\nextra,B,7\n0,A,3\n");
+    let id = open_doc(&ws, dir.path(), "large.csv", &csv);
+    let pivot = ws
+        .dispatch(Action::Pivot {
+            id,
+            options: PivotRequest {
+                row_column: 0,
+                col_column: Some(1),
+                value_column: Some(2),
+                agg: "sum".into(),
+                top_rows: 1,
+                top_cols: 2,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    assert_eq!(pivot["rowsCapped"], true);
+    assert_eq!(pivot["grandTotal"], 100015.0);
+    assert_eq!(pivot["colTotals"], serde_json::json!([100008.0, 7.0]));
+    assert_eq!(pivot["rows"][0]["total"], 4.0);
+}
+
+#[test]
+fn robust_svg_accepts_labels_and_rejects_non_chart_markup_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("chart.svg");
+    let ws = Workspace::default();
+    let good = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 30 30" aria-label="Region: Ontario = 50"><g><rect width="10" height="3" fill="#087f69" style="cursor: pointer;"><title> online=true &amp; text</title></rect><text>Region: Ontario = 50</text></g></svg>"##;
+    ws.export_svg(good, &dest).unwrap();
+    for invalid in [
+        "<svg><text></svg>",
+        "<svg/invalid></svg>",
+        "<svg><text>\0</text></svg>",
+        "<svg/><svg/>",
+        "<svg><image/></svg>",
+        "<svg><g onclick='x'/></svg>",
+        "<svg><path style='display:none'/></svg>",
+        "<svg><rect fill='url(external)'/></svg>",
+        "<svg><a/></svg>",
+        "<svg><text>&unknown;</text></svg>",
+        "123😀",
+    ] {
+        assert!(ws.export_svg(invalid, &dest).is_err(), "{invalid}");
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), good);
+    }
+}
+
+#[test]
+fn edge6_constant_histogram_label_retains_value_and_normalizes_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::default();
+    for (i, (value, label)) in [
+        ("-0.001", "-0.001"),
+        ("0.00001", "0.00001"),
+        ("-0.0", "0"),
+        ("12.34567", "12.34567"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let id = open_doc(
+            &ws,
+            dir.path(),
+            &format!("h{i}.csv"),
+            &format!("x,id\n{value},1\n{value},2\n"),
+        );
+        let chart = ws
+            .dispatch(Action::Chart {
+                id,
+                options: ChartRequest {
+                    kind: "histogram".into(),
+                    x_column: 0,
+                    y_column: None,
+                    agg: "count".into(),
+                    filtered: false,
+                    max_items: 10,
+                },
+            })
+            .unwrap();
+        assert_eq!(chart["series"][0]["label"], *label);
+        assert_eq!(chart["series"][0]["count"], 2);
+    }
 }

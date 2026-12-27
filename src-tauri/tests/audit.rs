@@ -361,3 +361,42 @@ fn audit_adversarial_empty_health_decimals_and_regex_case() {
     assert_eq!(rx_rep["validRows"], 2);
     assert_eq!(rx_rep["invalidRows"], 1);
 }
+
+#[test]
+fn io4_capped_audit_retains_known_case_groups_and_exports_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::default();
+    let mut data = String::from("nombre,tipo\nAna,a\nANA,a\nana,a\n");
+    for i in 0..50_001 {
+        data.push_str(&format!("v{i},a\n"));
+    }
+    let id = open_doc(&ws, dir.path(), "in.csv", &data);
+    let report = ws
+        .dispatch(Action::Audit {
+            id,
+            options: AuditRequest { filtered: false },
+        })
+        .unwrap();
+    assert_eq!(report["columns"][0]["uniqueCapped"], true);
+    assert_eq!(report["columns"][0]["inconsistentCaseGroups"], 1);
+    for (fmt, sep) in [("csv", b','), ("tsv", b'\t')] {
+        let path = dir.path().join(format!("audit.{fmt}"));
+        ws.export_audit(id, AuditRequest { filtered: false }, fmt, &path)
+            .unwrap();
+        let mut reader = csv::ReaderBuilder::new()
+            .delimiter(sep)
+            .from_path(path)
+            .unwrap();
+        let flag = reader
+            .headers()
+            .unwrap()
+            .iter()
+            .position(|v| v == "Únicas acotadas")
+            .unwrap();
+        let rows: Vec<_> = reader
+            .records()
+            .map(|r| r.unwrap()[flag].to_owned())
+            .collect();
+        assert_eq!(rows, ["Sí", "No"]);
+    }
+}

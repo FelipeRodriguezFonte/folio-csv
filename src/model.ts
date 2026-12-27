@@ -79,16 +79,15 @@ export type SelectionSummary = {
   avg: number
   partial: boolean
 }
+export function integerInRange(raw: string, min: number, max = Number.MAX_SAFE_INTEGER) {
+  const value = Number(raw)
+  return Number.isFinite(value) ? Math.min(max, Math.max(min, Math.trunc(value))) : min
+}
+
 export function parseCellNumber(raw: string): number | null {
   const s = raw.trim()
-  if (!s) return null
-  const comma = s.indexOf(',')
-  let normalized = s
-  if (comma !== -1) {
-    if (s.includes('.')) return null
-    normalized = s.slice(0, comma) + '.' + s.slice(comma + 1)
-  }
-  const num = Number(normalized)
+  if (!/^[+-]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][+-]?\d+)?$/.test(s)) return null
+  const num = Number(s.replace(',', '.'))
   return Number.isFinite(num) ? num : null
 }
 export type SaveOptions = {
@@ -511,6 +510,7 @@ export type ChartRequest = {
   maxItems: number
 }
 export type ChartPoint = {
+  grouped: boolean
   label: string
   value: number
   count: number
@@ -557,8 +557,6 @@ function parseExportNumber(raw: string): number | null {
   ) {
     return null
   }
-  if (s.includes('.') && s.includes(',')) return null
-  if (!/^-?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][+-]?\d+)?$/.test(s)) return null
   const n = parseCellNumber(s)
   if (n === null || (Number.isInteger(n) && !Number.isSafeInteger(n))) return null
   return n
@@ -600,6 +598,41 @@ export function formatRowsAsJson(headers: string[], rows: string[][]): string {
 
 export const tsvLine = (fields: string[]) =>
   fields.map((s) => (/[\t\r\n"]/.test(s) ? '"' + s.replaceAll('"', '""') + '"' : s)).join('\t')
+
+// Parse one logical TSV row. Leave multi-row or malformed text intact for a single cell.
+export function parseTsvRow(raw: string): string[] | null {
+  if (!raw.includes('\t')) return null
+  const line = raw.replace(/\r?\n$/, '')
+  const fields: string[] = []
+  let i = 0
+  while (true) {
+    let value = ''
+    if (line[i] === '"') {
+      i++
+      while (true) {
+        const end = line.indexOf('"', i)
+        if (end < 0) return null
+        value += line.slice(i, end)
+        i = end + 1
+        if (line[i] !== '"') break
+        value += '"'
+        i++
+      }
+    } else {
+      const start = i
+      while (i < line.length && line[i] !== '\t') {
+        if (line[i] === '\r' || line[i] === '\n') return null
+        i++
+      }
+      value = line.slice(start, i)
+    }
+    fields.push(value)
+    if (i === line.length) return fields
+    if (line[i++] !== '\t') return null
+  }
+}
+
+export const clipboardCell = (value: string) => (value.includes('\t') ? tsvLine([value]) : value)
 
 function escapeMarkdownCell(raw: string): string {
   // Single-pass escape for pipes and line breaks so no double-escaping can happen.

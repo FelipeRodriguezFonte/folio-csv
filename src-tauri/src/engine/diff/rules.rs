@@ -48,7 +48,7 @@ impl Normalization {
             if let Some(date) = filter::parse_date(&s) {
                 return Cow::Owned(format!("D{date}"));
             }
-            if let Some(num) = canonical_decimal(&s) {
+            if let Some(num) = filter::canonical_decimal(&s) {
                 return Cow::Owned(format!("N{num}"));
             }
             // Type tags prevent e.g. a literal "N1" from colliding with 1.
@@ -76,37 +76,6 @@ impl Normalization {
     }
 }
 
-// Compare plain decimal strings exactly, without rounding long integers.
-// Leading zero identifiers are intentionally kept as text.
-fn canonical_decimal(s: &str) -> Option<String> {
-    let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
-    let (whole, frac) = match unsigned.split_once([',', '.']) {
-        Some((_, "")) => return None,
-        Some(parts) => parts,
-        None => (unsigned, ""),
-    };
-    if whole.is_empty()
-        || (whole.len() > 1 && whole.starts_with('0'))
-        || !whole
-            .bytes()
-            .chain(frac.bytes())
-            .all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let frac = frac.trim_end_matches('0');
-    let sign = if s.starts_with('-') && (whole != "0" || !frac.is_empty()) {
-        "-"
-    } else {
-        ""
-    };
-    Some(if frac.is_empty() {
-        format!("{sign}{whole}")
-    } else {
-        format!("{sign}{whole}.{frac}")
-    })
-}
-
 impl DiffRules {
     pub(super) fn equal(&self, before: &str, after: &str, sensitive: bool, is_key: bool) -> bool {
         if before == after || (!sensitive && before.eq_ignore_ascii_case(after)) {
@@ -127,18 +96,15 @@ impl DiffRules {
             } else {
                 v.trim().to_owned()
             };
-            let canonical = canonical_decimal(&cleaned)?;
-            // A rounded f64 must never hide a change to an identifier.
-            if canonical
-                .chars()
-                .filter(char::is_ascii_digit)
-                .skip_while(|c| *c == '0')
-                .count()
-                > 15
-            {
+            let canonical = filter::canonical_decimal(&cleaned)?;
+            // Keep long integer IDs exact. Longer fractional values are safe
+            // only if conversion to f64 and back preserves the decimal.
+            let n = filter::decimal(&canonical)?;
+            let digits = canonical.trim_start_matches('-');
+            if digits.len() > 15 && (!digits.contains('.') || n.to_string() != canonical) {
                 return None;
             }
-            filter::decimal(&canonical)
+            Some(n)
         };
         let (Some(a), Some(b)) = (parse(before), parse(after)) else {
             return false;
