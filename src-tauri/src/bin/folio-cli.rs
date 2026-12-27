@@ -1,4 +1,4 @@
-//! folio-cli: headless command-line interface for Folio CSV 2.0.0.
+//! folio-cli: headless command-line interface for Folio CSV.
 //! Uses zero extra dependencies beyond folio_csv's existing engine APIs.
 use folio_csv::engine::{
     audit_document, execute_sql_to_writer, export_audit_report, export_sql, load_recipe,

@@ -1,9 +1,9 @@
 import { test, expect } from '@playwright/test'
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { mkdirSync, writeFileSync, appendFileSync, rmSync } from 'node:fs'
 
-let child: ChildProcessWithoutNullStreams
+let stopBridge: (() => Promise<void>) | undefined
 const large = process.cwd() + '/.build/large-test.csv'
 const orders = process.env.FOLIO_5GB
 const delimited = process.cwd() + '/.build/Separadores.dat'
@@ -22,14 +22,42 @@ test.beforeEach(async ({ page }, testInfo) => {
       appendFileSync(large, chunk)
     }
   }
-  child = spawn('src-tauri/target/release/examples/bridge', [], { stdio: 'pipe' })
-  const queue: ((reply: object) => void)[] = []
-  createInterface({ input: child.stdout }).on('line', (line) => queue.shift()?.(JSON.parse(line)))
+  const child = spawn('src-tauri/target/release/examples/bridge', [], { stdio: 'pipe' })
+  const queue: { resolve: (reply: object) => void; reject: (error: Error) => void }[] = []
+  let failure: Error | undefined
+  let closing = false
+  let stderr = ''
+  child.stderr.on('data', (chunk) => {
+    stderr = (stderr + chunk).slice(-4096)
+  })
+  const fail = (error: Error) => {
+    failure ??= error
+    for (const pending of queue.splice(0)) pending.reject(error)
+  }
+  child.on('error', fail)
+  child.stdin.on('error', fail)
+  const closed = new Promise<void>((resolve) => {
+    child.once('close', (code, signal) => {
+      if (!closing || code !== 0 || queue.length)
+        fail(new Error(`Bridge exited (${signal ?? code}): ${stderr}`))
+      resolve()
+    })
+  })
+  stopBridge = async () => {
+    closing = true
+    child.stdin.end()
+    const timeout = setTimeout(() => child.kill(), 5000)
+    await closed
+    clearTimeout(timeout)
+    if (failure) throw failure
+  }
+  createInterface({ input: child.stdout }).on('line', (line) => queue.shift()?.resolve(JSON.parse(line)))
   await page.exposeFunction(
     'engine',
     (request: object) =>
-      new Promise((resolve) => {
-        queue.push(resolve)
+      new Promise((resolve, reject) => {
+        if (failure || closing) return reject(failure ?? new Error('Bridge is closing'))
+        queue.push({ resolve, reject })
         if (file && (request as any).action === 'open') (request as any).path = file
         child.stdin.write(JSON.stringify(request) + '\n')
       }),
@@ -136,10 +164,17 @@ test.beforeEach(async ({ page }, testInfo) => {
   await page.goto('/')
   if (!file) await expect(page.getByText('PED-34850', { exact: true })).toBeVisible()
 })
-test.afterEach(() => {
-  child.kill()
-  rmSync(large, { force: true })
-  rmSync(delimited, { force: true })
+test.afterEach(async ({ page }) => {
+  // Stop browser requests before closing stdin. EOF lets Rust drain pending work.
+  const stop = stopBridge
+  stopBridge = undefined
+  try {
+    await page.close()
+  } finally {
+    await stop?.()
+    rmSync(large, { force: true })
+    rmSync(delimited, { force: true })
+  }
 })
 test('tabla, filtros combinados y vistas', async ({ page }) => {
   await page.screenshot({ path: '.build/main.png' })
@@ -160,6 +195,7 @@ test('tabla, filtros combinados y vistas', async ({ page }) => {
   await expect(page.locator('.statusbar .query-time')).toHaveAccessibleName(/^Filtro .+ (ms|s)$/)
   await expect(page.locator('.tr').first()).toContainText('Madrid')
   await expect(page.locator('.tr').first()).toContainText('Entregado')
+  await expect(page.locator('.th.filtered')).toHaveText(['Ciudad', 'Importe', 'Estado'])
   await page.getByText('Guardar vista', { exact: true }).click()
   await page.getByPlaceholder('Mi vista').fill('Favoritos')
   await page.getByRole('button', { name: 'Guardar', exact: true }).click()
@@ -167,7 +203,9 @@ test('tabla, filtros combinados y vistas', async ({ page }) => {
   await page.getByText('Todas las filas').click()
   await expect(page.locator('.resultcount')).toHaveText('24.850 filas')
   await expect(page.locator('.query-time')).toHaveCount(0)
+  await expect(page.locator('.th.filtered')).toHaveCount(0)
   await page.getByText('Favoritos').click()
+  await expect(page.locator('.th.filtered')).toHaveCount(3)
   await expect(page.locator('.resultcount')).toContainText('de 24.850')
   await expect(page.locator('.query-time')).toContainText('Filtro')
   await expect(page.locator('.query-time')).toHaveAttribute('data-mode', 'cache')
@@ -1856,4 +1894,24 @@ test('fase 6 · el resumen solo agrega números decimales y científicos', async
   const summary = page.locator('.selsummary')
   await expect(summary).toContainText('6 celdas')
   await expect(summary).toContainText('Suma 27 · Media 9')
+})
+
+test('la cabecera marca el filtro de fecha junto al orden y se limpia al quitarlo', async ({ page }) => {
+  await page.getByRole('button', { name: 'Filtros', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Columna', { exact: true }).selectOption({ label: 'Fecha' })
+  await dialog.getByLabel('Operador').selectOption('contains')
+  await dialog.getByLabel('Valor', { exact: true }).fill('2026-10-16')
+  await dialog.getByText('Aplicar filtros').click()
+  const header = page.getByRole('columnheader', { name: /Fecha/ })
+  await expect(header.locator('.filtermark')).toBeVisible()
+  await expect(header.getByRole('button')).toHaveAttribute('title', 'Filtro activo en Fecha: contiene 2026-10-16')
+  await expect(page.locator('.th.filtered')).toHaveCount(1)
+  await page.locator('.thead').screenshot({ path: '.build/filtered-header.png' })
+  await header.getByRole('button').click({ modifiers: ['Shift'] })
+  await expect(header).toHaveClass(/sorted/)
+  await expect(header.locator('.filtermark')).toBeVisible()
+  await page.locator('.activebar').getByText('Limpiar', { exact: true }).click()
+  await expect(page.locator('.filtermark')).toHaveCount(0)
+  await expect(header.getByRole('button')).not.toHaveAttribute('title', /Filtro activo/)
 })

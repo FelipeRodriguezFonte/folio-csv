@@ -307,7 +307,8 @@ fn cli_all_subcommands_and_adversarial_checks() {
     // --version & usage exit code 2
     let ver = Command::new(bin).arg("--version").output().unwrap();
     assert!(ver.status.success());
-    assert!(String::from_utf8_lossy(&ver.stdout).contains("folio-cli 2.0.0"));
+    assert!(String::from_utf8_lossy(&ver.stdout)
+        .contains(concat!("folio-cli ", env!("CARGO_PKG_VERSION"))));
 
     let bad = Command::new(bin).arg("no-existe").output().unwrap();
     assert_eq!(bad.status.code(), Some(2));

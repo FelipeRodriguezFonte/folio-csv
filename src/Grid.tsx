@@ -33,6 +33,7 @@ import {
   formatRowsAsMarkdown,
   formatRowsAsSql,
   getSorts,
+  ops,
   parseCellNumber,
   clipboardCell,
   parseTsvRow,
@@ -143,6 +144,18 @@ export function Grid({
 }: Props) {
   const { id, info, hidden, widths, order } = doc
   const sorts = getSorts(doc)
+  const filters = useMemo(() => {
+    const byColumn = new Map<number, string[]>()
+    for (const group of doc.query.groups) {
+      for (const rule of group.rules) {
+        const labels = byColumn.get(rule.column) ?? []
+        const value = rule.op === 'between' ? rule.value + ' y ' + rule.value2 : rule.value
+        labels.push([ops[rule.op] ?? rule.op, value].filter(Boolean).join(' '))
+        byColumn.set(rule.column, labels)
+      }
+    }
+    return byColumn
+  }, [doc.query.groups])
   const { count, revision } = info.status
   const rh = { compact: 31, normal: 40, wide: 49 }[density]
   const root = useRef<HTMLDivElement>(null)
@@ -783,6 +796,8 @@ export function Grid({
           const ci = cols.findIndex((x) => x.i === c.i)
           const isFrozen = ci >= 0 && ci < frozen
           const isFreezeEdge = frozen > 0 && ci === frozen - 1
+          const conditions = filters.get(c.i)
+          const filterHint = conditions && 'Filtro activo en ' + c.name + ': ' + conditions.join(' · ')
           const sortIdx = sorts.findIndex((s) => s.column === c.i)
           const sortEntry = sortIdx >= 0 ? sorts[sortIdx] : undefined
           const dropClass = dropTarget?.col === c.i ? (dropTarget.after ? ' drop-after' : ' drop-before') : ''
@@ -820,6 +835,7 @@ export function Grid({
               className={
                 'th' +
                 (sortEntry ? ' sorted' : '') +
+                (conditions ? ' filtered' : '') +
                 (isFrozen ? ' frozen' : '') +
                 (isFreezeEdge ? ' freeze-edge' : '') +
                 dropClass
@@ -827,6 +843,8 @@ export function Grid({
               style={{ width: c.w, left: c.left }}
             >
               <button
+                title={filterHint}
+                aria-description={filterHint}
                 onContextMenu={(e) => {
                   e.preventDefault()
                   const r = e.currentTarget.getBoundingClientRect()
@@ -849,7 +867,7 @@ export function Grid({
                   })
                 }}
               >
-                <ColIcon kind={c.kind} />
+                {conditions ? <Filter className="filtermark" aria-hidden="true" /> : <ColIcon kind={c.kind} />}
                 <span className="ellipsis">{c.name}</span>
                 {sortEntry ? (
                   <>

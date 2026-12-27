@@ -1,4 +1,4 @@
-# Funcionalidades implementadas — Folio CSV 2.0.0
+# Funcionalidades implementadas — Folio CSV 2.0.1
 
 ## 1. Motor de lectura, formatos y codificaciones
 
@@ -15,6 +15,7 @@
 
 - Búsqueda global con opción de distinguir mayúsculas, combinable con filtros avanzados.
 - Editor de filtros con grupos combinables por Y / O, operadores de texto, rangos numéricos (con punto o coma), fechas ISO y `DD/MM/AAAA`, listas con sugerencias (`es uno de` / `no es uno de`), vacíos y expresiones regulares.
+- Las columnas con filtros activos muestran un embudo y una línea de color en la cabecera. Al pasar el cursor se pueden consultar los criterios de esa columna.
 - Cronómetro de consulta con indicador de método (paralelo, secuencial, incremental o caché) y cancelación de consultas en curso.
 - Ordenación por una o **varias columnas** (``Mayús + clic`` en cabecera o diálogo **Ordenar**), con ordenación externa en disco para tablas grandes.
 - Fijar columnas a la izquierda, reordenar columnas (arrastrando o desde menú), ocultar/mostrar columnas y ajustar altura de filas.
@@ -55,4 +56,4 @@
 - Copia de fila o selección como **JSON**, **Markdown** o `SQL INSERT` desde el menú de fila. JSON y SQL conservan los enteros fuera del rango seguro como texto. La copia de rangos admite hasta 5.000 celdas y la recuperación de valores completos desde el motor tiene un límite de 32 MiB. Si se supera un límite, se avisa sin copiar datos parciales.
 - **Archivos recientes** con hasta 10 entradas en la barra lateral y 5 en la pantalla de inicio. La barra lateral permite borrar una entrada o vaciar la lista.
 - **8 temas visuales** (Claro, Papel, Glaciar, Alto contraste, Oscuro, Noche nórdica, Grafito cálido y Medianoche, más automático del sistema) y atajos de teclado.
-- Aplicación de escritorio local para **macOS** (universal Intel y Apple Silicon) y **Windows x64** portable. La suite habitual incluye 212 pruebas, 142 de Rust y 70 de Playwright. La prueba adicional de 5 GB se activa con `FOLIO_5GB`. El repositorio incluye flujos de integración y publicación en GitHub Actions.
+- Aplicación de escritorio local para **macOS** (universal Intel y Apple Silicon) y **Windows x64** portable. La suite habitual incluye 213 pruebas, 142 de Rust y 71 de Playwright. La prueba adicional de 5 GB se activa con `FOLIO_5GB`. El repositorio incluye flujos de integración y publicación en GitHub Actions.

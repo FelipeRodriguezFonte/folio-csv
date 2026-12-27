@@ -1553,10 +1553,10 @@ fn batch_replacement_preserves_numeric_order_on_edit_undo_redo_and_export() {
     assert_eq!(values(), ["1", "11", "12", "21"]);
     d.history(true).unwrap();
     assert_eq!(values(), ["9", "21", "91", "92"]);
-    let out = NamedTempFile::new().unwrap();
-    d.save(out.path(), true).unwrap();
+    let out = NamedTempFile::new().unwrap().into_temp_path();
+    d.save(&out, true).unwrap();
     assert_eq!(
-        std::fs::read_to_string(out.path()).unwrap(),
+        std::fs::read_to_string(&out).unwrap(),
         "n\n9\n21\n91\n92\n"
     );
 }
@@ -1654,9 +1654,9 @@ fn exact_group_filter_and_tsv_export_keep_case_tabs_and_newlines() {
         )
         .unwrap();
     assert_eq!(status.count, 1);
-    let out = NamedTempFile::new().unwrap();
+    let out = NamedTempFile::new().unwrap().into_temp_path();
     d.save_with(
-        out.path(),
+        &out,
         SaveOptions {
             format: Some("tsv".into()),
             filtered: true,
@@ -1666,7 +1666,7 @@ fn exact_group_filter_and_tsv_export_keep_case_tabs_and_newlines() {
     )
     .unwrap();
     assert_eq!(
-        std::fs::read(out.path()).unwrap(),
+        std::fs::read(&out).unwrap(),
         b"\xef\xbb\xbfnote\tkey\n\"a\tb\nc\"\tALFA\n"
     );
 }

@@ -182,10 +182,10 @@ fn excel_multisheet_preview_switch_sheet_and_xlsx_export_roundtrip() {
         .unwrap_err();
     assert!(overwrite_err.contains("original"), "{overwrite_err}");
 
-    let out = Builder::new().suffix(".xlsx").tempfile().unwrap();
+    let out = Builder::new().suffix(".xlsx").tempfile().unwrap().into_temp_path();
     let written = d
         .save_with(
-            out.path(),
+            &out,
             SaveOptions {
                 format: Some("xlsx".into()),
                 ..Default::default()
@@ -194,7 +194,7 @@ fn excel_multisheet_preview_switch_sheet_and_xlsx_export_roundtrip() {
         .unwrap();
     assert_eq!(written, 2);
 
-    let reopened = open_path(out.path(), Format::default());
+    let reopened = open_path(&out, Format::default());
     assert_eq!(reopened.status().total, 2);
     assert_eq!(reopened.cell(0, 1).unwrap(), "Sevilla");
     // Leading-zero postal code MUST remain "08001" (not numeric 8001).
@@ -325,10 +325,10 @@ fn parquet_preview_open_filter_groupby_and_export() {
     assert_eq!(grp.groups.len(), 3);
 
     // Export Parquet -> XLSX and CSV cleanly.
-    let out_xlsx = Builder::new().suffix(".xlsx").tempfile().unwrap();
+    let out_xlsx = Builder::new().suffix(".xlsx").tempfile().unwrap().into_temp_path();
     let n_xlsx = d
         .save_with(
-            out_xlsx.path(),
+            &out_xlsx,
             SaveOptions {
                 format: Some("xlsx".into()),
                 ..Default::default()
@@ -336,15 +336,15 @@ fn parquet_preview_open_filter_groupby_and_export() {
         )
         .unwrap();
     assert_eq!(n_xlsx, 3);
-    let back = open_path(out_xlsx.path(), Format::default());
+    let back = open_path(&out_xlsx, Format::default());
     assert_eq!(back.status().total, 3);
     assert_eq!(back.cell(1, 0).unwrap(), "Vigo");
     assert_eq!(back.cell(1, 1).unwrap(), "25");
 
-    let out_csv = Builder::new().suffix(".csv").tempfile().unwrap();
+    let out_csv = Builder::new().suffix(".csv").tempfile().unwrap().into_temp_path();
     let n_csv = d
         .save_with(
-            out_csv.path(),
+            &out_csv,
             SaveOptions {
                 format: Some("csv".into()),
                 ..Default::default()
@@ -393,10 +393,10 @@ fn xlsx_preserves_large_identifiers_and_explicit_trailing_empty_rows() {
     f.write_all(b"code,zip\n9007199254740993,08001\n1234567890123456,10000\n,\n,\n")
         .unwrap();
     let doc = open_path(f.path(), Format::default());
-    let out = Builder::new().suffix(".xlsx").tempfile().unwrap();
+    let out = Builder::new().suffix(".xlsx").tempfile().unwrap().into_temp_path();
     assert_eq!(
         doc.save_with(
-            out.path(),
+            &out,
             SaveOptions {
                 format: Some("xlsx".into()),
                 ..Default::default()
@@ -405,7 +405,7 @@ fn xlsx_preserves_large_identifiers_and_explicit_trailing_empty_rows() {
         .unwrap(),
         4
     );
-    let back = open_path(out.path(), Format::default());
+    let back = open_path(&out, Format::default());
     assert_eq!(back.status().total, 4);
     assert_eq!(back.row_values(0).unwrap(), ["9007199254740993", "08001"]);
     assert_eq!(back.row_values(1).unwrap(), ["1234567890123456", "10000"]);
