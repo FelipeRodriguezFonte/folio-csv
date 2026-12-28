@@ -532,6 +532,7 @@ export type ChartData = {
   correlation: number | null
 }
 export type SqlTableInfo = {
+  rowLimit: number
   id: number
   name: string
   alias: string

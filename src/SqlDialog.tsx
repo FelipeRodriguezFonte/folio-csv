@@ -1,23 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
-import { AlertTriangle, Database } from 'lucide-react'
+import { AlertTriangle, CircleHelp, Database } from 'lucide-react'
+import { filterSuggestion, quoteIdent, SqlHelp, TableLimit, type TableFilter } from './SqlHelp'
 import { Dialog } from './controls'
-import {
-  type Doc,
-  type SqlResult,
-  type SqlTableInfo,
-  n,
-  request,
-  tsvLine,
-} from './model'
+import { type Doc, type SqlResult, type SqlTableInfo, n, request, tsvLine } from './model'
 
 const HISTORY_KEY = 'sql_history'
 const MAX_HISTORY = 20
 const PAGE_SIZE = 100
-
-function quoteIdent(name: string): string {
-  return '"' + name.replaceAll('"', '""') + '"'
-}
 
 function loadHistory(): string[] {
   try {
@@ -43,16 +33,19 @@ function saveHistory(items: string[]) {
 
 export function SqlDialog({
   doc,
+  onFilter,
   onOpenResult,
   close,
 }: {
   doc: Doc
-  docs: Doc[]
+  onFilter: TableFilter
   onOpenResult: (path: string) => void
   close: () => void
 }) {
   const [tables, setTables] = useState<SqlTableInfo[]>([])
   const [sql, setSql] = useState('')
+  const [helpOpen, setHelpOpen] = useState(false)
+  const suggestion = filterSuggestion(sql, tables)
   const [result, setResult] = useState<SqlResult | null>(null)
   const [page, setPage] = useState(0)
   const [busy, setBusy] = useState(false)
@@ -72,9 +65,7 @@ export function SqlDialog({
         if (!alive.current) return
         setTables(list)
         if (list.length > 0) {
-          setSql((prev) =>
-            prev.trim() ? prev : `SELECT * FROM ${quoteIdent(list[0].alias)} LIMIT 50`,
-          )
+          setSql((prev) => (prev.trim() ? prev : `SELECT * FROM ${quoteIdent(list[0].alias)} LIMIT 50`))
         }
       })
       .catch((e) => {
@@ -100,6 +91,20 @@ export function SqlDialog({
     })
   }
 
+  const edit = (query: string) => {
+    setSql(query)
+    setError('')
+    setMessage('')
+    setExportedPath(null)
+    setResult(null)
+  }
+
+  const applyQuery = (query: string) => {
+    edit(query)
+    setHelpOpen(false)
+    editorRef.current?.focus()
+  }
+
   const insertSnippet = (snippet: string) => {
     if (busy) return
     const el = editorRef.current
@@ -111,7 +116,7 @@ export function SqlDialog({
     const end = el.selectionEnd ?? sql.length
     // Place the caret now so the next keystroke cannot race a deferred selection.
     el.setRangeText(snippet, start, end, 'end')
-    setSql(el.value)
+    edit(el.value)
     el.focus()
   }
 
@@ -128,6 +133,10 @@ export function SqlDialog({
   const run = async () => {
     if (busy) return
     const trimmed = sql.trim()
+    if (suggestion) {
+      setError('Falta la tabla antes del filtro. Revisa la sugerencia del editor.')
+      return
+    }
     if (!trimmed) {
       setError('Escribe una consulta SELECT.')
       return
@@ -242,6 +251,7 @@ export function SqlDialog({
                   </button>
                   <span className="hint">
                     {t.name} · {n(t.rows)} filas
+                    {t.rows > t.rowLimit && <strong> · Límite SQL de {n(t.rowLimit)} filas</strong>}
                   </span>
                 </div>
                 <div className="formulachips">
@@ -254,9 +264,7 @@ export function SqlDialog({
                       title={`Insertar ${t.alias}.${c}`}
                       onClick={() =>
                         insertSnippet(
-                          tables.length > 1
-                            ? `${quoteIdent(t.alias)}.${quoteIdent(c)}`
-                            : quoteIdent(c),
+                          tables.length > 1 ? `${quoteIdent(t.alias)}.${quoteIdent(c)}` : quoteIdent(c),
                         )
                       }
                     >
@@ -279,7 +287,7 @@ export function SqlDialog({
                 value=""
                 onChange={(e) => {
                   const found = samples.find((s) => s.label === e.target.value)
-                  if (found) setSql(found.query)
+                  if (found) applyQuery(found.query)
                 }}
               >
                 <option value="">Elegir ejemplo…</option>
@@ -299,7 +307,7 @@ export function SqlDialog({
                 disabled={busy}
                 value=""
                 onChange={(e) => {
-                  if (e.target.value) setSql(e.target.value)
+                  if (e.target.value) applyQuery(e.target.value)
                 }}
               >
                 <option value="">Consultas recientes…</option>
@@ -311,7 +319,20 @@ export function SqlDialog({
               </select>
             </label>
           )}
+          {tables.length > 0 && (
+            <button
+              type="button"
+              className={'btn sqlhelpbtn' + (helpOpen ? ' on' : '')}
+              aria-expanded={helpOpen}
+              onClick={() => setHelpOpen(!helpOpen)}
+            >
+              <CircleHelp /> Ayuda SQL
+            </button>
+          )}
         </div>
+        {helpOpen && tables.length > 0 && (
+          <SqlHelp activeId={doc.id} onFilter={onFilter} tables={tables} busy={busy} apply={applyQuery} />
+        )}
 
         <label>
           Consulta SQL (solo lectura · ⌘/Ctrl+Enter para ejecutar)
@@ -325,7 +346,7 @@ export function SqlDialog({
             spellCheck={false}
             placeholder="SELECT * FROM tabla LIMIT 50"
             value={sql}
-            onChange={(e) => setSql(e.target.value)}
+            onChange={(e) => edit(e.target.value)}
             onKeyDown={(e) => {
               if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
                 e.preventDefault()
@@ -335,16 +356,36 @@ export function SqlDialog({
           />
         </label>
 
+        {suggestion && (
+          <div className="sqlhelp" role="status">
+            <span>
+              Después de <b>FROM</b> va la tabla. Para filtrar, usa <b>WHERE</b>, un solo <b>=</b> y el texto
+              entre comillas simples.
+            </span>
+            <code className="sqlpreview">{suggestion.query}</code>
+            <TableLimit
+              table={suggestion.table}
+              column={suggestion.index}
+              value={suggestion.value}
+              busy={busy}
+              onFilter={suggestion.table.id === doc.id ? onFilter : undefined}
+            />
+            <button
+              type="button"
+              className="btn"
+              disabled={busy}
+              onClick={() => applyQuery(suggestion.query)}
+            >
+              Aplicar sugerencia
+            </button>
+          </div>
+        )}
+
         <div className="replacechecks diffactions">
           <button type="button" className="btn primary" disabled={busy} onClick={() => void run()}>
             {busy ? 'Ejecutando…' : 'Ejecutar'}
           </button>
-          <button
-            type="button"
-            className="btn"
-            disabled={busy || !result}
-            onClick={() => void copyTsv()}
-          >
+          <button type="button" className="btn" disabled={busy || !result} onClick={() => void copyTsv()}>
             Copiar TSV
           </button>
           <button
@@ -408,15 +449,14 @@ export function SqlDialog({
             {result.truncated && (
               <div className="readwarning" role="status">
                 <AlertTriangle />
-                Se muestran las primeras {n(result.rows.length)} de {n(result.totalRows)} filas. Usa
-                Exportar CSV o JSON para guardar el 100%.
+                Se muestran las primeras {n(result.rows.length)} de {n(result.totalRows)} filas. Usa Exportar
+                CSV o JSON para guardar el 100%.
               </div>
             )}
             {totalPages > 1 && (
               <div className="replacechecks diffactions">
                 <span className="hint">
-                  Filas {n(pageStart + 1)}–{n(pageStart + visibleRows.length)} de{' '}
-                  {n(result.rows.length)}
+                  Filas {n(pageStart + 1)}–{n(pageStart + visibleRows.length)} de {n(result.rows.length)}
                 </span>
                 <button
                   type="button"

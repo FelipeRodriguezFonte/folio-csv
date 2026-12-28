@@ -1954,3 +1954,59 @@ test('el botón de cancelar apertura mantiene el contraste en todos los temas', 
   await cancel.press('Enter')
   await expect(cancel).toBeHidden()
 })
+
+test('la consola SQL propone corregir FROM con una columna JSON sin ejecutar el cambio', async ({ page }) => {
+  await openTable(
+    page,
+    JSON.stringify([{ cliente: { comunidad: 'Madrid' } }, { cliente: { comunidad: 'Galicia' } }]),
+  )
+  const d = await analysisDialog(page, 'Consola SQL…')
+  const editor = d.getByLabel('Editor SQL')
+  await editor.fill('SELECT * FROM "cliente.comunidad" == "Madrid"')
+  await expect(d.locator('.sqlpreview')).toHaveText(
+    `SELECT * FROM "separadores" WHERE "cliente.comunidad" = 'Madrid'`,
+  )
+  await d.getByRole('button', { name: 'Ejecutar', exact: true }).click()
+  await expect(d.getByRole('alert')).toContainText('Falta la tabla')
+  await d.getByRole('button', { name: 'Aplicar sugerencia' }).click()
+  await expect(d.locator('.grouptable')).toHaveCount(0)
+  await d.getByRole('button', { name: 'Ejecutar', exact: true }).click()
+  await expect(d.locator('.grouptable tbody td')).toHaveText(['Madrid'])
+  await editor.fill(`SELECT * FROM "separadores" WHERE "cliente.comunidad" = 'A == B'`)
+  await expect(d.getByRole('button', { name: 'Aplicar sugerencia' })).toHaveCount(0)
+  await expect(d.locator('.grouptable')).toHaveCount(0)
+})
+
+test('la ayuda SQL crea filtros literales y recuentos con las tablas abiertas', async ({ page }) => {
+  await openTable(page, "id;cliente.nombre\n1;O'Neil_10%\n2;O'NeilA10x\n3;O'Neil_10%\n")
+  const d = await analysisDialog(page, 'Consola SQL…')
+  const help = d.getByRole('button', { name: 'Ayuda SQL' })
+  await help.click()
+  const guide = d.getByRole('region', { name: 'Crear una consulta' })
+  await guide.getByLabel('Tabla', { exact: true }).selectOption('1')
+  await expect(guide.getByLabel('Columna')).toContainText('Ciudad')
+  await guide.getByLabel('Tabla', { exact: true }).selectOption('0')
+  await guide.getByLabel('Columna').selectOption({ label: 'cliente.nombre' })
+  await guide.getByLabel('Operación').selectOption('contains')
+  await guide.getByLabel('Valor', { exact: true }).fill("O'Neil_10%")
+  await expect(d.getByLabel('Editor SQL')).toHaveValue('SELECT * FROM "separadores" LIMIT 50')
+  await guide.getByRole('button', { name: 'Usar consulta' }).click()
+  await d.getByRole('button', { name: 'Ejecutar', exact: true }).click()
+  await expect(d.locator('.grouptable tbody tr')).toHaveCount(2)
+  await help.click()
+  await guide.getByLabel('Columna').selectOption({ label: 'cliente.nombre' })
+  await guide.getByLabel('Operación').selectOption('count')
+  await guide.getByRole('button', { name: 'Usar consulta' }).click()
+  await d.getByRole('button', { name: 'Ejecutar', exact: true }).click()
+  await expect(d.locator('.grouptable tbody tr').first().locator('td')).toHaveText(["O'Neil_10%", '2'])
+})
+
+test('la ayuda SQL permite filtrar un archivo grande que supera el límite del motor', async ({ page }) => {
+  await expect(page.locator('.resultcount')).toHaveText('1.000.000 filas')
+  const d = await analysisDialog(page, 'Consola SQL…')
+  await expect(d.getByLabel('Tablas disponibles')).toContainText('Límite SQL de 500.000 filas')
+  await d.getByLabel('Editor SQL').fill('SELECT * FROM "Ciudad" == "Sevilla"')
+  await d.getByRole('button', { name: 'Filtrar en la tabla' }).click()
+  await expect(d).toBeHidden()
+  await expect(page.locator('.resultcount')).toHaveText('500.000 de 1.000.000 filas')
+})

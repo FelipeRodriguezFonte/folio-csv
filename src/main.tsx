@@ -1696,7 +1696,10 @@ function App() {
           {modal === 'sql' && (
             <SqlDialog
               doc={doc}
-              docs={docs}
+              onFilter={(column, value) => {
+                close()
+                apply(restrictToValue(doc.query, column, value))
+              }}
               onOpenResult={(path) => void open(path)}
               close={close}
             />

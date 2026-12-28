@@ -34,6 +34,7 @@ pub struct SqlTableInfo {
     pub alias: String,
     pub columns: Vec<String>,
     pub rows: u64,
+    pub row_limit: usize,
 }
 
 /// Result returned to the UI (rows capped at `SQL_UI_ROW_CAP`).
@@ -137,6 +138,7 @@ pub fn list_sql_tables(sources: &[SqlSource]) -> Vec<SqlTableInfo> {
                 alias,
                 columns: info.columns.into_iter().map(|c| c.name).collect(),
                 rows: info.status.total,
+                row_limit: SQL_MAX_ROWS,
             }
         })
         .collect()

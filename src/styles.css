@@ -2765,3 +2765,39 @@ select.mode {
     gap: 5px;
   }
 }
+
+.sqlhelpbtn {
+  align-self: end;
+  justify-self: start;
+  color: var(--brand);
+}
+.sqlhelp {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  background: var(--header);
+}
+.sqlhelp .sqlbar {
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+}
+.sqlhelp label,
+.sqlhelp select,
+.sqlhelp input {
+  min-width: 0;
+}
+.sqlhelp .replacechecks {
+  align-items: center;
+}
+.sqlhelp > button {
+  justify-self: start;
+}
+.sqlpreview {
+  padding: 8px 10px;
+  background: var(--bg);
+  color: var(--ink);
+  border-radius: 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
