@@ -255,7 +255,7 @@ impl Document {
             encoding: self.encoding,
             latin: self.latin,
             json_kind: self.json_kind,
-            flatten: self.flatten,
+            json_depth: self.json_depth,
             source_kind: self.source_kind.clone(),
             sheet: self.sheet.clone(),
             compressed: self.compressed,

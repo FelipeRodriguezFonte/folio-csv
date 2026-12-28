@@ -219,6 +219,7 @@ impl Delimiter {
             no_header,
             kind: None,
             flatten: None,
+            json_depth: None,
             sheet: None,
             compressed: false,
         }

@@ -6,6 +6,7 @@ export type Format = {
   noHeader: boolean
   kind?: 'csv' | 'json' | 'json_root' | 'jsonl' | 'xlsx' | 'parquet' | null
   flatten?: boolean
+  jsonDepth?: number | null
   sheet?: string | null
   compressed?: boolean
 }
@@ -813,9 +814,11 @@ export function separatorLabel(f: Format) {
   const gz = f.compressed ? ' · GZ' : ''
   if (f.kind === 'xlsx') return 'Excel' + (f.sheet ? ' · ' + f.sheet : '')
   if (f.kind === 'parquet') return 'Parquet'
-  if (f.kind === 'json_root') return 'JSON · Objeto completo' + gz
-  if (f.kind === 'json') return 'JSON' + (f.flatten === false ? ' · 1 nivel' : ' · Aplanado') + gz
-  if (f.kind === 'jsonl') return 'JSON Lines' + (f.flatten === false ? ' · 1 nivel' : ' · Aplanado') + gz
+  if (isJsonFormat(f)) {
+    const name = f.kind === 'json_root' ? 'JSON · Objeto completo' : f.kind === 'jsonl' ? 'JSON Lines' : 'JSON'
+    const depth = f.jsonDepth ?? (f.flatten === false ? 1 : 3)
+    return name + ' · ' + depth + (depth === 1 ? ' nivel' : ' niveles') + gz
+  }
   if (f.collapseSpaces) return 'Uno o más espacios' + gz
   const sep = f.separator
   if (sep === null) return 'Automático' + gz

@@ -191,20 +191,26 @@ export function ImportDialog({
                 </label>
               </div>
               {isJson ? (
-                <label className="check">
-                  <input
-                    type="checkbox"
-                    checked={f.flatten !== false}
-                    onChange={(e) =>
-                      set({
-                        ...f,
-                        kind: (preview?.format.kind ?? f.kind) || 'json',
-                        flatten: e.target.checked,
-                      })
-                    }
-                  />
-                  Aplanar objetos anidados (hasta 3 niveles)
-                </label>
+                <div className="readoptions">
+                  <label>
+                    Profundidad del JSON
+                    <select
+                      value={f.jsonDepth ?? (f.flatten === false ? 1 : 3)}
+                      onChange={(e) => {
+                        const depth = Number(e.target.value)
+                        set({ ...f, kind, jsonDepth: depth, flatten: depth > 1 })
+                      }}
+                    >
+                      <option value={1}>1 nivel</option>
+                      {[2, 3, 4, 5, 6, 7, 8].map((depth) => (
+                        <option key={depth} value={depth}>
+                          {depth} niveles{depth === 3 ? ' (predeterminado)' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <div className="hint">Las listas y los objetos más profundos se conservan en una celda.</div>
+                </div>
               ) : (
                 <label className="check">
                   <input

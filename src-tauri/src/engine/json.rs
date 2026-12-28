@@ -1,11 +1,23 @@
 // Streaming JSON (array of objects, API wrappers, single object) and JSON Lines
-// (NDJSON) reader, bounded-depth flattener (max 3 levels), and typed JSON exporter.
+// (NDJSON) reader, bounded-depth flattener, and typed JSON exporter.
 use super::*;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader};
 
-pub(super) const MAX_FLATTEN_DEPTH: usize = 3;
+const MAX_FLATTEN_DEPTH: usize = 8;
+
+pub(super) fn flatten_depth(format: &Format) -> Result<usize> {
+    let depth = format
+        .json_depth
+        .unwrap_or(if format.flatten == Some(false) { 1 } else { 3 });
+    if !(1..=MAX_FLATTEN_DEPTH).contains(&depth) {
+        return Err(format!(
+            "La profundidad del JSON debe estar entre 1 y {MAX_FLATTEN_DEPTH}."
+        ));
+    }
+    Ok(depth)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum JsonKind {
@@ -151,58 +163,38 @@ fn trim_ascii_start(mut b: &[u8]) -> &[u8] {
     b
 }
 
-pub(super) fn flatten_record(value: &Value, flatten: bool) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    let max_depth = if flatten { MAX_FLATTEN_DEPTH } else { 1 };
-    flatten_into(value, "", 0, max_depth, &mut out);
-    out
-}
-
-fn flatten_into(
-    value: &Value,
-    prefix: &str,
-    depth: usize,
-    max_depth: usize,
-    out: &mut BTreeMap<String, String>,
+// Reuse a single escaped path. Schema discovery only needs keys, so avoid
+// serializing nested objects and arrays until the row is actually written.
+fn visit_fields<'a>(
+    value: &'a Value,
+    path: &mut String,
+    remaining: usize,
+    emit: &mut impl FnMut(&str, &'a Value),
 ) {
-    match value {
-        Value::Object(map) => {
-            if map.is_empty() {
-                if !prefix.is_empty() {
-                    out.insert(prefix.to_owned(), "{}".into());
+    if let Value::Object(map) = value {
+        if remaining > 0 && (!map.is_empty() || path.is_empty()) {
+            let start = path.len();
+            for (key, child) in map {
+                if start > 0 {
+                    path.push('.');
                 }
-            } else if depth < max_depth {
-                for (k, v) in map {
-                    // Escape path components before joining, even when a literal
-                    // dotted key and its nested counterpart occur in different rows.
-                    let component = if k.is_empty() {
-                        r"\0".to_owned()
-                    } else {
-                        k.replace('\\', r"\\").replace('.', r"\.")
-                    };
-                    let key = if prefix.is_empty() {
-                        component
-                    } else {
-                        format!("{prefix}.{component}")
-                    };
-                    flatten_into(v, &key, depth + 1, max_depth, out);
+                if key.is_empty() {
+                    path.push_str(r"\0");
+                } else {
+                    for ch in key.chars() {
+                        if matches!(ch, '\\' | '.') {
+                            path.push('\\');
+                        }
+                        path.push(ch);
+                    }
                 }
-            } else {
-                out.insert(
-                    prefix.to_owned(),
-                    serde_json::to_string(value).unwrap_or_default(),
-                );
+                visit_fields(child, path, remaining - 1, emit);
+                path.truncate(start);
             }
-        }
-        _ => {
-            let key = if prefix.is_empty() {
-                "valor".to_owned()
-            } else {
-                prefix.to_owned()
-            };
-            out.insert(key, value_to_cell(value));
+            return;
         }
     }
+    emit(if path.is_empty() { "valor" } else { path }, value);
 }
 
 // Keep familiar names (including literal dots) when they identify a single
@@ -490,6 +482,50 @@ fn stream_root_object_or_wrapper_prefix(
     }
 }
 
+// A preview may end halfway through a line. Full reads must validate the
+// final record even when the file has no trailing newline.
+fn read_json_lines(
+    mut reader: impl BufRead,
+    sample_limit: Option<usize>,
+    mut on_item: impl FnMut(Value) -> Result<()>,
+) -> Result<bool> {
+    let mut line = String::new();
+    let mut number = 0usize;
+    let mut records = 0usize;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).map_err(err)? == 0 {
+            return Ok(false);
+        }
+        number += 1;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str(trimmed) {
+            Ok(value) => on_item(value)?,
+            Err(_) if sample_limit.is_some() && !line.ends_with('\n') => {
+                return Ok(true);
+            }
+            Err(e) => {
+                let message = e.to_string();
+                let reason = message
+                    .rsplit_once(" at line ")
+                    .map_or(message.as_str(), |(text, _)| text);
+                let offset = line.len() - line.trim_start().len() + e.column().saturating_sub(1);
+                let column = line[..line.floor_char_boundary(offset)].chars().count() + 1;
+                return Err(format!(
+                    "JSONL no válido en la línea {number}, columna {column}: {reason}"
+                ));
+            }
+        }
+        records += 1;
+        if sample_limit == Some(records) {
+            return Ok(false);
+        }
+    }
+}
+
 fn stream_json_prefix(
     bytes: &[u8],
     kind: JsonKind,
@@ -512,37 +548,7 @@ fn stream_json_prefix(
             Err(e) if e.is_eof() => Ok(true),
             Err(e) => Err(format!("JSON no válido: {e}")),
         },
-        JsonKind::Lines => {
-            let mut cursor = std::io::Cursor::new(slice);
-            let mut line = String::new();
-            let mut count = 0usize;
-            loop {
-                line.clear();
-                let n = cursor.read_line(&mut line).map_err(err)?;
-                if n == 0 {
-                    return Ok(false);
-                }
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                match serde_json::from_str::<Value>(trimmed) {
-                    Ok(v) => {
-                        on_item(v)?;
-                        count += 1;
-                        if count >= limit {
-                            return Ok(false);
-                        }
-                    }
-                    Err(e) => {
-                        if !line.ends_with('\n') {
-                            return Ok(true);
-                        }
-                        return Err(format!("Línea JSON no válida: {e}"));
-                    }
-                }
-            }
-        }
+        JsonKind::Lines => read_json_lines(std::io::Cursor::new(slice), Some(limit), on_item),
         JsonKind::Array => {
             let trimmed = trim_ascii_start(slice);
             let Some(&first) = trimmed.first() else {
@@ -742,23 +748,7 @@ fn stream_json<R: BufRead>(
             }
             on_item(value)
         }
-        JsonKind::Lines => {
-            let mut line = String::new();
-            loop {
-                line.clear();
-                let n = r.read_line(&mut line).map_err(err)?;
-                if n == 0 {
-                    return Ok(());
-                }
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let v = serde_json::from_str::<Value>(trimmed)
-                    .map_err(|e| format!("Línea JSON no válida: {e}"))?;
-                on_item(v)?;
-            }
-        }
+        JsonKind::Lines => read_json_lines(r, None, on_item).map(|_| ()),
         JsonKind::Array => {
             let mut de = serde_json::Deserializer::from_reader(r);
             use serde::de::DeserializeSeed;
@@ -783,7 +773,7 @@ pub(super) fn preview_json(
     const ROWS: usize = 6;
     const COLUMNS: usize = 48;
     const CELL: usize = 180;
-    let flatten = format.flatten.unwrap_or(true);
+    let depth = flatten_depth(format)?;
     let mut records = Vec::new();
     let mut col_names = Vec::new();
     let mut seen = HashSet::new();
@@ -798,7 +788,10 @@ pub(super) fn preview_json(
         if records.len() >= ROWS {
             return Ok(());
         }
-        let flat = flatten_record(&val, flatten);
+        let mut flat = BTreeMap::new();
+        visit_fields(&val, &mut String::new(), depth, &mut |key, value| {
+            flat.insert(key.to_owned(), value_to_cell(value));
+        });
         for k in flat.keys() {
             if seen.insert(k.clone()) {
                 col_names.push(k.clone());
@@ -846,7 +839,8 @@ pub(super) fn preview_json(
             encoding: Some(encoding.label().into()),
             no_header: false,
             kind: Some(kind.label().into()),
-            flatten: Some(flatten),
+            flatten: Some(depth > 1),
+            json_depth: Some(depth),
             sheet: None,
             compressed: false,
         },
@@ -866,7 +860,7 @@ pub(super) fn transcode_json(
     mut open_stream: impl FnMut() -> Result<Box<dyn Source>>,
     kind: JsonKind,
     encoding: Encoding,
-    flatten: bool,
+    depth: usize,
 ) -> Result<(tempfile::NamedTempFile, u64)> {
     // Both schema discovery and row conversion need a fresh UTF-8 reader.
     let converted = if encoding != Encoding::Utf8 {
@@ -887,19 +881,24 @@ pub(super) fn transcode_json(
     let mut columns = Vec::new();
     let mut seen = HashSet::new();
     let mut count = 0u64;
+    let mut path = String::new();
     {
         let mut r = make_reader()?;
         stream_json(&mut r, kind, |val| {
-            let flat = flatten_record(&val, flatten);
-            for k in flat.into_keys() {
-                if seen.insert(k.clone()) {
-                    columns.push(k);
+            let start = columns.len();
+            visit_fields(&val, &mut path, depth, &mut |key, _| {
+                if !seen.contains(key) {
+                    seen.insert(key.to_owned());
+                    columns.push(key.to_owned());
                 }
-            }
+            });
+            // Keep the preview's lexical order within each newly discovered group.
+            columns[start..].sort_unstable();
             count += 1;
             Ok(())
         })?;
     }
+    drop(seen);
     if count == 0 || columns.is_empty() {
         return Err("El archivo JSON no contiene registros.".into());
     }
@@ -917,12 +916,23 @@ pub(super) fn transcode_json(
             row.push_field(col.as_bytes());
         }
         w.write_byte_record(&row).map_err(err)?;
+        let positions: HashMap<_, _> = columns
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.as_str(), i))
+            .collect();
+        let mut cells = vec![String::new(); columns.len()];
         let mut r = make_reader()?;
         stream_json(&mut r, kind, |val| {
-            let flat = flatten_record(&val, flatten);
+            visit_fields(&val, &mut path, depth, &mut |key, value| {
+                if let Some(&i) = positions.get(key) {
+                    cells[i] = value_to_cell(value);
+                }
+            });
             row.clear();
-            for col in &columns {
-                row.push_field(flat.get(col).map_or(&[][..], |s| s.as_bytes()));
+            for cell in &mut cells {
+                row.push_field(cell.as_bytes());
+                *cell = String::new();
             }
             w.write_byte_record(&row).map_err(err)?;
             Ok(())

@@ -1,4 +1,4 @@
-# Funcionalidades implementadas — Folio CSV 2.0.1
+# Funcionalidades implementadas — Folio CSV 2.0.2
 
 ## 1. Motor de lectura, formatos y codificaciones
 
@@ -6,7 +6,7 @@
 - Detección automática de coma, punto y coma, tabulador, barra vertical, dos puntos, almohadilla, virgulilla, espacio simple, uno o más espacios y separadores dobles (`||` y `::`). Se pueden elegir manualmente esos separadores u otros literales, como «<|>», «%%» o «§».
 - Soporte de codificaciones UTF-8, Windows-1252, UTF-16LE y UTF-16BE (en streaming).
 - Vista previa de archivos de texto antes de abrir o al releer. Examina hasta 128 KiB y avisa si detecta una sola columna, filas desiguales o registros truncados. Excel lee la hoja seleccionada completa.
-- **JSON** y **JSON Lines** (.jsonl y .ndjson) con aplanado opcional de objetos anidados hasta 3 niveles. En la vista previa se puede elegir entre las filas de una respuesta de API y el objeto completo, incluidos sus campos y listas. Si una clave literal con puntos coincide con una ruta anidada, se escapa el punto literal para conservar ambas.
+- **JSON** y **JSON Lines** (.jsonl y .ndjson) con profundidad configurable de 1 a 8 niveles (3 por defecto) y localización de errores por línea y columna en JSON Lines. En la vista previa se puede elegir entre las filas de una respuesta de API y el objeto completo, incluidos sus campos y listas. Si una clave literal con puntos coincide con una ruta anidada, se escapa el punto literal para conservar ambas.
 - Lectura directa de archivos comprimidos **Gzip** (`.csv.gz`, `.tsv.gz`, `.json.gz`, `.jsonl.gz`), incluido gzip multi-miembro, con apertura cancelable y un máximo de 8 GiB descomprimidos por archivo.
 - Lectura de libros **Excel** (.xlsx, .xlsm, .xlsb, .xls y .ods) con selector de hoja, detección de la primera hoja con datos y soporte de fechas. La apertura y la vista previa de XLSX y XLSM limitan el rectángulo de datos a 8.000.000 de celdas.
 - Lectura de **Apache Parquet** (`.parquet`) con compresión Snappy, Brotli, Gzip y LZ4. Los archivos con compresión Zstd muestran un aviso explícito.
@@ -56,4 +56,4 @@
 - Copia de fila o selección como **JSON**, **Markdown** o `SQL INSERT` desde el menú de fila. JSON y SQL conservan los enteros fuera del rango seguro como texto. La copia de rangos admite hasta 5.000 celdas y la recuperación de valores completos desde el motor tiene un límite de 32 MiB. Si se supera un límite, se avisa sin copiar datos parciales.
 - **Archivos recientes** con hasta 10 entradas en la barra lateral y 5 en la pantalla de inicio. La barra lateral permite borrar una entrada o vaciar la lista.
 - **8 temas visuales** (Claro, Papel, Glaciar, Alto contraste, Oscuro, Noche nórdica, Grafito cálido y Medianoche, más automático del sistema) y atajos de teclado.
-- Aplicación de escritorio local para **macOS** (universal Intel y Apple Silicon) y **Windows x64** portable. La suite habitual incluye 213 pruebas, 142 de Rust y 71 de Playwright. La prueba adicional de 5 GB se activa con `FOLIO_5GB`. El repositorio incluye flujos de integración y publicación en GitHub Actions.
+- Aplicación de escritorio local para **macOS** (universal Intel y Apple Silicon) y **Windows x64** portable. La suite habitual incluye 216 pruebas, 145 de Rust y 71 de Playwright. La prueba adicional de 5 GB se activa con `FOLIO_5GB`. El repositorio incluye flujos de integración y publicación en GitHub Actions.

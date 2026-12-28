@@ -642,7 +642,7 @@ test('estadísticas de columna, filtro desde top, opciones de guardado y Enter e
   await expect(page.locator('.separator-info')).toContainText('Personalizado (%%)')
 })
 
-test('vista previa y opciones de guardado para JSON anidado con límite de 3 niveles', async ({ page }) => {
+test('vista previa y opciones de guardado para JSON con profundidad configurable', async ({ page }) => {
   writeFileSync(
     delimited,
     JSON.stringify([
@@ -660,20 +660,23 @@ test('vista previa y opciones de guardado para JSON anidado con límite de 3 niv
   )
   await page.getByRole('button', { name: 'Abrir con vista previa' }).click()
   const dialog = page.getByRole('dialog')
-  await expect(dialog.locator('.previewsummary')).toContainText('JSON · Aplanado')
+  await expect(dialog.locator('.previewsummary')).toContainText('JSON · 3 niveles')
   await expect(dialog.getByRole('columnheader', { name: 'cliente.dir.ciudad' })).toBeVisible()
   await expect(dialog.getByRole('cell', { name: '{"num":28001}' })).toBeVisible()
 
-  await dialog.getByLabel('Aplanar objetos anidados (hasta 3 niveles)').uncheck()
+  const depth = dialog.getByLabel('Profundidad del JSON')
+  await depth.selectOption('1')
   await expect(dialog.locator('.previewsummary')).toContainText('JSON · 1 nivel')
   await expect(dialog.getByRole('columnheader', { name: 'cliente' })).toBeVisible()
 
-  await dialog.getByLabel('Aplanar objetos anidados (hasta 3 niveles)').check()
+  await depth.selectOption('4')
+  await expect(dialog.getByRole('columnheader', { name: 'cliente.dir.cp.num' })).toBeVisible()
+  await expect(dialog.getByRole('cell', { name: '28001', exact: true })).toBeVisible()
   await expect(dialog.getByRole('columnheader', { name: 'cliente.dir.ciudad' })).toBeVisible()
   await dialog.getByRole('button', { name: 'Abrir archivo' }).click()
 
   await expect(page.locator('.resultcount')).toHaveText('2 filas')
-  await expect(page.locator('.separator-info')).toContainText('JSON · Aplanado')
+  await expect(page.locator('.separator-info')).toContainText('JSON · 4 niveles')
   await page.getByRole('button', { name: 'Guardar como' }).click()
   const format = dialog.getByLabel('Formato', { exact: true })
   await expect(format).toHaveValue('json')

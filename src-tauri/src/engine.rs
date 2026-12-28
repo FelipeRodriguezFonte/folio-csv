@@ -96,6 +96,8 @@ pub struct Format {
     pub no_header: bool,
     pub kind: Option<String>,
     pub flatten: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub json_depth: Option<usize>,
     pub sheet: Option<String>,
     pub compressed: bool,
 }
@@ -247,7 +249,7 @@ pub struct Document {
     encoding: Encoding,
     latin: bool,
     json_kind: Option<JsonKind>,
-    flatten: bool,
+    json_depth: Option<usize>,
     source_kind: Option<String>,
     sheet: Option<String>,
     compressed: bool,
@@ -459,7 +461,7 @@ impl Document {
         let mut bytes = vec![0; source_size.min(SAMPLE_BYTES as u64) as usize];
         file.read_exact(&mut bytes).map_err(err)?;
         file.rewind().map_err(err)?;
-        let (backing, size, delimiter, encoding, latin, no_header, json_kind, flatten, source_kind, sheet, compressed) =
+        let (backing, size, delimiter, encoding, latin, no_header, json_kind, json_depth, source_kind, sheet, compressed) =
             if formats::is_excel(path.as_deref(), &bytes, &format) {
                 let p = path
                     .as_deref()
@@ -474,7 +476,7 @@ impl Document {
                     false,
                     format.no_header,
                     None,
-                    false,
+                    None,
                     Some("xlsx".into()),
                     Some(chosen_sheet),
                     false,
@@ -492,7 +494,7 @@ impl Document {
                     false,
                     false,
                     None,
-                    false,
+                    None,
                     Some("parquet".into()),
                     None,
                     false,
@@ -530,7 +532,7 @@ impl Document {
                 let detected_json =
                     json::detect_json(logical_path.as_deref(), probe_bytes, &format, encoding);
                 if let Some(jkind) = detected_json {
-                    let flatten = format.flatten.unwrap_or(true);
+                    let depth = json::flatten_depth(&format)?;
                     let gz_arc = gz_tmp.map(Arc::new);
                     let (tmp, utf8_size) = json::transcode_json(
                         || {
@@ -542,7 +544,7 @@ impl Document {
                         },
                         jkind,
                         encoding,
-                        flatten,
+                        depth,
                     )?;
                     (
                         Some(Arc::new(tmp)),
@@ -552,7 +554,7 @@ impl Document {
                         false,
                         false,
                         Some(jkind),
-                        flatten,
+                        Some(depth),
                         Some(jkind.label().into()),
                         None,
                         compressed,
@@ -576,7 +578,7 @@ impl Document {
                         encoding.is_latin(),
                         format.no_header,
                         None,
-                        false,
+                        None,
                         format.kind.clone(),
                         None,
                         compressed,
@@ -591,7 +593,7 @@ impl Document {
                         encoding.is_latin(),
                         format.no_header,
                         None,
-                        false,
+                        None,
                         format.kind.clone(),
                         None,
                         compressed,
@@ -679,7 +681,7 @@ impl Document {
             encoding,
             latin,
             json_kind,
-            flatten,
+            json_depth,
             source_kind,
             sheet,
             compressed,
@@ -822,7 +824,8 @@ impl Document {
                     encoding: Some(self.encoding.label().into()),
                     no_header: false,
                     kind: Some(jk.label().into()),
-                    flatten: Some(self.flatten),
+                    flatten: self.json_depth.map(|depth| depth > 1),
+                    json_depth: self.json_depth,
                     sheet: None,
                     compressed: self.compressed,
                 }

@@ -441,3 +441,63 @@ fn io4_utf8_split_at_json_sample_boundary() {
         assert!(d.row_values(d.status().total - 1).unwrap()[0].ends_with('🚀'));
     }
 }
+
+#[test]
+fn json_depth_matches_preview_open_and_reopen_for_sparse_records() {
+    let rows = [
+        r#"{"a":{"b":{"c":{"d":4}}},"a!":1,"tags":["x"]}"#,
+        r#"{"z":{},"a.b.c.d":5}"#,
+    ];
+    for (ext, raw) in [
+        (".json", format!(r#"{{"data":[{}]}}"#, rows.join(","))),
+        (".jsonl", rows.join("\n")),
+    ] {
+        let f = temp_with_ext(ext, raw.as_bytes());
+        for depth in [1, 2, 3, 4, 8] {
+            let format = Format {
+                json_depth: Some(depth),
+                ..Default::default()
+            };
+            let preview = Document::preview(Some(f.path().into()), format).unwrap();
+            let doc = load(f.path(), preview.format.clone());
+            assert_eq!(doc.info().format.json_depth, Some(depth));
+            let names: Vec<_> = doc.info().columns.into_iter().map(|c| c.name).collect();
+            assert_eq!(names, preview.columns);
+            for (i, row) in preview.rows.iter().enumerate() {
+                assert_eq!(&doc.row_values(i as u64).unwrap(), row);
+            }
+            if depth >= 4 {
+                assert_eq!(names, ["a!", "a.b.c.d", "tags", r"a\.b\.c\.d", "z"]);
+                assert_eq!(preview.rows[0], ["1", "4", r#"["x"]"#, "", ""]);
+                assert_eq!(preview.rows[1], ["", "", "", "5", "{}"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_json_depth_is_rejected_before_import() {
+    let f = temp_with_ext(".json", br#"[{"id":1}]"#);
+    for depth in [0, 9] {
+        let format = Format {
+            json_depth: Some(depth),
+            ..Default::default()
+        };
+        assert!(Document::preview(Some(f.path().into()), format.clone()).is_err());
+        assert!(Document::open(Some(f.path().into()), format).is_err());
+    }
+}
+
+#[test]
+fn jsonl_errors_report_physical_lines_and_character_columns() {
+    for suffix in [String::new(), format!("\n{}", " ".repeat(200_000))] {
+        let raw = format!("{{\"id\":1}}\r\n \r\n  {{\"ñ\":?}}{suffix}");
+        let f = temp_with_ext(".jsonl", raw.as_bytes());
+        for error in [
+            Document::preview(Some(f.path().into()), Format::default()).err().unwrap(),
+            Document::open(Some(f.path().into()), Format::default()).err().unwrap(),
+        ] {
+            assert!(error.contains("línea 3, columna 8"), "{error}");
+        }
+    }
+}
