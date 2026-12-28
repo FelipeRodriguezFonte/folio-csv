@@ -1469,6 +1469,7 @@ function App() {
       )}
       {opening > 0 && !notice && (
         <div className="toast" role="status">
+          <LoaderCircle className="spin" aria-hidden="true" />
           <span>{opening === 1 ? 'Abriendo archivo…' : 'Abriendo archivos…'}</span>
           <button className="btn" onClick={() => void request('cancel_opening').catch(error)}>
             {opening === 1 ? 'Cancelar apertura' : 'Cancelar aperturas'}

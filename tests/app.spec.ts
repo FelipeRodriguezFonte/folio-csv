@@ -1918,3 +1918,39 @@ test('la cabecera marca el filtro de fecha junto al orden y se limpia al quitarl
   await expect(page.locator('.filtermark')).toHaveCount(0)
   await expect(header.getByRole('button')).not.toHaveAttribute('title', /Filtro activo/)
 })
+
+test('el botón de cancelar apertura mantiene el contraste en todos los temas', async ({ page }) => {
+  await page.evaluate(() => {
+    const bridge = (window as any).__TAURI_INTERNALS__
+    const invoke = bridge.invoke
+    let cancel: () => void
+    bridge.invoke = (method: string, args: any) => {
+      if (args?.request?.action === 'open') {
+        return new Promise((_, reject) => {
+          cancel = () => reject(new Error('Apertura cancelada.'))
+        })
+      }
+      if (args?.request?.action === 'cancel_opening') {
+        cancel()
+        return Promise.resolve()
+      }
+      return invoke(method, args)
+    }
+  })
+  await page.getByRole('button', { name: /^Abrir archivo/ }).first().click()
+  const cancel = page.getByRole('button', { name: 'Cancelar apertura' })
+  await expect(cancel).toBeVisible()
+  const themes = ['light', 'paper', 'nord-light', 'contrast-light', 'dark', 'nord', 'espresso', 'midnight']
+  for (const theme of themes) {
+    await page.evaluate((id) => (document.documentElement.dataset.theme = id), theme)
+    const toast = page.locator('.toast')
+    const ink = await toast.evaluate((el) => getComputedStyle(el).backgroundColor)
+    const bg = await toast.evaluate((el) => getComputedStyle(el).color)
+    expect(ink).not.toBe(bg)
+    await expect(cancel).toHaveCSS('color', ink)
+    await expect(cancel).toHaveCSS('background-color', bg)
+  }
+  await cancel.focus()
+  await cancel.press('Enter')
+  await expect(cancel).toBeHidden()
+})

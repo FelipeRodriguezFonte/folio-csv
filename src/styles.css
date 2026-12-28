@@ -1354,6 +1354,18 @@ textarea.editor {
   user-select: text;
   -webkit-user-select: text;
 }
+.toast .btn {
+  color: var(--ink);
+}
+.toast .btn:focus-visible {
+  outline-color: var(--bg);
+  outline-offset: 3px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .toast .spin {
+    animation: none;
+  }
+}
 .toast .tiny {
   color: inherit;
 }
