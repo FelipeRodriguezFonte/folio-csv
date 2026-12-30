@@ -129,24 +129,7 @@ impl DiffRules {
         {
             return Err("Escribe tolerancias positivas o cero.".into());
         }
-        let mut by_name: HashMap<String, VecDeque<usize>> = HashMap::new();
-        for (i, name) in b.names.iter().enumerate() {
-            by_name
-                .entry(norm_key(name, req.case_sensitive))
-                .or_default()
-                .push_back(i);
-        }
-        let automatic: Vec<_> = a
-            .names
-            .iter()
-            .enumerate()
-            .filter_map(|(i, name)| {
-                let j = by_name
-                    .get_mut(&norm_key(name, req.case_sensitive))?
-                    .pop_front()?;
-                Some([i, j])
-            })
-            .collect();
+        let automatic = header_pairs(&a.names, &b.names);
         let pairs = self.pairs.as_ref().unwrap_or(&automatic);
         if pairs.is_empty() {
             return Err("Selecciona al menos una pareja de columnas para comparar.".into());
@@ -191,7 +174,14 @@ impl DiffRules {
                     summary
                         .common_columns
                         .iter()
-                        .position(|c| cell_eq(c, name, req.case_sensitive))
+                        .position(|c| c == name)
+                        .or_else(|| {
+                            let folded = name.to_lowercase();
+                            summary
+                                .common_columns
+                                .iter()
+                                .position(|c| c.to_lowercase() == folded)
+                        })
                         .ok_or("La columna clave debe existir en ambos archivos.")?,
                 );
             }

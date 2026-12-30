@@ -13,16 +13,31 @@ export type Settings = {
   formats: boolean
 }
 export function automatic(a: Doc, b: Doc | undefined, sensitive = true): Settings {
-  const norm = (s: string) => s.toLowerCase()
-  const byName = new Map<string, number[]>()
-  b?.info.columns.forEach((column, i) => {
-    const key = norm(column.name)
-    if (!byName.has(key)) byName.set(key, [])
-    byName.get(key)!.push(i)
-  })
+  // Match Rust header_pairs: exact names take precedence across the entire schema.
+  const mapping = a.info.columns.map(() => -1)
+  const used = new Set<number>()
+  for (const fold of [false, true]) {
+    const key = (name: string) => (fold ? name.toLowerCase() : name)
+    const available = new Map<string, number[]>()
+    const right = b?.info.columns ?? []
+    for (let j = right.length - 1; j >= 0; j--) {
+      if (used.has(j)) continue
+      const name = key(right[j].name)
+      if (!available.has(name)) available.set(name, [])
+      available.get(name)!.push(j)
+    }
+    a.info.columns.forEach((column, i) => {
+      if (mapping[i] >= 0) return
+      const j = available.get(key(column.name))?.pop()
+      if (j !== undefined) {
+        mapping[i] = j
+        used.add(j)
+      }
+    })
+  }
   return {
     keys: [],
-    mapping: a.info.columns.map((c) => byName.get(norm(c.name))?.shift() ?? -1),
+    mapping,
     caseSensitive: sensitive,
     absolute: '',
     percent: '',

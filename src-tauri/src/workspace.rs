@@ -133,6 +133,7 @@ pub enum Action {
         id: u32,
         other: u32,
         options: DiffRequest,
+        #[serde(default)]
         rules: DiffRules,
         disk: bool,
     },

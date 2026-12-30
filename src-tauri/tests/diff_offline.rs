@@ -107,10 +107,6 @@ fn disk_and_fast_match_reordered_columns_case_empty_keys_and_quoted_values() {
                 case_sensitive,
                 key_column,
             };
-            if case_sensitive && req.key_column.as_deref() == Some("id") {
-                assert!(a.diff_offline(&b, req).is_err());
-                continue;
-            }
             let fast = a.diff(&b, req.clone()).unwrap();
             let disk = a.diff_offline(&b, req).unwrap();
             let s = &disk.summary;
@@ -669,4 +665,76 @@ fn detects_case_variant_headers_and_checks_later_alternatives() {
         c.diff_offline(&d, request).unwrap().summary.suggested_key,
         Some(2)
     );
+}
+
+#[test]
+fn headers_reserve_exact_matches_before_folding_in_both_engines() {
+    let (_fa, a) = fixture("id,ID,Ciudad\n1,A,Madrid\n2,B,Vigo\n");
+    let (_fb, b) = fixture("ID,id,Ciudad\nB,2,Vigo\nA,1,Madrid\n");
+    for (left, right) in [(&a, &b), (&b, &a)] {
+        assert_eq!(left.detect_diff_key(right).unwrap(), Some(0));
+        for case_sensitive in [true, false] {
+            for name in ["id", "ID"] {
+                let req = DiffRequest {
+                    key_column: Some(name.into()),
+                    case_sensitive,
+                };
+                let fast = left.diff(right, req.clone()).unwrap();
+                let disk = left.diff_offline(right, req).unwrap();
+                for s in [&fast, &disk.summary] {
+                    assert_eq!(s.column_pairs, [[0, 1], [1, 0], [2, 2]]);
+                    assert_eq!((s.added, s.removed, s.modified, s.unchanged), (0, 0, 0, 2));
+                }
+            }
+        }
+    }
+    let (_fc, c) = fixture("Id,id,ID,Valor,Valor\nA,1,B,x,y\n");
+    let (_fd, d) = fixture("id,ID,iD,Valor,Valor\n1,B,A,x,z\n");
+    let summary = c.diff(&d, keyed()).unwrap();
+    assert_eq!(
+        summary.column_pairs,
+        [[0, 2], [1, 0], [2, 1], [3, 3], [4, 4]]
+    );
+    assert_eq!(summary.samples[0].key, "1");
+    assert_eq!(summary.samples[0].changes.len(), 1);
+    assert_eq!(summary.samples[0].changes[0].column_a, 5);
+}
+
+#[test]
+fn inferred_and_explicit_pairs_agree_without_folding_values() {
+    use folio_csv::engine::DiffRules;
+    let (_fa, a) = fixture("pedido,Ciudad\nP1,Madrid\nP2,Vigo\n");
+    let (_fb, b) = fixture("Ciudad,PEDIDO\nVigo,P2\nmadrid,P1\n");
+    assert_eq!(a.detect_diff_key(&b).unwrap(), Some(0));
+    for case_sensitive in [true, false] {
+        let req = DiffRequest {
+            case_sensitive,
+            key_column: Some("Pedido".into()),
+        };
+        let explicit = DiffRules {
+            pairs: Some(vec![[0, 1], [1, 0]]),
+            ..Default::default()
+        };
+        let automatic = a.diff(&b, req.clone()).unwrap();
+        let manual = a.diff_with(&b, req.clone(), explicit).unwrap();
+        let disk = a.diff_offline(&b, req).unwrap();
+        for s in [&automatic, &manual, &disk.summary] {
+            assert_eq!(s.column_pairs, [[0, 1], [1, 0]]);
+            assert_eq!(s.modified, u64::from(case_sensitive));
+            assert_eq!(s.added + s.removed, 0);
+        }
+    }
+}
+
+#[test]
+fn compare_accepts_omitted_rules_as_automatic_pairs() {
+    let action: Action = serde_json::from_value(serde_json::json!({
+        "action":"compare","id":1,"other":2,"disk":true,
+        "options":{"caseSensitive":true,"keyColumn":"pedido"}
+    }))
+    .unwrap();
+    let Action::Compare { rules, .. } = action else {
+        panic!("expected compare")
+    };
+    assert!(rules.pairs.is_none() && rules.keys.is_empty());
 }

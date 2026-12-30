@@ -1,0 +1,6 @@
+Pedido;Ciudad;Estado;Importe
+P05;Oviedo;Entregado;50
+P03;Vigo;Entregado;30
+P02;Madrid;Pendiente;20
+P01;Madrid;Entregado;10
+P06;Bilbao;Pendiente;60

@@ -2220,3 +2220,25 @@ test('la ayuda SQL permite filtrar un archivo grande que supera el límite del m
   await expect(d).toBeHidden()
   await expect(page.locator('.resultcount')).toHaveText('500.000 de 1.000.000 filas')
 })
+
+test('comparar reserva id e ID antes de emparejar cabeceras por minúsculas', async ({ page }) => {
+  await openTable(page, 'id;ID;Ciudad\n1;A;Madrid\n2;B;Vigo\n')
+  await page.evaluate((path) => {
+    const host = (window as any).__TAURI_INTERNALS__
+    const invoke = host.invoke
+    host.invoke = (method: string, args: any) =>
+      method === 'pick' ? Promise.resolve([path]) : invoke(method, args)
+  }, process.cwd() + '/docs/pruebas-2.0.14/casos/adv_col_b.csv')
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page.getByRole('button', { name: 'Comparar con otro archivo…' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('button', { name: 'Abrir otro archivo…' }).click()
+  await expect(dialog.getByLabel('Comparar con').locator('option:checked')).toHaveText('adv_col_b.csv')
+  await expect(dialog.getByLabel('Emparejar por', { exact: true })).toHaveValue('0')
+  for (const sensitive of [true, false]) {
+    await dialog.getByLabel('Distinguir mayúsculas en los valores').setChecked(sensitive)
+    await dialog.getByRole('button', { name: 'Comparar', exact: true }).click()
+    await expect(dialog.locator('.statcard b')).toHaveText(['0', '0', '0', '2'])
+    await dialog.getByRole('button', { name: 'Cambiar configuración' }).click()
+  }
+})

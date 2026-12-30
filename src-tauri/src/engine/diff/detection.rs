@@ -138,31 +138,19 @@ impl Document {
             return Ok(None);
         }
         let mut pairs = Vec::new();
-        let mut names = HashMap::new();
-        for (j, name) in b.names.iter().enumerate() {
-            names
-                .entry(name.to_lowercase())
-                .or_insert_with(VecDeque::new)
-                .push_back(j);
-        }
-        for (i, name) in a.names.iter().enumerate() {
-            if let Some(j) = names
-                .get_mut(&name.to_lowercase())
-                .and_then(VecDeque::pop_front)
-            {
-                let name = name.trim().to_lowercase();
-                let rank = if name == "id" || name.starts_with("id_") || name.ends_with("_id") {
-                    0
-                } else if matches!(
-                    name.as_str(),
-                    "pedido" | "identificador" | "código" | "codigo" | "uuid" | "sku"
-                ) {
-                    1
-                } else {
-                    2
-                };
-                pairs.push((rank, i, j));
-            }
+        for [i, j] in header_pairs(&a.names, &b.names) {
+            let name = a.names[i].trim().to_lowercase();
+            let rank = if name == "id" || name.starts_with("id_") || name.ends_with("_id") {
+                0
+            } else if matches!(
+                name.as_str(),
+                "pedido" | "identificador" | "código" | "codigo" | "uuid" | "sku"
+            ) {
+                1
+            } else {
+                2
+            };
+            pairs.push((rank, i, j));
         }
         pairs.sort_unstable();
         for (rank, i, j) in pairs.into_iter().take(12) {

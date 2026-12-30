@@ -63,20 +63,40 @@ pub struct DiffResult {
     pub suggested_key: Option<usize>,
 }
 
-fn cell_eq(a: &str, b: &str, case_sensitive: bool) -> bool {
-    if case_sensitive {
-        a == b
-    } else {
-        a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase()
+// Reserve exact matches globally before using case-insensitive fallbacks.
+// Repeated headers consume distinct targets in source order in each pass.
+// Keep this in sync with automatic() in ComparisonOptions.tsx.
+fn header_pairs(left: &[String], right: &[String]) -> Vec<[usize; 2]> {
+    let mut matched = vec![None; left.len()];
+    let mut used = vec![false; right.len()];
+    for fold in [false, true] {
+        let key = |name: &String| {
+            if fold {
+                name.to_lowercase()
+            } else {
+                name.clone()
+            }
+        };
+        let mut available = HashMap::<String, VecDeque<usize>>::new();
+        for (j, name) in right.iter().enumerate() {
+            if !used[j] {
+                available.entry(key(name)).or_default().push_back(j);
+            }
+        }
+        for (i, name) in left.iter().enumerate() {
+            if matched[i].is_none() {
+                if let Some(j) = available.get_mut(&key(name)).and_then(VecDeque::pop_front) {
+                    matched[i] = Some(j);
+                    used[j] = true;
+                }
+            }
+        }
     }
-}
-
-fn norm_key(s: &str, case_sensitive: bool) -> String {
-    if case_sensitive {
-        s.to_owned()
-    } else {
-        s.to_lowercase()
-    }
+    matched
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, j)| j.map(|j| [i, j]))
+        .collect()
 }
 
 // Read logical rows, including unsaved edits, in original document order.
