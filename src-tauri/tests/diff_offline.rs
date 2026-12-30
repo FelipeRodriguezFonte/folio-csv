@@ -179,6 +179,18 @@ fn workspace_exports_all_tsv_cells_protects_sources_and_releases_reports() {
         res["report"].as_u64().unwrap() as u32
     };
     let report = compare();
+    let csv_path = dir.path().join("changes.csv");
+    assert_eq!(
+        ws.export_diff_csv(report, "modified", &csv_path).unwrap(),
+        604
+    );
+    let records = csv::Reader::from_path(csv_path)
+        .unwrap()
+        .records()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(records.len(), 1208);
+    assert_eq!(&records[1207][4], "d\te\nf");
     let out = dir.path().join("changes.tsv");
     assert!(ws
         .export_diff(report, "all", &dir.path().join("a.csv"))
@@ -356,7 +368,12 @@ fn trailing_decimal_separators_are_not_treated_as_equivalent_and_ignored_columns
         absolute: 10.0,
         ..Default::default()
     };
-    assert_eq!(c.diff_with(&d, DiffRequest::default(), tol).unwrap().modified, 1);
+    assert_eq!(
+        c.diff_with(&d, DiffRequest::default(), tol)
+            .unwrap()
+            .modified,
+        1
+    );
 }
 
 #[cfg(unix)]
@@ -424,4 +441,214 @@ fn accuracy_diff_iso_keys_decimal_tolerance_and_exact_ids() {
             assert_eq!((r.unchanged, r.modified, r.added, r.removed), (3, 2, 0, 0));
         }
     }
+}
+
+#[test]
+fn repeated_edited_keys_offer_verified_identity_in_both_modes() {
+    use folio_csv::engine::DiffRules;
+    let (_fa, a) = fixture("Pedido,Cliente,Ciudad\n1,A,M\n2,A,M\n3,B,V\n4,B,V\n");
+    let (_fb, b) = fixture("Pedido,Cliente,Ciudad\n1,A,S\n2,A,M\n3,C,V\n4,B,V\n");
+    let (_fc, c) = fixture("Pedido,Cliente,Ciudad\n2,A,S\n1,A,M\n3,C,V\n4,B,V\n");
+    let (_fd, d) = fixture("Pedido,Cliente,Ciudad\n1,A,M\n1,A,M\n3,B,V\n4,B,V\n");
+    let (_fe, e) = fixture("Pedido,Cliente,Ciudad\n1,A,S\n1,A,M\n3,C,V\n4,B,V\n");
+    for disk in [false, true] {
+        let compare = |left: &Document, right: &Document, keys: Vec<usize>| {
+            let rules = DiffRules {
+                keys,
+                ..Default::default()
+            };
+            if disk {
+                left.diff_offline_with(right, DiffRequest::default(), rules)
+                    .unwrap()
+                    .summary
+                    .clone()
+            } else {
+                left.diff_with(right, DiffRequest::default(), rules)
+                    .unwrap()
+            }
+        };
+        let ambiguous = compare(&a, &b, vec![1, 2]);
+        assert!(ambiguous.repeated_key);
+        assert_eq!(ambiguous.suggested_key, Some(0));
+        let fixed = compare(&a, &b, vec![ambiguous.suggested_key.unwrap()]);
+        assert_eq!(
+            (fixed.modified, fixed.unchanged, fixed.added, fixed.removed),
+            (2, 2, 0, 0)
+        );
+        assert!(!fixed.repeated_key);
+        assert_eq!(compare(&a, &c, vec![1, 2]).suggested_key, None);
+        assert_eq!(compare(&d, &e, vec![1, 2]).suggested_key, None);
+    }
+}
+
+#[test]
+fn automatic_key_checks_both_files_and_ignores_row_order() {
+    let (_fa, a) = fixture("Ciudad,Pedido,Valor\nA,101,x\nB,102,y\nC,103,z\n");
+    let (_fb, b) = fixture("Pedido,Ciudad,Valor\n103,A,x\n101,B,y\n102,C,z\n");
+    assert_eq!(a.detect_diff_key(&b).unwrap(), Some(1));
+    for rows in ["101\n101\n103", "101\n\"\"\n103", "201\n202\n203"] {
+        let (_fc, c) = fixture(&format!("Pedido\n{rows}\n"));
+        assert_eq!(a.detect_diff_key(&c).unwrap(), None);
+        assert_eq!(c.detect_diff_key(&a).unwrap(), None);
+    }
+}
+
+#[test]
+fn detects_keys_over_one_million_and_rejects_late_duplicates() {
+    use std::fmt::Write as _;
+    let mut rows = String::from("Pedido,Estado\n");
+    for id in 0..1_000_005 {
+        writeln!(rows, "P{id:07},OK").unwrap();
+    }
+    let (_fa, a) = fixture(&rows);
+    let (_fb, b) = fixture(&rows);
+    assert_eq!(a.detect_diff_key(&b).unwrap(), Some(0));
+    b.edit(1_000_004, 0, "P1000003".into()).unwrap();
+    assert_eq!(a.detect_diff_key(&b).unwrap(), None);
+}
+
+#[test]
+fn automatic_key_checks_unsorted_tail_and_entire_longer_file() {
+    use std::fmt::Write as _;
+    let mut rows = String::from("id,txt\n");
+    for id in 0..4096 {
+        writeln!(rows, "{id:04},z").unwrap();
+    }
+    let (_fa, a) = fixture(&rows);
+    rows.push_str("5001,z\n5000,z\n");
+    let (_fb, b) = fixture(&rows);
+    assert_eq!(a.detect_diff_key(&b).unwrap(), Some(0));
+    b.edit(4097, 0, "0002".into()).unwrap();
+    assert_eq!(a.detect_diff_key(&b).unwrap(), None);
+    b.edit(4097, 0, "  ".into()).unwrap();
+    assert_eq!(a.detect_diff_key(&b).unwrap(), None);
+}
+
+#[test]
+fn indexed_blocks_compare_reordered_records_and_preserve_source_positions() {
+    use std::fmt::Write as _;
+    let mut left = String::from("id,txt,ignored\r\n");
+    let mut right = left.clone();
+    for i in 0..17_000 {
+        writeln!(left, "{i:05},\"old,\ntext\",a\r").unwrap();
+        let k = match i {
+            0 => 1,
+            1 => 0,
+            _ => i,
+        };
+        let value = if matches!(k, 0 | 8191 | 8192 | 16999) {
+            "new"
+        } else {
+            "\"old,\ntext\""
+        };
+        let ignored = if k == 99 { "b" } else { "a" };
+        writeln!(right, "{k:05},{value},{ignored}\r").unwrap();
+    }
+    let (_fa, a) = fixture(&left);
+    let (_fb, b) = fixture(&right);
+    let req = DiffRequest {
+        case_sensitive: true,
+        ..keyed()
+    };
+    let rules = folio_csv::engine::DiffRules {
+        pairs: Some(vec![[0, 0], [1, 1]]),
+        ..Default::default()
+    };
+    assert_eq!(a.detect_diff_key(&b).unwrap(), Some(0));
+    let report = a.diff_offline_with(&b, req.clone(), rules.clone()).unwrap();
+    assert_eq!(report.summary.unchanged, 16996);
+    let rows = report.page("all", 0).unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.row_a.unwrap(), r.row_b.unwrap()))
+            .collect::<Vec<_>>(),
+        [(1, 2), (8192, 8192), (8193, 8193), (17000, 17000)]
+    );
+    assert_eq!(rows[0].changes[0].before, "old,\ntext");
+    b.edit(100, 1, "unsaved".into()).unwrap();
+    assert_eq!(
+        a.diff_offline_with(&b, req, rules)
+            .unwrap()
+            .summary
+            .modified,
+        5
+    );
+}
+
+#[test]
+fn indexed_blocks_reject_duplicates_across_boundaries_and_mismatched_keys() {
+    use std::fmt::Write as _;
+    let mut left = String::from("id,txt\n");
+    for i in 0..16384 {
+        writeln!(left, "{i:05},x").unwrap();
+    }
+    let (_fa, a) = fixture(&left);
+    let (_fb, b) = fixture(&left.replace("08192,x", "08191,x"));
+    let req = DiffRequest {
+        case_sensitive: true,
+        ..keyed()
+    };
+    assert_eq!(b.detect_diff_key(&b).unwrap(), None);
+    assert!(
+        b.diff_offline(&b, req.clone())
+            .unwrap()
+            .summary
+            .repeated_key
+    );
+    let result = a.diff_offline(&b, req).unwrap();
+    assert_eq!(
+        (
+            result.summary.added,
+            result.summary.removed,
+            result.summary.unchanged
+        ),
+        (1, 1, 16383)
+    );
+}
+
+#[test]
+fn shuffled_key_index_tracks_columns_source_and_edits() {
+    use std::fmt::Write as _;
+    let mut left = String::from("id,txt,ignored\n");
+    let mut right = left.clone();
+    for i in 0..20_001 {
+        writeln!(left, "{i:06},old,a").unwrap();
+        let k = 20_000 - i;
+        let value = if k < 10_000 { "new" } else { "old" };
+        let other = if k == 17_000 { "b" } else { "a" };
+        writeln!(right, "{k:06},{value},{other}").unwrap();
+    }
+    let (_fa, a) = fixture(&left);
+    let (_fb, b) = fixture(&right);
+    let (_fc, c) = fixture(&left);
+    let compare = |other: &Document, column| {
+        let req = DiffRequest {
+            case_sensitive: true,
+            ..keyed()
+        };
+        let rules = folio_csv::engine::DiffRules {
+            pairs: Some(vec![[0, 0], [column, column]]),
+            ..Default::default()
+        };
+        a.diff_offline_with(other, req, rules).unwrap()
+    };
+    assert_eq!(a.detect_diff_key(&b).unwrap(), Some(0));
+    let report = compare(&b, 1);
+    assert_eq!(report.summary.modified, 10_000);
+    assert_eq!(report.summary.unchanged, 10_001);
+    let page = report.page("all", 9900).unwrap();
+    assert_eq!(
+        (page[99].row_a, page[99].row_b),
+        (Some(10_000), Some(10_002))
+    );
+    assert_eq!(compare(&b, 2).summary.modified, 1);
+    assert_eq!(compare(&c, 1).summary.unchanged, 20_001);
+    b.edit(0, 1, "unsaved".into()).unwrap();
+    assert_eq!(compare(&b, 1).summary.modified, 10_001);
+    b.edit(0, 0, "another".into()).unwrap();
+    let changed = compare(&b, 1).summary;
+    assert_eq!(
+        (changed.added, changed.removed, changed.modified),
+        (1, 1, 10_000)
+    );
 }

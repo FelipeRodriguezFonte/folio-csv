@@ -89,7 +89,7 @@ const stateColor: Record<string, string> = {
   inactivo: 'grey',
 }
 export type GridApi = {
-  go: (row: number) => void
+  go: (row: number, options?: { focus: boolean }) => void
   reveal: (index?: number, col?: number) => void
   resetSelection: () => void
 }
@@ -171,6 +171,15 @@ export function Grid({
   const [dragCol, setDragCol] = useState<number | null>(null)
   const [dropTarget, setDropTarget] = useState<{ col: number; after: boolean } | null>(null)
   const [editor, setEditor] = useState<Editor | null>(null)
+  const editorRef = useRef<HTMLTextAreaElement>(null)
+  const initialSelection = editor?.initial
+  useLayoutEffect(() => {
+    const el = editorRef.current
+    if (!el) return
+    el.focus({ preventScroll: true })
+    if (initialSelection) el.select()
+    else el.setSelectionRange(el.value.length, el.value.length)
+  }, [initialSelection])
   const [menu, setMenu] = useState<{ col: number; x: number; y: number; row?: number } | null>(null)
   const [data, setData] = useState<Data | null>(null)
   const [message, setMessage] = useState('')
@@ -305,6 +314,8 @@ export function Grid({
         setMenu(null)
       },
       reveal(index, col) {
+        // A deferred navigation must not interrupt typing in a newer field.
+        if (document.activeElement?.matches('input, textarea, select, [contenteditable="true"]')) return
         const column = col ?? cols[0]?.i
         if (column === undefined) return
         if (!count) {
@@ -314,11 +325,11 @@ export function Grid({
         }
         move(index ?? first, column)
       },
-      go(index) {
+      go(index, { focus } = { focus: false }) {
         scroll(index * rh)
         select(null)
         setAnchor(null)
-        root.current?.focus({ preventScroll: true })
+        if (focus) root.current?.focus({ preventScroll: true })
       },
     }
     return () => {
@@ -938,13 +949,7 @@ export function Grid({
       {editor && (
         <textarea
           aria-label="Editar celda"
-          ref={(el) => {
-            if (el && document.activeElement !== el) {
-              el.focus({ preventScroll: true })
-              if (editor.initial) el.select()
-              else el.setSelectionRange(el.value.length, el.value.length)
-            }
-          }}
+          ref={editorRef}
           className="editor"
           style={{
             left: editor.left,

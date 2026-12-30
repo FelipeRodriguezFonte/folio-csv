@@ -87,16 +87,20 @@ async fn export_diff(
     report: u32,
     filter: String,
     patch: Option<bool>,
+    csv: Option<bool>,
     state: State<'_, Arc<Workspace>>,
 ) -> Result<Option<PathBuf>> {
     let ws = state.inner().clone();
     let patch = patch.unwrap_or(false);
+    let csv = csv.unwrap_or(false);
     let picker = rfd::AsyncFileDialog::new();
     let dest = if patch {
         picker
             .set_title("Guardar plan de conciliación")
             .set_file_name("Cambios.jsonl")
             .add_filter("JSON Lines", &["jsonl"])
+    } else if csv {
+        picker.set_title("Exportar diferencias").set_file_name("Diferencias.csv").add_filter("CSV", &["csv"])
     } else {
         picker
             .set_title("Exportar diferencias")
@@ -112,6 +116,8 @@ async fn export_diff(
     tauri::async_runtime::spawn_blocking(move || {
         if patch {
             ws.export_patch(report, &path)?;
+        } else if csv {
+            ws.export_diff_csv(report, &filter, &path)?;
         } else {
             ws.export_diff(report, &filter, &path)?;
         }
@@ -326,6 +332,29 @@ async fn run_recipe_batch(
     .map_err(|e| e.to_string())?
 }
 #[tauri::command]
+async fn export_groups(
+    rows: Vec<Vec<String>>,
+    state: State<'_, Arc<Workspace>>,
+) -> Result<Option<PathBuf>> {
+    let ws = state.inner().clone();
+    let Some(file) = rfd::AsyncFileDialog::new()
+        .set_title("Exportar grupos")
+        .set_file_name("Grupos.csv")
+        .add_filter("CSV", &["csv"])
+        .save_file()
+        .await
+    else {
+        return Ok(None);
+    };
+    let path = file.path().to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        ws.export_groups(rows, &path)?;
+        Ok(Some(path))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
 async fn export_pivot(
     id: u32,
     options: PivotRequest,
@@ -440,6 +469,7 @@ fn main() {
             save_recipe_file,
             load_recipe_file,
             run_recipe_batch,
+            export_groups,
             export_pivot,
             export_chart_svg,
             export_sql,

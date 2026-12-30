@@ -2,6 +2,9 @@
 //! The fast path keeps a bounded key index. The disk path streams sorted runs.
 use super::*;
 use std::collections::VecDeque;
+mod aligned;
+use aligned::permutation;
+pub(super) use permutation::Mapping;
 mod archive;
 mod rules;
 mod runs;
@@ -56,6 +59,8 @@ pub struct DiffResult {
     pub samples: Vec<DiffRow>,
     pub samples_capped: bool,
     pub key_capped: bool,
+    pub repeated_key: bool,
+    pub suggested_key: Option<usize>,
 }
 
 fn cell_eq(a: &str, b: &str, case_sensitive: bool) -> bool {
@@ -209,6 +214,7 @@ impl Comparison {
         right: Option<&ByteRecord>,
         ordinal: u64,
     ) -> Result<()> {
+        self.summary.repeated_key |= !self.keys.is_empty() && ordinal > 1;
         let mut changes = Vec::new();
         let mut different = false;
         let collect = self.archive.is_some() || self.summary.samples.len() < DIFF_SAMPLE_CAP;
@@ -298,6 +304,44 @@ impl Comparison {
         Ok(())
     }
 
+    // A changed, non-unique key can shift every following occurrence. Offer an
+    // alternative only when it is unique, nonempty and aligned in both inputs.
+    // Bound the extra index even when comparing on disk.
+    fn aligned_key(&self, a: &mut Input, b: &mut Input, job: &Job) -> Result<Option<usize>> {
+        if !self.summary.repeated_key
+            || a.total != b.total
+            || a.total > DIFF_KEY_CAP as u64
+            || self.summary.added == 0
+            || self.summary.removed == 0
+        {
+            return Ok(None);
+        }
+        let Some(i) = (0..a.columns.len()).find(|i| !self.keys.contains(i)) else {
+            return Ok(None);
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut bytes = 0;
+        let (mut left, mut right) = (ByteRecord::new(), ByteRecord::new());
+        for id in 0..a.total {
+            if id.is_multiple_of(2048) {
+                job.check()?;
+            }
+            a.read(id, self.sensitive, &mut left)?;
+            b.read(id, self.sensitive, &mut right)?;
+            let l = a.normalization.key(&left, &[i + 1], self.sensitive);
+            let r = b.normalization.key(&right, &[i + 1], self.sensitive);
+            bytes += l.len();
+            if bytes > 16 * 1024 * 1024
+                || text(&left, i + 1).trim().is_empty()
+                || l != r
+                || !seen.insert(l.into_owned())
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(a.columns[i]))
+    }
+
     fn positional(&mut self, a: &mut Input, b: &mut Input, job: &Job) -> Result<()> {
         let mut left = ByteRecord::new();
         let mut right = ByteRecord::new();
@@ -371,6 +415,24 @@ impl Comparison {
     }
 
     fn disk_keyed(&mut self, a: &mut Input, b: &mut Input, job: &Job) -> Result<()> {
+        let norm = &self.rules.normalization;
+        if self.sensitive && !norm.ignore_spaces && !norm.ignore_accents && !norm.formats {
+            let changes = match permutation::compare(a, b, job)? {
+                Some(pairs) => Some(pairs),
+                None => aligned::verify(a, b, job, true)?,
+            };
+            if let Some(changed) = changes {
+                self.summary.unchanged = a.total - changed.len() as u64;
+                let (mut left, mut right) = (ByteRecord::new(), ByteRecord::new());
+                for (i, j) in changed {
+                    job.check()?;
+                    a.read(i, true, &mut left)?;
+                    b.read(j, true, &mut right)?;
+                    self.compare(Some(&left), Some(&right), 1)?;
+                }
+                return Ok(());
+            }
+        }
         let mut left = runs::sorted(a, self.sensitive, job, 0)?;
         let mut right = runs::sorted(b, self.sensitive, job, a.total)?;
         let mut previous = Vec::new();
@@ -408,6 +470,8 @@ impl Comparison {
     }
 }
 
+mod detection;
+
 impl Document {
     fn compare_files(
         &self,
@@ -431,6 +495,7 @@ impl Document {
             (false, true) => cmp.disk_keyed(&mut a, &mut b, &job)?,
             (false, false) => cmp.fast_keyed(&mut a, &mut b, &job)?,
         }
+        cmp.summary.suggested_key = cmp.aligned_key(&mut a, &mut b, &job)?;
         self.check_source()?;
         other.check_source()?;
         let steps = if disk && !cmp.keys.is_empty() { 2 } else { 1 };

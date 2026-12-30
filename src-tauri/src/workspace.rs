@@ -128,6 +128,7 @@ pub enum Action {
         other: u32,
         options: DiffRequest,
     },
+    DetectDiffKey { id: u32, other: u32 },
     Compare {
         id: u32,
         other: u32,
@@ -287,6 +288,11 @@ impl Workspace {
         let (owner, data) = self.report(number)?;
         data.export(path, filter, self.get(owner)?.as_ref())
     }
+    pub fn export_diff_csv(&self, number: u32, filter: &str, path: &Path) -> Result<u64> {
+        self.validate_destination(path)?;
+        let (owner, data) = self.report(number)?;
+        data.export_delimited(path, filter, self.get(owner)?.as_ref(), b',')
+    }
     pub fn export_join(
         &self,
         id: u32,
@@ -366,6 +372,21 @@ impl Workspace {
         run_recipe_batch(inputs, out_dir, recipe, options, |dest| {
             self.validate_destination(dest)
         })
+    }
+    pub fn export_groups(&self, rows: Vec<Vec<String>>, path: &Path) -> Result<()> {
+        self.validate_destination(path)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(crate::engine::output_parent(path)?)
+            .map_err(|e| e.to_string())?;
+        {
+            let mut writer = csv::Writer::from_writer(tmp.as_file_mut());
+            for row in rows {
+                writer.write_record(row).map_err(|e| e.to_string())?;
+            }
+            writer.flush().map_err(|e| e.to_string())?;
+        }
+        tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+        tmp.persist(path).map_err(|e| e.to_string())?;
+        Ok(())
     }
     pub fn export_pivot(
         &self,
@@ -558,6 +579,7 @@ impl Workspace {
             Action::DiffOffline { id, other, options } => {
                 self.run_disk_diff(id, other, options, DiffRules::default())?
             }
+            Action::DetectDiffKey { id, other } => json!(self.get(id)?.detect_diff_key(self.get(other)?.as_ref())?),
             Action::Compare {
                 id,
                 other,
@@ -668,6 +690,32 @@ mod tests {
     use super::*;
     use flate2::{write::GzEncoder, Compression};
     use std::io::Write;
+
+    #[test]
+    fn export_groups_preserves_fields_and_replaces_only_on_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("groups.csv");
+        let ws = Workspace::default();
+        let rows = vec![
+            vec!["Ciudad".to_string(), "Filas".to_string()],
+            vec!["Cádiz, sur\n\"Centro\"".to_string(), "3".to_string()],
+        ];
+        ws.export_groups(rows.clone(), &path).unwrap();
+        assert!(ws
+            .export_groups(vec![vec!["x".into()], vec!["y".into(), "z".into()]], &path)
+            .is_err());
+        let mut reader = csv::ReaderBuilder::new()
+            .has_headers(false)
+            .from_path(path)
+            .unwrap();
+        assert_eq!(
+            reader
+                .deserialize::<Vec<String>>()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap(),
+            rows
+        );
+    }
 
     #[test]
     fn robust_reopen_and_clean_shutdown_release_documents_and_archives() {

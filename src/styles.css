@@ -2313,7 +2313,52 @@ select.mode {
   flex-shrink: 0;
 }
 .readoptions.diffoptions {
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.18fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.diffsources {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.diffsources > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: start;
+  align-content: space-between;
+  gap: 8px;
+  padding: 14px;
+  background: var(--header);
+  border: 1px solid var(--edge);
+  border-radius: 9px;
+}
+.diffsources strong {
+  font-size: 12px;
+  color: var(--strong);
+}
+.diffsources b,
+.diffsummary b {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.diffsources select {
+  width: 100%;
+}
+.diffsources button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.diffsources svg {
+  width: 16px;
+  height: 16px;
+}
+.diffsummary b {
+  margin-right: auto;
+}
+.diffsummary button {
+  flex-shrink: 0;
 }
 .diffoptions label,
 .diffoptions select {
@@ -2356,6 +2401,7 @@ select.mode {
   user-select: text;
 }
 @media (max-width: 690px) {
+  .diffsources,
   .readoptions.diffoptions {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -2801,3 +2847,17 @@ select.mode {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+.diffchoices {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 10px;
+  max-height: 145px;
+  overflow: auto;
+  padding: 12px;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+.diffchoices .check { min-width: 0; }
+.diffchoices input { flex-shrink: 0; }

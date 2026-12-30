@@ -341,7 +341,7 @@ export function SqlDialog({
             data-initial
             className="formulaeditor"
             rows={5}
-            disabled={busy}
+            readOnly={busy}
             aria-label="Editor SQL"
             spellCheck={false}
             placeholder="SELECT * FROM tabla LIMIT 50"

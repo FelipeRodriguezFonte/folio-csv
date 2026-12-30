@@ -67,6 +67,10 @@ test.beforeEach(async ({ page }, testInfo) => {
       value: {
         invoke: async (method: string, args: any) => {
           if (method === 'pick') return [picked]
+          if (method === 'export_groups') {
+            ;(window as any).__groupRows = args.rows
+            return '/tmp/Grupos.csv'
+          }
           if (method === 'export_diff') {
             ;(window as any).__diffSave = args
             return 'Diferencias.tsv'
@@ -278,6 +282,7 @@ test('conserva las reglas al corregir rangos y permite elegir valores', async ({
   await dialog.getByLabel('Columna', { exact: true }).selectOption({ label: 'Importe' })
   await dialog.getByLabel('Operador').selectOption('between')
   await dialog.getByLabel('Valor', { exact: true }).fill('500')
+  await expect(dialog.getByLabel('Valor', { exact: true })).toBeFocused()
   await dialog.getByLabel('Hasta').fill('5')
   await dialog.getByText('Aplicar filtros').click()
   await expect(dialog.getByRole('alert')).toContainText('límite')
@@ -535,10 +540,12 @@ test('vista previa de un archivo nuevo con separador personalizado y cabecera', 
   const literal = dialog.getByLabel('Separador personalizado')
   await literal.fill('"')
   await expect(dialog.getByRole('alert')).toContainText('comillas')
+  await expect(literal).toBeFocused()
   await expect(apply).toBeDisabled()
   await literal.fill('<')
   await literal.fill('<|>')
   await expect(dialog.locator('.widthtag')).toHaveText('3 columnas')
+  await expect(literal).toBeFocused()
   await expect(dialog.getByRole('cell', { name: 'Entrega <|> mañana' })).toBeVisible()
   await expect(dialog.getByRole('columnheader', { name: 'Ciudad' })).toBeVisible()
   await page.screenshot({ path: '.build/preview-custom.png' })
@@ -740,6 +747,8 @@ test('buscar y reemplazar con vista previa y deshacer atómico', async ({ page }
   await page.getByRole('button', { name: 'Reemplazar', exact: true }).click()
   const dialog = page.getByRole('dialog')
   await dialog.getByLabel('Buscar', { exact: true }).fill('En tránsito')
+  await expect(dialog.locator('.replacepreview')).toContainText('coincidencias')
+  await expect(dialog.getByLabel('Buscar', { exact: true })).toBeFocused()
   await dialog.getByLabel('Reemplazar por', { exact: true }).fill('En reparto')
   await dialog.getByLabel('Columna', { exact: true }).selectOption({ label: 'Estado' })
   await expect(dialog.locator('.replacepreview')).toContainText('coincidencias')
@@ -762,6 +771,41 @@ test('selección de rango muestra resumen instantáneo en la barra inferior', as
   await expect(page.locator('.statusbar .selsummary')).toContainText('Media')
 })
 
+test('agrupar por exporta más de 500 grupos y evita resultados obsoletos', async ({ page }) => {
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page.getByRole('button', { name: 'Agrupar por…' }).click()
+  const dialog = page.getByRole('dialog')
+  const save = dialog.getByRole('button', { name: 'Exportar CSV' })
+  await dialog.getByLabel('Calcular sobre').selectOption('')
+  await dialog.getByRole('button', { name: 'Calcular', exact: true }).click()
+  await expect(dialog.locator('tbody tr')).toHaveCount(500)
+  await save.click()
+  await expect(dialog.getByRole('status')).toContainText('Grupos.csv')
+  const rows = await page.evaluate(() => (window as any).__groupRows)
+  expect(rows).toHaveLength(24851)
+  expect(rows[0]).toEqual(['Pedido', 'Filas'])
+  await dialog.getByLabel('Agrupar por', { exact: true }).selectOption({ label: 'Ciudad' })
+  await expect(save).toHaveCount(0)
+})
+
+test('comparar abre el segundo archivo sin perder el original y permite volver a configurar', async ({
+  page,
+}) => {
+  writeFileSync(delimited, 'Pedido;Ciudad\nPED-34850;Vigo\n')
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page.getByRole('button', { name: 'Comparar con otro archivo…' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('button', { name: 'Abrir segundo archivo…' }).click()
+  await expect(dialog.getByLabel('Comparar con').locator('option:checked')).toHaveText('Separadores.dat')
+  await expect(page.locator('.filename h1')).toHaveText('Pedidos.csv')
+  await dialog.getByLabel('Emparejar por', { exact: true }).selectOption({ label: 'Pedido' })
+  await page.screenshot({ path: '.build/diff-config.png' })
+  await dialog.getByRole('button', { name: 'Comparar', exact: true }).click()
+  await expect(dialog.locator('.statsgrid')).toContainText('24.849')
+  await dialog.getByRole('button', { name: 'Cambiar configuración' }).click()
+  await expect(dialog.getByLabel('Emparejar por', { exact: true })).toHaveValue('0')
+})
+
 test('agrupar por calcula resumen y filtra al hacer clic', async ({ page }) => {
   await page.getByRole('button', { name: 'Analizar', exact: true }).click()
   await page.getByRole('button', { name: 'Agrupar por…' }).click()
@@ -771,6 +815,10 @@ test('agrupar por calcula resumen y filtra al hacer clic', async ({ page }) => {
   await dialog.getByRole('button', { name: 'Calcular', exact: true }).click()
   const madridRow = dialog.locator('.grouptable tbody tr', { hasText: 'Madrid' }).first()
   await expect(madridRow).toBeVisible()
+  await dialog.getByRole('button', { name: 'Exportar CSV' }).click()
+  const groups = await page.evaluate(() => (window as any).__groupRows)
+  expect(groups[0]).toEqual(['Ciudad', 'Filas', 'Numéricos', 'Suma', 'Promedio', 'Mínimo', 'Máximo'])
+  expect(groups.find((row: string[]) => row[0] === 'Madrid')).toHaveLength(7)
   await madridRow.click()
   await expect(page.locator('.activebar')).toContainText('Ciudad')
   await expect(page.locator('.activebar')).toContainText('Madrid')
@@ -914,6 +962,87 @@ async function openTable(page: import('@playwright/test').Page, text: string) {
   await expect(page.locator('.recentlist')).toContainText('Separadores.dat')
 }
 
+test('el buscador conserva el foco y el cursor entre filtros sucesivos', async ({ page }) => {
+  await openTable(page, 'Ciudad,Filas\nMadrid,1490\nVigo,1433\nToledo,1234\nBilbao,8888\n')
+  const search = page.getByLabel('Buscar en la tabla')
+  await search.click()
+  for (const [key, count] of [['1', 3], ['4', 2], ['9', 1], ['Backspace', 2]] as const) {
+    await page.keyboard.press(key)
+    await expect(page.locator('.resultcount')).toHaveText(count + ' de 4 filas')
+    await expect(search).toBeFocused()
+  }
+  await expect(search).toHaveValue('14')
+  await page.keyboard.press('Home')
+  await page.keyboard.press('m')
+  await expect(page.locator('.resultcount')).toHaveText('0 de 4 filas')
+  await expect(search).toBeFocused()
+  await expect(search).toHaveValue('m14')
+  expect(await search.evaluate((el: HTMLInputElement) => el.selectionStart)).toBe(1)
+})
+
+test('deshacer pendiente no interrumpe una búsqueda nueva', async ({ page }) => {
+  await page.getByText('PED-34850', { exact: true }).dblclick()
+  await page.getByLabel('Editar celda').fill('Editado')
+  await page.keyboard.press('Enter')
+  await expect(page.getByText('Editado', { exact: true })).toBeVisible()
+  await page.evaluate(() => {
+    const w = window as any
+    const engine = w.engine
+    w.engine = async (req: any) => {
+      const result = await engine(req)
+      if (req.action === 'history') await new Promise(resolve => { w.finishHistory = resolve })
+      return result
+    }
+  })
+  await page.getByTitle(/Deshacer/).click()
+  await page.waitForFunction(() => !!(window as any).finishHistory)
+  const search = page.getByLabel('Buscar en la tabla')
+  await search.fill('PED-34850')
+  await page.evaluate(() => (window as any).finishHistory())
+  await expect(page.locator('.resultcount')).toHaveText('1 de 24.850 filas')
+  await expect(search).toHaveValue('PED-34850')
+  await expect(search).toBeFocused()
+})
+
+test('los buscadores de columnas, campos y comparación conservan el foco al filtrar', async ({ page }) => {
+  await openTable(page, 'Pedido;Ciudad;Cliente;A;B;C;D;E;F\n1;Madrid;Ana;a;b;c;d;e;f\n')
+  const type = async (field: import('@playwright/test').Locator, text: string) => {
+    await field.click()
+    await page.keyboard.type(text)
+    await expect(field).toBeFocused()
+    await expect(field).toHaveValue(text)
+  }
+  await page.getByTitle('Columnas', { exact: true }).click()
+  await type(page.getByPlaceholder('Buscar columna…'), 'Ciu')
+  await expect(page.locator('.colscroll label')).toHaveCount(1)
+  await page.keyboard.press('Escape')
+  await page.getByRole('button', { name: 'Opciones de fila 1' }).click()
+  await page.getByRole('button', { name: 'Editar fila', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  await type(dialog.getByLabel('Buscar campo'), 'Clie')
+  await expect(dialog.locator('textarea')).toHaveCount(1)
+  await dialog.getByLabel('Cliente', { exact: true }).fill('')
+  await type(dialog.getByLabel('Cliente', { exact: true }), '123')
+  await dialog.getByRole('button', { name: 'Cancelar' }).click()
+  await analysisDialog(page, 'Comparar con otro archivo…')
+  await dialog.locator('summary').click()
+  await type(dialog.getByLabel('Buscar columna de origen'), 'Ciu')
+  await expect(dialog.locator('.pairmatrix select')).toHaveCount(1)
+  await type(dialog.getByLabel('Tolerancia absoluta'), '0,05')
+})
+
+test('el editor SQL conserva el foco y la selección al ejecutar con el teclado', async ({ page }) => {
+  const dialog = await analysisDialog(page, 'Consola SQL…')
+  const editor = dialog.getByLabel('Editor SQL')
+  await expect(editor).toHaveValue(/SELECT/)
+  await editor.fill('SELECT * FROM pedidos LIMIT 2')
+  await editor.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(7, 8))
+  await page.keyboard.press('Control+Enter')
+  await expect(dialog.locator('.grouptable tbody tr')).toHaveCount(2)
+  await expect(editor).toBeFocused()
+  expect(await editor.evaluate((el: HTMLTextAreaElement) => [el.selectionStart, el.selectionEnd])).toEqual([7, 8])
+})
+
 async function dispatchCopy(page: import('@playwright/test').Page) {
   return page.getByRole('grid').evaluate((grid) => {
     const clipboardData = new DataTransfer()
@@ -1015,6 +1144,17 @@ test('al pulsar un grupo se respeta la distinción entre mayúsculas y minúscul
   const dialog = page.getByRole('dialog')
   await dialog.getByLabel('Agrupar por', { exact: true }).selectOption({ label: 'clave' })
   await dialog.getByRole('button', { name: 'Calcular', exact: true }).click()
+  await dialog.getByRole('button', { name: 'Exportar CSV' }).click()
+  const rows = await page.evaluate(() => (window as any).__groupRows)
+  expect(
+    rows
+      .slice(1)
+      .map((row: string[]) => row.slice(0, 2))
+      .sort(),
+  ).toEqual([
+    ['ALFA', '1'],
+    ['alfa', '1'],
+  ])
   await dialog.locator('.grouptable tbody tr', { hasText: /ALFA/ }).click()
   await expect(page.locator('.resultcount')).toHaveText('1 de 3 filas')
   await expect(page.locator('.tr').first()).toContainText('ALFA')
@@ -1065,6 +1205,24 @@ async function compareOrders(page: import('@playwright/test').Page) {
   await dialog.getByLabel('Emparejar por', { exact: true }).selectOption({ label: 'Pedido' })
   return dialog
 }
+
+test('elegir clave manual ignora una detección tardía', async ({ page }) => {
+  await openTable(page, 'Pedido;Ciudad\nPED-34850;Vigo\n')
+  await page.evaluate(() => {
+    const w = window as any
+    const engine = w.engine
+    w.engine = (req: any) => req.action === 'detect_diff_key'
+      ? new Promise(resolve => { w.endDetection = () => resolve({ data: 0 }) })
+      : engine(req)
+  })
+  const d = await analysisDialog(page, 'Comparar con otro archivo…')
+  await d.getByRole('button', { name: 'Elegir manualmente' }).click()
+  const key = d.getByLabel('Emparejar por', { exact: true })
+  await key.selectOption({ label: 'Ciudad' })
+  await page.evaluate(() => (window as any).endDetection())
+  await expect(d).toContainText('Clave manual · Ciudad')
+  await expect(key).toHaveValue('1')
+})
 
 test('el modo en disco pagina, filtra fuera de la muestra y exporta el ámbito seleccionado', async ({
   page,
@@ -1117,6 +1275,50 @@ test('elige el modo en disco automáticamente por encima de 200.000 filas', asyn
   await expect(dialog.getByRole('button', { name: 'Listo' })).toBeInViewport()
   await expect(dialog.locator('tbody tr')).toBeInViewport()
   await page.screenshot({ path: '.build/diff-disk.png' })
+})
+
+test('la clave repetida ofrece una alternativa verificada y separa los campos comparados', async ({
+  page,
+}) => {
+  const other = process.cwd() + '/.build/Cambios.csv'
+  try {
+    await openTable(page, 'Pedido;Cliente;Ciudad;Importe\n1;A;M;1\n2;A;M;2\n3;B;V;3\n4;B;V;4\n')
+    writeFileSync(other, 'Pedido;Cliente;Ciudad;Importe\n1;A;S;1\n2;A;M;2\n3;C;V;3\n4;B;V;5\n')
+    await page.evaluate((path) => {
+      const host = (window as any).__TAURI_INTERNALS__
+      const invoke = host.invoke
+      host.invoke = (method: string, args: any) =>
+        method === 'pick' ? Promise.resolve([path]) : invoke(method, args)
+    }, other)
+    await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+    await page.getByRole('button', { name: 'Comparar con otro archivo…' }).click()
+    const dialog = page.getByRole('dialog')
+    await dialog.getByRole('button', { name: 'Abrir otro archivo…' }).click()
+    await expect(dialog.getByLabel('Comparar con').locator('option:checked')).toHaveText('Cambios.csv')
+    await expect(dialog.getByLabel('Emparejar por', { exact: true })).toHaveValue('0')
+    await dialog.getByLabel('Emparejar por', { exact: true }).selectOption('')
+    await dialog.locator('summary').click()
+    await dialog.getByLabel('Clave Cliente').check()
+    await dialog.getByLabel('Clave Ciudad').check()
+    await dialog.getByRole('button', { name: 'Comparar', exact: true }).click()
+    await expect(dialog.getByRole('alert')).toContainText('se repite')
+    await expect(dialog.locator('.statsgrid')).toHaveCount(0)
+    await dialog.getByRole('button', { name: 'Comparar por Pedido' }).click()
+    await expect(dialog.locator('.statcard b')).toHaveText(['0', '0', '3', '1'])
+    await dialog.getByRole('button', { name: 'Exportar todo a CSV' }).click()
+    await expect.poll(() => page.evaluate(() => (window as any).__diffSave?.csv)).toBe(true)
+    await dialog.getByRole('button', { name: 'Cambiar configuración' }).click()
+    await dialog.getByLabel('Modo de comparación').selectOption('disk')
+    await dialog.locator('summary').click()
+    await dialog.getByText('Desmarcar comparaciones').click()
+    await dialog.getByLabel('Comparar Cliente').check()
+    await dialog.getByLabel('Comparar Ciudad').check()
+    await dialog.getByRole('button', { name: 'Comparar', exact: true }).click()
+    await expect(dialog.locator('.statcard b')).toHaveText(['0', '0', '2', '2'])
+    await expect(dialog.locator('tbody tr')).toHaveCount(2)
+  } finally {
+    rmSync(other, { force: true })
+  }
 })
 
 test('diff avanzado permite emparejar, excluir y recuperar una configuración local', async ({ page }) => {
@@ -1253,6 +1455,7 @@ test('reglas de validación detectan incidencias, guardan perfil y exportan', as
   await dialog.getByLabel('Regla 1', { exact: true }).selectOption('allowed_values')
   await dialog.getByLabel('Valores regla 1').fill('OK|PENDIENTE')
   await dialog.getByLabel('Nombre del perfil').fill('Control estado')
+  await expect(dialog.getByLabel('Nombre del perfil')).toBeFocused()
   await dialog.getByRole('button', { name: 'Guardar perfil' }).click()
   await expect(dialog).toContainText('Perfil guardado')
   await dialog.getByRole('button', { name: 'Validar datos' }).click()
@@ -1268,6 +1471,7 @@ test('fórmula crea columna calculada con vista previa y deshacer atómico', asy
   await page.getByRole('button', { name: 'Fórmulas y columnas…' }).click()
   const dialog = page.getByRole('dialog')
   await dialog.getByLabel('Expresión de fórmula').fill('[Precio] * [Cantidad]')
+  await expect(dialog.getByLabel('Expresión de fórmula')).toBeFocused()
   await dialog.getByLabel('Nombre de la nueva columna').fill('Total')
   await dialog.getByRole('button', { name: 'Vista previa', exact: true }).click()
   await expect(dialog.locator('.previewtable tbody')).toContainText('21')
@@ -1989,6 +2193,7 @@ test('la ayuda SQL crea filtros literales y recuentos con las tablas abiertas', 
   await guide.getByLabel('Columna').selectOption({ label: 'cliente.nombre' })
   await guide.getByLabel('Operación').selectOption('contains')
   await guide.getByLabel('Valor', { exact: true }).fill("O'Neil_10%")
+  await expect(guide.getByLabel('Valor', { exact: true })).toBeFocused()
   await expect(d.getByLabel('Editor SQL')).toHaveValue('SELECT * FROM "separadores" LIMIT 50')
   await guide.getByRole('button', { name: 'Usar consulta' }).click()
   await d.getByRole('button', { name: 'Ejecutar', exact: true }).click()

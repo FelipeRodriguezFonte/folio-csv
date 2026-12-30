@@ -4,6 +4,7 @@ import { type Doc, type DiffRow, type DiffResult, n, persist, persisted, request
 export type Settings = {
   keys: number[]
   mapping: number[]
+  fields?: number[]
   caseSensitive: boolean
   absolute: string
   percent: string
@@ -33,7 +34,8 @@ export function automatic(a: Doc, b: Doc | undefined, sensitive = true): Setting
 
 export function asRules(settings: Settings) {
   const { mapping, keys, ignoreSpaces, ignoreAccents, formats, absolute, percent } = settings
-  const pairs = mapping.flatMap((j, i) => (j < 0 ? [] : [[i, j]]))
+  const selected = settings.fields && new Set([...settings.fields, ...keys])
+  const pairs = mapping.flatMap((j, i) => (j < 0 || (selected && !selected.has(i)) ? [] : [[i, j]]))
   if (!pairs.length) throw Error('Empareja al menos una columna en las opciones avanzadas.')
   if (new Set(pairs.map((p) => p[1])).size !== pairs.length)
     throw Error('Una columna del segundo archivo está asignada más de una vez.')
@@ -188,7 +190,11 @@ export function ComparisonOptions({
       </div>
       <div className="hint">
         Se admite el mayor de ambos márgenes sobre el valor de origen. Las claves se emparejan sin
-        tolerancias. Selecciona varias para formar una clave compuesta.
+        tolerancias.
+      </div>
+      <div className="hint">
+        <b>Clave</b> identifica cada fila. Usa un valor único y estable, como el número de pedido.
+        <b> Comparar</b> indica dónde buscar cambios, por ejemplo, en Cliente y Ciudad.
       </div>
       <div className="profiletools">
         <input
@@ -203,14 +209,16 @@ export function ComparisonOptions({
         <button
           className="btn"
           type="button"
-          onClick={() => update({ mapping: automatic(a, b, s.caseSensitive).mapping, keys: [] })}
+          onClick={() =>
+            update({ mapping: automatic(a, b, s.caseSensitive).mapping, keys: [], fields: undefined })
+          }
         >
           Emparejar por nombre
         </button>
         <button
           className="btn"
           type="button"
-          onClick={() => update({ mapping: s.mapping.map(() => -1), keys: [] })}
+          onClick={() => update({ mapping: s.mapping.map(() => -1), keys: [], fields: undefined })}
         >
           Excluir todas
         </button>

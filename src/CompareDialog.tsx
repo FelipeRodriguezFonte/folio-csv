@@ -1,13 +1,13 @@
 import { automatic, asRules, ComparisonOptions, ComparedRow, type Settings } from './ComparisonOptions'
 import { useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
-import { AlertTriangle, ChevronLeft, ChevronRight, GitCompareArrows } from 'lucide-react'
+import { AlertTriangle, ChevronLeft, ChevronRight, FolderOpen, GitCompareArrows } from 'lucide-react'
 import { Dialog } from './controls'
 import { type DiffResult, type DiffRow, type Doc, type Status, n, request, tsvLine } from './model'
 
 type Filter = 'all' | DiffRow['kind']
 type DiskPage = { report: number; pageSize: number; rows: DiffRow[] }
-type Activity = 'compare' | 'export' | 'patch' | 'page' | null
+type Activity = 'pick' | 'compare' | 'export' | 'patch' | 'page' | null
 const labels = { added: 'Añadida', removed: 'Eliminada', modified: 'Modificada' }
 const filters = [
   ['all', 'Todas'],
@@ -25,7 +25,7 @@ export function CompareDialog({
 }: {
   doc: Doc
   docs: Doc[]
-  onPickOther: () => void
+  onPickOther: () => Promise<Doc | undefined>
   onJump?: (docId: number, rowZeroBased: number) => void
   close: () => void
 }) {
@@ -38,6 +38,7 @@ export function CompareDialog({
   const [diskChoice, setDiskChoice] = useState<boolean>()
   const [filter, setFilter] = useState<Filter>('all')
   const [result, setResult] = useState<DiffResult | null>(null)
+  const [keepKeys, setKeepKeys] = useState(false)
   const [archive, setArchive] = useState<DiskPage | null>(null)
   const [start, setStart] = useState(0)
   const [busy, setBusy] = useState<Activity>(null)
@@ -49,6 +50,50 @@ export function CompareDialog({
   const alive = useRef(true)
   const report = archive?.report
   const otherDoc = others.find((d) => d.id === otherId) ?? others[0]
+  const [detected, setDetected] = useState<number | null>()
+  const skipDetection = useRef<() => void>(() => {})
+  const otherReady = otherDoc?.info.status.ready
+  const detecting = !!otherDoc && detected === undefined
+  useEffect(() => {
+    setDetected(undefined)
+    if (!otherReady || !otherDoc) return
+    let pending = true
+    const stop = () => {
+      if (!pending) return
+      pending = false
+      void request('cancel', { id: doc.id }).catch(() => {})
+    }
+    skipDetection.current = () => {
+      stop()
+      setDetected(null)
+    }
+    request<number | null>('detect_diff_key', { id: doc.id, other: otherDoc.id })
+      .then((index) => {
+        if (!pending) return
+        setDetected(index)
+        if (index != null) setSettings((prev) => ({ ...prev, keys: [index] }))
+      })
+      .catch((e) => {
+        if (!pending) return
+        setDetected(null)
+        setError('No se pudo detectar la clave. ' + String(e))
+      })
+      .finally(() => {
+        pending = false
+      })
+    return () => {
+      stop()
+      skipDetection.current = () => {}
+    }
+  }, [doc.id, otherDoc?.id, otherReady])
+  const paired = mapping.filter((i) => i >= 0).length
+  const selectedFields = settings.fields && new Set(settings.fields)
+  const fieldCount = mapping.filter(
+    (j, i) => j >= 0 && !keys.includes(i) && (!selectedFields || selectedFields.has(i)),
+  ).length
+  const suggested = result?.suggestedKey
+  const review = suggested != null && !keepKeys
+  const keyNames = keys.map((i) => doc.info.columns[i].name).join(' + ')
   const aRows = doc.info.status.total
   const bRows = otherDoc?.info.status.total ?? 0
   const disk = diskChoice ?? Math.max(aRows, bRows) > 200_000
@@ -99,6 +144,7 @@ export function CompareDialog({
     setSaved('')
     setCopied(false)
     setResult(null)
+    setKeepKeys(false)
     setArchive(null)
     setStart(0)
     setFilter('all')
@@ -109,9 +155,36 @@ export function CompareDialog({
     reset()
   }
 
-  async function runDiff() {
+  function selectOther(next: Doc) {
+    if (next.id === doc.id) {
+      setError('Ese es el archivo original. Elige otro archivo para comparar.')
+      return
+    }
+    if (next.id !== otherDoc?.id) {
+      setOtherId(next.id)
+      setSettings(automatic(doc, next))
+      setDiskChoice(undefined)
+      reset()
+    }
+  }
+
+  async function pickOther() {
+    setBusy('pick')
+    setError('')
+    try {
+      const next = await onPickOther()
+      if (next) selectOther(next)
+    } catch (e) {
+      setError(String(e))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function runDiff(next = settings) {
     if (!otherDoc || busy) return
     reset()
+    setSettings(next)
     setBusy('compare')
     setWork(0)
     try {
@@ -119,7 +192,7 @@ export function CompareDialog({
         id: doc.id,
         other: otherDoc.id,
         options: { caseSensitive },
-        rules: asRules(settings),
+        rules: asRules(next),
         disk,
       }
       if (panel.current) panel.current.open = false
@@ -178,15 +251,27 @@ export function CompareDialog({
     }
   }
 
-  async function saveReport(patch = false) {
-    if (!archive || busy) return
+  async function saveReport(patch = false, csv = false) {
+    if (!otherDoc || busy) return
+    let temporary: number | undefined
     setSaved('')
     setError('')
     setWork(0)
     setBusy(patch ? 'patch' : 'export')
     try {
+      if (!archive) {
+        const full = await request<DiskPage>('compare', {
+          id: doc.id,
+          other: otherDoc.id,
+          options: { caseSensitive },
+          rules: asRules(settings),
+          disk: true,
+        })
+        temporary = full.report
+      }
       const path = await invoke<string | null>('export_diff', {
-        report,
+        report: report ?? temporary,
+        csv,
         filter: patch ? 'all' : filter,
         patch,
       })
@@ -203,6 +288,7 @@ export function CompareDialog({
     } catch (e) {
       setError(String(e))
     } finally {
+      if (temporary !== undefined) await request('close_diff', { report: temporary }).catch(() => {})
       setBusy(null)
       setCanceling(false)
     }
@@ -222,160 +308,303 @@ export function CompareDialog({
   }
 
   return (
-    <Dialog
-      wide
-      title={otherDoc ? 'Comparar «' + doc.info.name + '»' : 'Comparar archivos'}
-      icon={<GitCompareArrows />}
-      close={cancelOrClose}
-    >
+    <Dialog wide title="Comparar archivos" icon={<GitCompareArrows />} close={cancelOrClose}>
       <div className="modalcontent formstack diffbody">
-        {!otherDoc ? (
-          <>
-            <div className="hint">Abre un segundo archivo para compararlo con «{doc.info.name}».</div>
+        {!result && (
+          <div className="diffsources">
             <div>
-              <button
-                type="button"
-                className="btn primary"
-                onClick={() => {
-                  close()
-                  onPickOther()
-                }}
-              >
-                Abrir archivo…
-              </button>
+              <strong>A · Original</strong>
+
+              <span className="hint">
+                {n(aRows)} filas · {n(doc.info.columns.length)} columnas
+              </span>
+              <b title={doc.info.path ?? doc.info.name}>{doc.info.name}</b>
+              <span className="hint">Referencia para detectar cambios</span>
             </div>
-          </>
-        ) : (
-          <>
-            <div className="readoptions diffoptions">
-              <label>
-                Comparar con
+            <div>
+              <strong>B · Nueva versión</strong>
+              {otherDoc && (
+                <span className="hint" role="status">
+                  {otherDoc.info.status.error ||
+                    (otherDoc.info.status.ready
+                      ? n(bRows) + ' filas · ' + n(otherDoc.info.columns.length) + ' columnas'
+                      : 'Leyendo el archivo…')}
+                </span>
+              )}
+              {otherDoc && (
                 <select
                   aria-label="Comparar con"
                   disabled={!!busy}
-                  value={String(otherDoc.id)}
+                  title={otherDoc.info.path ?? otherDoc.info.name}
+                  value={otherDoc.id}
                   onChange={(e) => {
-                    setOtherId(Number(e.target.value))
-                    setSettings(
-                      automatic(
-                        doc,
-                        others.find((d) => d.id === Number(e.target.value)),
-                      ),
-                    )
-                    setDiskChoice(undefined)
-                    reset()
+                    const next = others.find((d) => d.id === Number(e.target.value))
+                    if (next) selectOther(next)
                   }}
                 >
                   {others.map((d) => (
-                    <option key={d.id} value={String(d.id)}>
+                    <option key={d.id} value={d.id}>
                       {d.info.name}
                     </option>
                   ))}
                 </select>
-              </label>
-              <label>
-                Emparejar por
-                <select
-                  aria-label="Emparejar por"
-                  value={keyColumn}
-                  disabled={!!busy}
-                  onChange={(e) => {
-                    change({ ...settings, keys: e.target.value === '' ? [] : [Number(e.target.value)] })
-                  }}
-                >
-                  <option value="">Por posición de fila</option>
-                  {keys.length > 1 && (
-                    <option value="multiple" disabled>
-                      Clave compuesta ({keys.length})
-                    </option>
-                  )}
-                  {doc.info.columns.map(
-                    (c, i) =>
-                      mapping[i] >= 0 && (
-                        <option key={i} value={i}>
-                          {c.name}
-                        </option>
-                      ),
-                  )}
-                </select>
-              </label>
-              <label>
-                Modo
-                <select
-                  aria-label="Modo de comparación"
-                  value={disk ? 'disk' : 'quick'}
-                  disabled={!!busy}
-                  onChange={(e) => {
-                    setDiskChoice(e.target.value === 'disk')
-                    reset()
-                  }}
-                >
-                  <option value="quick">Rápido</option>
-                  <option value="disk">En disco · sin límite de filas</option>
-                </select>
-              </label>
+              )}
+              <button
+                type="button"
+                className={otherDoc ? 'link' : 'btn primary'}
+                disabled={!!busy}
+                onClick={pickOther}
+              >
+                <FolderOpen />{' '}
+                {busy === 'pick' ? 'Abriendo…' : otherDoc ? 'Abrir otro archivo…' : 'Abrir segundo archivo…'}
+              </button>
             </div>
-            <details className="advancedpanel" ref={panel}>
-              <summary>
-                Opciones avanzadas · {mapping.filter((i) => i >= 0).length} columnas · {keys.length} claves
-              </summary>
-              <fieldset disabled={!!busy}>
-                <ComparisonOptions
-                  key={otherDoc.id}
-                  a={doc}
-                  b={otherDoc}
-                  settings={settings}
-                  change={change}
-                  disk={disk}
-                  load={(r) => {
-                    change(r.settings)
-                    setDiskChoice(r.disk)
-                  }}
-                />
-              </fieldset>
-            </details>
-            {!result && (
-              <div className="hint">
-                {disk
-                  ? 'Compara los dos archivos completos en este equipo. Usa espacio temporal en disco hasta que cierres el informe. Puedes consultar y exportar todas las diferencias.'
-                  : 'Compara ambos archivos completos. Muestra hasta 500 diferencias y admite 200.000 filas en el primer archivo al emparejar por clave.'}
+          </div>
+        )}
+        {error && (
+          <div role="alert" className="validation">
+            {error}
+          </div>
+        )}
+        {otherDoc && (
+          <>
+            {!result ? (
+              <>
+                <div className="readoptions diffoptions">
+                  <label>
+                    Emparejar por
+                    <select
+                      aria-label="Emparejar por"
+                      value={keyColumn}
+                      disabled={!!busy || detecting}
+                      onChange={(e) => {
+                        change({ ...settings, keys: e.target.value === '' ? [] : [Number(e.target.value)] })
+                      }}
+                    >
+                      <option value="">Por posición de fila</option>
+                      {keys.length > 1 && (
+                        <option value="multiple" disabled>
+                          {keyNames}
+                        </option>
+                      )}
+                      {doc.info.columns.map(
+                        (c, i) =>
+                          mapping[i] >= 0 && (
+                            <option key={i} value={i}>
+                              {c.name}
+                            </option>
+                          ),
+                      )}
+                    </select>
+                  </label>
+                  <label>
+                    Informe
+                    <select
+                      aria-label="Modo de comparación"
+                      value={disk ? 'disk' : 'quick'}
+                      disabled={!!busy}
+                      onChange={(e) => {
+                        setDiskChoice(e.target.value === 'disk')
+                        reset()
+                      }}
+                    >
+                      <option value="quick">Rápido · hasta 500 diferencias</option>
+                      <option value="disk">Completo · en disco</option>
+                    </select>
+                  </label>
+                </div>
+                <div className="hint" role="status">
+                  {detecting ? (
+                    otherReady ? (
+                      <>
+                        Buscando una clave única en ambos archivos…{' '}
+                        <button type="button" className="link" onClick={() => skipDetection.current()}>
+                          Elegir manualmente
+                        </button>
+                      </>
+                    ) : (
+                      'Esperando a que termine la lectura del archivo…'
+                    )
+                  ) : keys.length === 1 && keys[0] === detected ? (
+                    'Clave detectada · ' + keyNames + '. Puedes cambiarla en «Emparejar por».'
+                  ) : keys.length ? (
+                    'Clave manual · ' + keyNames
+                  ) : (
+                    (detected === null ? 'No se ha confirmado una clave única. ' : '') +
+                    'Se compararán las filas por posición. Comprueba que estén en el mismo orden.'
+                  )}
+                </div>
+                {!detecting && paired > keys.length && (
+                  <>
+                    <div className="profiletools">
+                      <b>Columnas a comparar ({fieldCount})</b>
+                      <button
+                        className="link"
+                        disabled={!!busy}
+                        onClick={() => change({ ...settings, fields: undefined })}
+                      >
+                        Seleccionar todas
+                      </button>
+                      <button
+                        className="link"
+                        disabled={!!busy}
+                        onClick={() => change({ ...settings, fields: [] })}
+                      >
+                        Desmarcar comparaciones
+                      </button>
+                    </div>
+                    <div className="diffchoices">
+                      {doc.info.columns.map(
+                        ({ name }, i) =>
+                          mapping[i] >= 0 &&
+                          !keys.includes(i) && (
+                            <label key={i} className="check">
+                              <input
+                                type="checkbox"
+                                aria-label={'Comparar ' + name}
+                                disabled={!!busy}
+                                checked={!selectedFields || selectedFields.has(i)}
+                                onChange={(e) => {
+                                  const fields = new Set(settings.fields ?? mapping.map((_, j) => j))
+                                  if (e.target.checked) fields.add(i)
+                                  else fields.delete(i)
+                                  change({ ...settings, fields: [...fields] })
+                                }}
+                              />
+                              {name}
+                            </label>
+                          ),
+                      )}
+                    </div>
+                  </>
+                )}
+                {paired > 0 && !fieldCount && settings.fields && (
+                  <div className="hint">
+                    Selecciona al menos una columna en «Comparar» para buscar cambios de valores.
+                  </div>
+                )}
+                {!paired && (
+                  <div role="alert" className="readwarning">
+                    No hay columnas emparejadas. Abre «Opciones avanzadas» y elige qué columnas comparar.
+                  </div>
+                )}
+                <details className="advancedpanel" ref={panel}>
+                  <summary>Opciones avanzadas · Claves y correspondencia de columnas</summary>
+                  <fieldset disabled={!!busy || detecting}>
+                    <ComparisonOptions
+                      key={otherDoc.id}
+                      a={doc}
+                      b={otherDoc}
+                      settings={settings}
+                      change={change}
+                      disk={disk}
+                      load={(r) => {
+                        change(r.settings)
+                        setDiskChoice(r.disk)
+                      }}
+                    />
+                  </fieldset>
+                </details>
+                <div className="replacechecks diffactions">
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={caseSensitive}
+                      disabled={!!busy}
+                      onChange={(e) => {
+                        const auto = automatic(doc, otherDoc, caseSensitive).mapping
+                        const useAuto = mapping.every((v, i) => v === auto[i])
+                        const next = useAuto ? automatic(doc, otherDoc, e.target.checked).mapping : mapping
+                        change({
+                          ...settings,
+                          caseSensitive: e.target.checked,
+                          mapping: next,
+                          keys: keys.filter((i) => next[i] >= 0),
+                        })
+                      }}
+                    />
+                    Distinguir mayúsculas
+                  </label>
+                </div>
+              </>
+            ) : (
+              <div className="diffactions diffsummary">
+                <b title={doc.info.name + ' → ' + otherDoc.info.name}>
+                  {doc.info.name} → {otherDoc.info.name}
+                </b>
+                <button className="btn" disabled={!!busy} onClick={reset}>
+                  Cambiar configuración
+                </button>
               </div>
             )}
-            <div className="replacechecks diffactions">
-              <label className="check">
-                <input
-                  type="checkbox"
-                  checked={caseSensitive}
+            {result?.repeatedKey && (
+              <div className="readwarning" role="alert">
+                <AlertTriangle />
+                <div>
+                  <b>La clave «{keyNames}» se repite.</b> Folio empareja las coincidencias por orden de
+                  aparición. Si cambia la clave, puede comparar filas distintas.
+                  {review && (
+                    <>
+                      {' '}
+                      «{doc.info.columns[suggested].name}» es única y coincide fila por fila en ambos
+                      archivos.
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
+            {review && (
+              <div className="profiletools">
+                <button
+                  className="btn primary"
                   disabled={!!busy}
-                  onChange={(e) => {
-                    const auto = automatic(doc, otherDoc, caseSensitive).mapping
-                    const useAuto = mapping.every((v, i) => v === auto[i])
-                    const next = useAuto ? automatic(doc, otherDoc, e.target.checked).mapping : mapping
-                    change({
+                  onClick={() =>
+                    void runDiff({
                       ...settings,
-                      caseSensitive: e.target.checked,
-                      mapping: next,
-                      keys: keys.filter((i) => next[i] >= 0),
+                      keys: [suggested],
+                      fields: settings.fields && [...new Set([...settings.fields, ...keys])],
                     })
-                  }}
-                />
-                Distinguir mayúsculas
-              </label>
-              <button type="button" className="btn primary" disabled={!!busy} onClick={() => void runDiff()}>
-                {busy === 'compare' ? 'Comparando…' : 'Comparar'}
-              </button>
-              {shown.length > 0 && (
-                <button type="button" className="btn" disabled={!!busy} onClick={() => void copyTsv()}>
-                  {copied ? 'Copiado' : archive ? 'Copiar página TSV' : 'Copiar TSV'}
+                  }
+                >
+                  Comparar por {doc.info.columns[suggested].name}
                 </button>
-              )}
-              {archive && count > 0 && (
-                <button type="button" className="btn" disabled={!!busy} onClick={() => void saveReport()}>
-                  {filter === 'all' ? 'Exportar todo a TSV' : 'Exportar filtro a TSV'}
+                <button className="btn" onClick={() => setKeepKeys(true)}>
+                  Ver resultado con la clave repetida
                 </button>
-              )}
-            </div>
-            {archive && total > 0 && (
+              </div>
+            )}
+            {result && !review && (
+              <div className="hint">
+                {keys.length ? 'Clave utilizada · ' + keyNames : 'Filas emparejadas por posición'} ·{' '}
+                {fieldCount} {fieldCount === 1 ? 'columna comparada' : 'columnas comparadas'}
+              </div>
+            )}
+            {result && !review && (
+              <div className="diffactions">
+                {total === 0 && <span role="status">No hay diferencias en las columnas comparadas.</span>}
+                {shown.length > 0 && (
+                  <button type="button" className="btn" disabled={!!busy} onClick={() => void copyTsv()}>
+                    {copied ? 'Copiado' : archive ? 'Copiar página TSV' : 'Copiar TSV'}
+                  </button>
+                )}
+                {count > 0 && (
+                  <button
+                    type="button"
+                    className="btn primary"
+                    disabled={!!busy}
+                    onClick={() => void saveReport(false, true)}
+                  >
+                    {filter === 'all' ? 'Exportar todo a CSV' : 'Exportar filtro a CSV'}
+                  </button>
+                )}
+                {archive && count > 0 && (
+                  <button type="button" className="btn" disabled={!!busy} onClick={() => void saveReport()}>
+                    {filter === 'all' ? 'Exportar todo a TSV' : 'Exportar filtro a TSV'}
+                  </button>
+                )}
+              </div>
+            )}
+            {archive && !review && total > 0 && (
               <button
                 type="button"
                 className="link planlink"
@@ -397,14 +626,9 @@ export function CompareDialog({
                   : busy === 'export'
                     ? 'Exportando…'
                     : disk && keyColumn && work < aRows + bRows
-                      ? 'Ordenando en disco…'
+                      ? 'Verificando claves…'
                       : 'Comparando…'}
                 {work > 0 && ' ' + Math.floor((100 * Math.min(work, steps)) / Math.max(1, steps)) + ' %'}
-              </div>
-            )}
-            {error && (
-              <div role="alert" className="validation">
-                {error}
               </div>
             )}
             {saved && (
@@ -412,7 +636,7 @@ export function CompareDialog({
                 {saved}
               </div>
             )}
-            {result && (
+            {result && !review && (
               <>
                 <div className="statsgrid">
                   {(
@@ -444,8 +668,8 @@ export function CompareDialog({
                 {result.samplesCapped && (
                   <div className="readwarning" role="alert">
                     <AlertTriangle />
-                    Se muestran las primeras 500 diferencias. Elige «En disco» para consultar o exportar el
-                    informe completo.
+                    Se muestran las primeras 500 diferencias. El CSV incluye todas las diferencias del filtro
+                    elegido.
                   </div>
                 )}
                 {total > 0 && (
@@ -555,9 +779,30 @@ export function CompareDialog({
         )}
       </div>
       <footer>
-        <button className="btn primary" disabled={busy === 'page' || canceling} onClick={cancelOrClose}>
-          {running ? 'Cancelar' : 'Listo'}
+        <button
+          className={result ? 'btn primary' : 'btn'}
+          disabled={busy === 'page' || busy === 'pick' || canceling}
+          onClick={cancelOrClose}
+        >
+          {running || !result ? 'Cancelar' : 'Listo'}
         </button>
+        {otherDoc && !result && (
+          <button
+            type="button"
+            className="btn primary"
+            disabled={
+              !!busy ||
+              detecting ||
+              !otherDoc.info.status.ready ||
+              !!otherDoc.info.status.error ||
+              !paired ||
+              (!!settings.fields && !fieldCount)
+            }
+            onClick={() => void runDiff()}
+          >
+            {busy === 'compare' ? 'Comparando…' : 'Comparar'}
+          </button>
+        )}
       </footer>
     </Dialog>
   )

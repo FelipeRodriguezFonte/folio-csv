@@ -1,3 +1,4 @@
+import { invoke } from '@tauri-apps/api/core'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import {
   Plus,
@@ -1088,7 +1089,16 @@ export function GroupDialog({
     return numIdx >= 0 ? String(numIdx) : ''
   })
   const [filteredOnly, setFilteredOnly] = useState(hasFilter)
-  const [result, setResult] = useState<GroupResult | null>(null)
+  const [calculated, setResult] = useState<(GroupResult & { filteredOnly: boolean }) | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [saved, setSaved] = useState('')
+  const result =
+    calculated &&
+    calculated.column === column &&
+    (calculated.valueColumn?.toString() ?? '') === valueColumn &&
+    calculated.filteredOnly === (hasFilter && filteredOnly)
+      ? calculated
+      : null
   const [loading, setLoading] = useState(false)
   const [copied, setCopied] = useState(false)
   const [error, setError] = useState('')
@@ -1097,6 +1107,7 @@ export function GroupDialog({
 
   async function compute(col = column, vcol = valueColumn, fOnly = filteredOnly) {
     setLoading(true)
+    setSaved('')
     setError('')
     setCopied(false)
     try {
@@ -1108,7 +1119,7 @@ export function GroupDialog({
           filteredOnly: hasFilter && fOnly,
         },
       })
-      setResult(res)
+      setResult({ ...res, filteredOnly: hasFilter && fOnly })
     } catch (e) {
       setError(String(e))
       setResult(null)
@@ -1121,13 +1132,12 @@ export function GroupDialog({
     void compute(column, valueColumn, filteredOnly)
   }, [])
 
-  async function copyTsv() {
-    if (!result) return
+  function groupRows(result: GroupResult) {
     const hasVal = result.valueColumn !== null
     const header = hasVal
       ? [cols[result.column]?.name ?? 'Valor', 'Filas', 'Numéricos', 'Suma', 'Promedio', 'Mínimo', 'Máximo']
       : [cols[result.column]?.name ?? 'Valor', 'Filas']
-    const lines = [tsvLine(header)]
+    const rows = [header]
     for (const g of result.groups) {
       const base = [g.value, String(g.count)]
       if (hasVal) {
@@ -1139,11 +1149,31 @@ export function GroupDialog({
           g.max === null ? '' : String(g.max),
         )
       }
-      lines.push(tsvLine(base))
+      rows.push(base)
     }
+    return rows
+  }
+
+  async function exportCsv() {
+    if (!result || saving) return
+    setSaving(true)
+    setSaved('')
     setError('')
     try {
-      await navigator.clipboard.writeText(lines.join('\n'))
+      const path = await invoke<string | null>('export_groups', { rows: groupRows(result) })
+      if (path) setSaved('CSV guardado en ' + path)
+    } catch (e) {
+      setError(String(e))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function copyTsv() {
+    if (!result) return
+    setError('')
+    try {
+      await navigator.clipboard.writeText(groupRows(result).map(tsvLine).join('\n'))
       setCopied(true)
       window.setTimeout(() => setCopied(false), 1800)
     } catch {
@@ -1200,17 +1230,31 @@ export function GroupDialog({
           <button
             type="button"
             className="btn"
-            disabled={loading}
+            disabled={loading || saving}
             onClick={() => void compute(column, valueColumn, filteredOnly)}
           >
             {loading ? 'Calculando…' : 'Calcular'}
           </button>
-          {result && result.groups.length > 0 && (
-            <button type="button" className="btn" onClick={copyTsv}>
-              {copied ? 'Copiado' : 'Copiar TSV'}
-            </button>
+          {!loading && result && result.groups.length > 0 && (
+            <>
+              <button type="button" className="btn" onClick={copyTsv}>
+                {copied ? 'Copiado' : 'Copiar TSV'}
+              </button>
+              <button type="button" className="btn primary" disabled={saving} onClick={exportCsv}>
+                <ArrowDownToLine />
+                {saving ? 'Exportando…' : 'Exportar CSV'}
+              </button>
+            </>
           )}
         </div>
+        {saved && result && (
+          <div role="status" className="replacepreview">
+            {saved}
+          </div>
+        )}
+        {!loading && calculated && !result && (
+          <div className="hint">Pulsa «Calcular» para actualizar los grupos.</div>
+        )}
         {error && (
           <div role="alert" className="validation">
             {error}
@@ -1219,8 +1263,8 @@ export function GroupDialog({
         {result?.capped && (
           <div className="readwarning" role="alert">
             <AlertTriangle />
-            Se alcanzó el límite de 50.000 grupos. Los grupos mostrados tienen totales completos. La copia TSV
-            solo incluye estos 50.000 grupos.
+            Se alcanzó el límite de 50.000 grupos. Los grupos mostrados tienen totales completos. La copia y
+            la exportación incluyen solo estos grupos.
           </div>
         )}
         {result && (
@@ -1281,8 +1325,8 @@ export function GroupDialog({
               </table>
               {result.groups.length > 500 && (
                 <div className="hint" style={{ padding: '8px 10px' }}>
-                  Mostrando los primeros 500 de {n(result.groups.length)} grupos. Usa «Copiar TSV» para llevar
-                  el resumen completo.
+                  Mostrando los primeros 500 de {n(result.groups.length)} grupos. «Exportar CSV» y «Copiar
+                  TSV» incluyen todos los grupos calculados.
                 </div>
               )}
             </div>

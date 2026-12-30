@@ -158,11 +158,15 @@ impl DiffArchive {
     }
 
     pub fn export(&self, path: &Path, filter: &str, owner: &Document) -> Result<u64> {
+        self.export_delimited(path, filter, owner, b'\t')
+    }
+
+    pub(crate) fn export_delimited(&self, path: &Path, filter: &str, owner: &Document, delimiter: u8) -> Result<u64> {
         let token = owner.start();
         let parent = output_parent(path)?;
         let mut tmp = NamedTempFile::new_in(parent).map_err(err)?;
         let mut out = csv::WriterBuilder::new()
-            .delimiter(b'\t')
+            .delimiter(delimiter)
             .from_writer(tmp.as_file_mut());
         out.write_record(["Tipo", "Clave", "Columna", "Antes", "Después"])
             .map_err(err)?;

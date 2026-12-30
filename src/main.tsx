@@ -188,7 +188,8 @@ function App() {
   const task = active ? tasks[active] : undefined
   const busy = !!task || !status?.ready || !!status.error
   const rules = doc?.query.groups.flatMap((g) => g.rules) ?? []
-  const hasView = !!doc && (hasFilters(doc.query) || getSorts(doc).length > 0 || doc.info.status.duplicatesOnly)
+  const hasView =
+    !!doc && (hasFilters(doc.query) || getSorts(doc).length > 0 || doc.info.status.duplicatesOnly)
   const close = () => setModal(null)
   const error = (message: unknown) => notify({ message: String(message), error: true })
   const patch = (id: number, p: Partial<Doc> | ((d: Doc) => Partial<Doc>)) =>
@@ -246,11 +247,16 @@ function App() {
       accept,
     })
   }
-  async function open(path: string | null, format: Format = defaultFormat, replaces?: number) {
+  async function open(
+    path: string | null,
+    format: Format = defaultFormat,
+    replaces?: number,
+    activate = true,
+  ) {
     const found = latest.current.find((d) => d.info.path === path)
     if (found && !replaces) {
-      switchTo(found)
-      return
+      if (activate) switchTo(found)
+      return found
     }
     const key = path ?? '$sample'
     if (loading.current.has(key)) return
@@ -264,8 +270,8 @@ function App() {
       })
       const existing = latest.current.find((x) => x.id === id)
       if (existing && !replaces) {
-        switchTo(existing)
-        return
+        if (activate) switchTo(existing)
+        return existing
       }
       const views = persisted<View[]>(keyFor(info), info.path ? [] : demoViews)
       const d: Doc = {
@@ -292,7 +298,7 @@ function App() {
           return next
         })
       }
-      switchTo(d)
+      if (activate) switchTo(d)
       if (replaces) {
         setTasks((a) => {
           if (!(replaces in a)) return a
@@ -302,7 +308,9 @@ function App() {
         })
         delete job.current[replaces]
       }
+      return d
     } catch (e) {
+      if (!activate) throw e
       error(e)
     } finally {
       isOpening((v) => v - 1)
@@ -491,7 +499,8 @@ function App() {
       if (job.current[id] === ticket) {
         if (!String(e).includes('cancelada')) error(e)
         const live = latest.current.find((item) => item.id === id)
-        if (activeRef.current === id && live) setSearch(live.query.search)
+        if (activeRef.current === id && live && searchRef.current?.value === q.search)
+          setSearch(live.query.search)
       }
     } finally {
       finishTask(id, ticket)
@@ -575,8 +584,11 @@ function App() {
     }
     patch(d.id, next)
     if (activeRef.current !== d.id) return
-    setPendingSearch(false)
-    setSearch(info.query.search)
+    // A history or schema request may finish after a new search was typed.
+    if (searchRef.current?.value === live.query.search) {
+      setPendingSearch(false)
+      setSearch(info.query.search)
+    }
     if (reset) notify({ message: 'Se ha restablecido la vista al cambiar las columnas.' })
     if (op?.kind === 'add_row' && info.status.count === d.info.status.count)
       notify({ message: 'Fila añadida. El filtro actual la deja fuera de la vista.' })
@@ -1583,7 +1595,10 @@ function App() {
             <CompareDialog
               doc={doc}
               docs={docs}
-              onPickOther={() => void pick()}
+              onPickOther={async () => {
+                const [path] = await invoke<string[]>('pick', { preview: true })
+                if (path) return open(path, defaultFormat, undefined, false)
+              }}
               onJump={(docId, rowZeroBased) => {
                 const target = latest.current.find((d) => d.id === docId)
                 close()
@@ -1762,7 +1777,7 @@ function App() {
                 onSubmit={(e) => {
                   e.preventDefault()
                   close()
-                  grid.current?.go(Number(jump) - 1)
+                  grid.current?.go(Number(jump) - 1, { focus: true })
                 }}
               >
                 <div className="modalcontent formstack">

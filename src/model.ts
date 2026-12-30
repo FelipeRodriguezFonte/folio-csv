@@ -162,6 +162,8 @@ export type DiffResult = {
   samples: DiffRow[]
   samplesCapped: boolean
   keyCapped: boolean
+  repeatedKey: boolean
+  suggestedKey: number | null
 }
 export type RecentFile = { path: string; name: string }
 export type JoinKind = 'inner' | 'left' | 'right' | 'full' | 'anti_left'
