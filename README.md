@@ -111,6 +111,8 @@ Desde 2.0.17, el aviso de columnas excluidas y las listas de columnas exclusivas
 
 Desde 2.0.18, la omisión rápida `eq_ignore_ascii_case` se desactiva cuando el separador es alfabético (por ejemplo, `X` o `x`) para evitar falsos negativos si cambian las posiciones de campo. La invariancia de orden sin mayúsculas se calcula en la misma pasada de indexación de claves. El formateador `src/numberFormat.ts` elimina el redondeo previo `toPrecision(15)` para conservar todos los dígitos representables y evitar mostrar `Number.MAX_VALUE` como infinito. Las etiquetas de columnas resuelven colisiones contra cabeceras literales que ya terminan en `(columna N)`.
 
+Desde 2.0.19, `resolve_cell_labels` garantiza la unicidad del conjunto final de etiquetas de comparación **después** de componer el formato `A → B` (incluyendo emparejamientos automáticos, manuales y colisiones encadenadas con flecha), preservando intactas las cabeceras literales. Además, `folio-cli diff -o <salida>` exporta CSV real separado por comas cuando la extensión es `.csv` y TSV cuando es `.tsv` u otra. En `aligned/permutation.rs`, la clasificación de mayúsculas/minúsculas usa una tabla sin ramas calculada solo en el primer archivo y separa la ruta caliente con distinción de mayúsculas de la ruta con plegado ASCII.
+
 Al cerrar cualquiera de los documentos o iniciar una nueva detección que comparte uno de ellos se descarta la correspondencia anterior. El motor conserva una sola pareja y limita a 1,5 GiB la ventana de datos del primer archivo. La memoria residente del proceso puede superar ese tamaño. **Copiar página TSV** y **Copiar TSV** utilizan las mismas cinco columnas que la exportación, con una línea lógica por celda distinta.
 
 ### Opciones avanzadas y comparación visual (1.2.0)

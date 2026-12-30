@@ -318,7 +318,14 @@ fn cmd_diff(args: &[String]) -> std::result::Result<(), ExitErr> {
     };
     let archive = a.diff_offline_with(&b, req, DiffRules::default())?;
     if let Some(out) = out_norm {
-        archive.export(&out, &filter, &a)?;
+        if out
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("csv"))
+        {
+            archive.export_csv(&out, &filter, &a)?;
+        } else {
+            archive.export(&out, &filter, &a)?;
+        }
     }
     if as_json {
         println!(

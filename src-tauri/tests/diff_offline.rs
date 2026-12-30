@@ -1025,8 +1025,11 @@ fn new13_differential_random_datasets_match_reference_engine() {
             order.swap(i, j);
         }
         let mut keys = Vec::with_capacity(n);
+        let mut class_counts = [0usize; 4];
         for i in 0..n {
-            let k = match (next() >> 32) % 4 {
+            let class = ((next() >> 32) % 4) as usize;
+            class_counts[class] += 1;
+            let k = match class {
                 0 => format!("ID-{i:06}"),
                 1 => format!("id-{i:06}"),
                 2 => format!("İ-{i:05}"),
@@ -1038,6 +1041,10 @@ fn new13_differential_random_datasets_match_reference_engine() {
             writeln!(left, "{k},{city},{state},{note}").unwrap();
             keys.push((k, city, state, note));
         }
+        assert!(
+            class_counts.iter().all(|&c| c > 0),
+            "expected all 4 key classes to appear: {class_counts:?}"
+        );
         for &i in &order {
             let (ref k, city, state, note) = keys[i];
             let k2 = if (next() >> 32) % 3 == 0 { k.to_lowercase() } else { k.to_uppercase() };
@@ -1137,4 +1144,223 @@ fn new10_11_literal_column_suffix_never_collides() {
         .collect();
     assert_eq!(qcols, vec!["Valor (columna 2)", "Valor (columna 2) (columna 4)"]);
     assert_eq!(dcols, vec!["Valor (columna 2)", "Valor (columna 2) (columna 4)"]);
+}
+
+#[test]
+fn arrow_label_collisions_are_disambiguated_in_auto_and_manual_modes() {
+    use folio_csv::engine::DiffRules;
+    use std::collections::HashSet;
+
+    let parse_cols = |path: &std::path::Path, delimiter: u8| -> Vec<(String, String, String)> {
+        let mut rdr = csv::ReaderBuilder::new()
+            .delimiter(delimiter)
+            .from_path(path)
+            .unwrap();
+        assert_eq!(
+            rdr.headers().unwrap().iter().collect::<Vec<_>>(),
+            vec!["Tipo", "Clave", "Columna", "Antes", "Después"]
+        );
+        rdr.records()
+            .map(|rec| {
+                let r = rec.unwrap();
+                (r[2].to_owned(), r[3].to_owned(), r[4].to_owned())
+            })
+            .collect()
+    };
+
+    let open_ws = |ws: &Workspace, dir: &std::path::Path, name: &str, text: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        let value = ws
+            .dispatch(Action::Open {
+                path: Some(path),
+                format: Format {
+                    separator: Some(";".into()),
+                    ..Default::default()
+                },
+                replace: None,
+            })
+            .unwrap();
+        let id = value["id"].as_u64().unwrap() as u32;
+        while !ws.dispatch(Action::Status { id }).unwrap()["ready"]
+            .as_bool()
+            .unwrap()
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        id
+    };
+
+    let fixture_semi = |text: &str| {
+        let mut f = NamedTempFile::new().unwrap();
+        f.write_all(text.as_bytes()).unwrap();
+        let doc = Document::open(
+            Some(f.path().to_owned()),
+            Format {
+                separator: Some(";".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !doc.status().ready {
+            assert!(Instant::now() < deadline && doc.status().error.is_none());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        (f, doc)
+    };
+
+    // 1. Automatic pairing collision (Codex audit218 auto0.csv / auto1.csv).
+    let auto_a = "ID;Valor;Valor → Valor (columna 2)\nP1;10;20\n";
+    let auto_b = "ID;Valor;Valor;Valor → Valor (columna 2)\nP1;11;0;21\n";
+    let (_fa, a) = fixture_semi(auto_a);
+    let (_fb, b) = fixture_semi(auto_b);
+    let req = DiffRequest {
+        case_sensitive: true,
+        key_column: Some("ID".into()),
+    };
+    let quick = a.diff(&b, req.clone()).unwrap();
+    let disk = a.diff_offline(&b, req.clone()).unwrap();
+    let expected_auto = vec![
+        ("Valor (columna 2) → Valor (columna 2)".to_owned(), "10".to_owned(), "11".to_owned()),
+        ("Valor → Valor (columna 2)".to_owned(), "20".to_owned(), "21".to_owned()),
+    ];
+    for changes in [&quick.samples[0].changes, &disk.page("all", 0).unwrap()[0].changes] {
+        let got: Vec<_> = changes
+            .iter()
+            .map(|c| (c.column.clone(), c.before.clone(), c.after.clone()))
+            .collect();
+        assert_eq!(got, expected_auto);
+        let idxs: Vec<_> = changes.iter().map(|c| (c.column_a, c.column_b)).collect();
+        assert_eq!(idxs, vec![(2, 2), (3, 4)]);
+        let uniq: HashSet<_> = changes.iter().map(|c| c.column.as_str()).collect();
+        assert_eq!(uniq.len(), changes.len());
+    }
+
+    // Export CSV and TSV via Workspace and verify real delimiters and unique labels.
+    let ws = Workspace::default();
+    let dir = tempfile::tempdir().unwrap();
+    let da = open_ws(&ws, dir.path(), "auto0.csv", auto_a);
+    let db = open_ws(&ws, dir.path(), "auto1.csv", auto_b);
+    let rep_auto = ws
+        .dispatch(Action::Compare {
+            id: da,
+            other: db,
+            disk: true,
+            options: req.clone(),
+            rules: DiffRules::default(),
+        })
+        .unwrap()["report"]
+        .as_u64()
+        .unwrap() as u32;
+    let auto_csv = dir.path().join("auto.csv");
+    let auto_tsv = dir.path().join("auto.tsv");
+    ws.export_diff_csv(rep_auto, "all", &auto_csv).unwrap();
+    ws.export_diff(rep_auto, "all", &auto_tsv).unwrap();
+    assert_eq!(parse_cols(&auto_csv, b','), expected_auto);
+    assert_eq!(parse_cols(&auto_tsv, b'\t'), expected_auto);
+
+    // 2. Manual pairing collision (Codex audit218 flecha0.csv / flecha1.csv).
+    let man_a = "ID;Valor;Valor → Valor (columna 3)\nP1;10;20\n";
+    let man_b = "ID;Valor;Valor;Otro\nP1;0;11;21\n";
+    let man_rules = DiffRules {
+        keys: vec![0],
+        pairs: Some(vec![[0, 0], [1, 2], [2, 3]]),
+        ..Default::default()
+    };
+    let (_fma, ma) = fixture_semi(man_a);
+    let (_fmb, mb) = fixture_semi(man_b);
+    let mquick = ma.diff_with(&mb, req.clone(), man_rules.clone()).unwrap();
+    let mdisk = ma.diff_offline_with(&mb, req.clone(), man_rules.clone()).unwrap();
+    let expected_man = vec![
+        ("Valor (columna 2) → Valor (columna 3)".to_owned(), "10".to_owned(), "11".to_owned()),
+        ("Valor → Valor (columna 3)".to_owned(), "20".to_owned(), "21".to_owned()),
+    ];
+    for changes in [&mquick.samples[0].changes, &mdisk.page("all", 0).unwrap()[0].changes] {
+        let got: Vec<_> = changes
+            .iter()
+            .map(|c| (c.column.clone(), c.before.clone(), c.after.clone()))
+            .collect();
+        assert_eq!(got, expected_man);
+        let idxs: Vec<_> = changes.iter().map(|c| (c.column_a, c.column_b)).collect();
+        assert_eq!(idxs, vec![(2, 3), (3, 4)]);
+    }
+    let dma = open_ws(&ws, dir.path(), "flecha0.csv", man_a);
+    let dmb = open_ws(&ws, dir.path(), "flecha1.csv", man_b);
+    let rep_man = ws
+        .dispatch(Action::Compare {
+            id: dma,
+            other: dmb,
+            disk: true,
+            options: req.clone(),
+            rules: man_rules,
+        })
+        .unwrap()["report"]
+        .as_u64()
+        .unwrap() as u32;
+    let man_csv = dir.path().join("flecha.csv");
+    let man_tsv = dir.path().join("flecha.tsv");
+    ws.export_diff_csv(rep_man, "all", &man_csv).unwrap();
+    ws.export_diff(rep_man, "all", &man_tsv).unwrap();
+    assert_eq!(parse_cols(&man_csv, b','), expected_man);
+    assert_eq!(parse_cols(&man_tsv, b'\t'), expected_man);
+
+    // 3. Adversarial: double & chained literal arrow collisions preserve all 3 literals.
+    let chain_a = "ID;Valor;Valor → Valor (columna 2);Valor (columna 2) → Valor (columna 2);Valor (columna 2) → Valor (columna 2) (columna 2 → columna 2)\nP1;1;2;3;4\n";
+    let chain_b = "ID;Valor;Valor;Valor → Valor (columna 2);Valor (columna 2) → Valor (columna 2);Valor (columna 2) → Valor (columna 2) (columna 2 → columna 2)\nP1;10;0;20;30;40\n";
+    let (_fca, ca) = fixture_semi(chain_a);
+    let (_fcb, cb) = fixture_semi(chain_b);
+    let cquick = ca.diff(&cb, req.clone()).unwrap();
+    let cdisk = ca.diff_offline(&cb, req.clone()).unwrap();
+    let expected_chain = vec![
+        "Valor (columna 2) → Valor (columna 2) (columna 2 → columna 2) (columna 2 → columna 2)",
+        "Valor → Valor (columna 2)",
+        "Valor (columna 2) → Valor (columna 2)",
+        "Valor (columna 2) → Valor (columna 2) (columna 2 → columna 2)",
+    ];
+    for changes in [&cquick.samples[0].changes, &cdisk.page("all", 0).unwrap()[0].changes] {
+        let cols: Vec<&str> = changes.iter().map(|c| c.column.as_str()).collect();
+        assert_eq!(cols, expected_chain);
+        assert_eq!(cols.iter().collect::<HashSet<_>>().len(), cols.len());
+    }
+
+    // 4. Adversarial: duplicates on BOTH sides (dup_a=true, dup_b=true) colliding with literal arrow header.
+    let both_a = "ID;Valor;Valor;Valor (columna 2) → Valor (columna 3)\nP1;1;2;3\n";
+    let both_b = "ID;Valor;Valor;Otro\nP1;20;10;30\n";
+    let both_rules = DiffRules {
+        keys: vec![0],
+        pairs: Some(vec![[0, 0], [1, 2], [2, 1], [3, 3]]),
+        ..Default::default()
+    };
+    let (_fba, ba) = fixture_semi(both_a);
+    let (_fbb, bb) = fixture_semi(both_b);
+    let bquick = ba.diff_with(&bb, req.clone(), both_rules.clone()).unwrap();
+    let bdisk = ba.diff_offline_with(&bb, req.clone(), both_rules).unwrap();
+    let expected_both = vec![
+        "Valor (columna 2) → Valor (columna 3) (columna 2 → columna 3)",
+        "Valor (columna 3) → Valor (columna 2)",
+        "Valor (columna 2) → Valor (columna 3)",
+    ];
+    for changes in [&bquick.samples[0].changes, &bdisk.page("all", 0).unwrap()[0].changes] {
+        let cols: Vec<&str> = changes.iter().map(|c| c.column.as_str()).collect();
+        assert_eq!(cols, expected_both);
+        assert_eq!(cols.iter().collect::<HashSet<_>>().len(), cols.len());
+    }
+
+    // 5. Adversarial: inverted column order in A (literal arrow header precedes "Valor").
+    let inv_a = "ID;Valor → Valor (columna 2);Valor\nP1;20;10\n";
+    let inv_b = "ID;Valor;Valor;Valor → Valor (columna 2)\nP1;11;0;21\n";
+    let (_fia, ia) = fixture_semi(inv_a);
+    let (_fib, ib) = fixture_semi(inv_b);
+    let iquick = ia.diff(&ib, req.clone()).unwrap();
+    let idisk = ia.diff_offline(&ib, req).unwrap();
+    let expected_inv = vec![
+        "Valor → Valor (columna 2)",
+        "Valor (columna 3) → Valor (columna 2)",
+    ];
+    for changes in [&iquick.samples[0].changes, &idisk.page("all", 0).unwrap()[0].changes] {
+        let cols: Vec<&str> = changes.iter().map(|c| c.column.as_str()).collect();
+        assert_eq!(cols, expected_inv);
+        assert_eq!(cols.iter().collect::<HashSet<_>>().len(), cols.len());
+    }
 }

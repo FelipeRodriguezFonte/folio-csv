@@ -1,0 +1,8 @@
+Actúa como auditor sénior independiente de Folio CSV 2.0.19 en macOS.
+
+Ejecuta los 64 casos descritos en `LEEME.md`, empezando por el caso 64 (hallazgo de tu auditoría de 2.0.18), el caso 60 (mediciones alternadas en reposo) y los casos 61 a 63:
+1. Colisiones de etiquetas finales con flecha `→` en `auto0.csv`/`auto1.csv` (automático), `flecha0.csv`/`flecha1.csv` (manual) y `flecha_doble_a.csv`/`flecha_doble_b.csv` (encadenado): unicidad estricta en modo rápido, modo disco, CSV, TSV, portapapeles y `folio-cli diff` (verificando además que `-o *.csv` usa coma y `-o *.tsv` usa tabulador).
+2. Caso 60: mediciones alternadas en reposo (orden rotado entre `2.0.16`, `2.0.18` y `2.0.19`) en `S1_cs_ce`, `S6_inv_cs` y `S7_intact_cs` sobre 5 GB, verificando `< 10 s`, `< 5 GiB` RSS, `0` FP/FN y `0` temporales persistentes.
+3. Regresión completa de los casos 61 a 63 y 01 a 59, incluyendo `validar_parche_2019.py`, `validar_parche_2018.py`, `validar_parche_2017.py` y `cabeceras.py`.
+
+No modifiques el código, la instalación ni los datos originales.

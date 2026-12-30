@@ -2,6 +2,9 @@ import { test, expect } from '@playwright/test'
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { mkdirSync, writeFileSync, appendFileSync, rmSync } from 'node:fs'
+import { mkdtemp, writeFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 let stopBridge: (() => Promise<void>) | undefined
 const large = process.cwd() + '/.build/large-test.csv'
@@ -2410,4 +2413,167 @@ test('NEW-11 (caso 51): duplicados solo en B con etiquetas separadas y flecha en
   await expect(d.locator('tbody')).toContainText('Valor (columna 3)')
   await d.getByRole('button', { name: 'Copiar TSV', exact: true }).click()
   await expect.poll(async () => (await copied())[0]).toContain('Valor → Valor (columna 3)\t40\t99')
+})
+
+test('colisión de etiquetas con flecha en emparejamiento automático (rápido, disco, portapapeles, CSV y TSV)', async ({
+  page,
+}) => {
+  const dir = await mkdtemp(join(tmpdir(), 'folio-arrow-auto-'))
+  try {
+    const fileB = join(dir, 'auto1.csv')
+    await writeFile(fileB, 'ID;Valor;Valor;Valor → Valor (columna 2)\nP1;11;0;21\n', 'utf8')
+    const copied = await mockClipboard(page)
+    await openTable(page, 'ID;Valor;Valor → Valor (columna 2)\nP1;10;20\n')
+    await page.evaluate((path) => {
+      const host = (window as any).__TAURI_INTERNALS__
+      const invoke = host.invoke
+      ;(window as any).__exports = []
+      host.invoke = async (method: string, args: any) => {
+        if (method === 'pick') return [path]
+        if (method === 'export_diff') {
+          const res = await (window as any).engine({
+            action: 'diff_page',
+            report: args.report,
+            filter: args.filter,
+            start: 0,
+          })
+          ;(window as any).__exports.push({
+            csv: args.csv,
+            filter: args.filter,
+            rows: Array.isArray(res) ? res : res.data,
+          })
+          return args.csv ? 'Diferencias.csv' : 'Diferencias.tsv'
+        }
+        return invoke(method, args)
+      }
+    }, fileB)
+
+    const expected = [
+      ['Valor (columna 2) → Valor (columna 2)', '10', '11'],
+      ['Valor → Valor (columna 2)', '20', '21'],
+    ]
+    const d = await analysisDialog(page, 'Comparar con otro archivo…')
+    await d.getByRole('button', { name: 'Abrir otro archivo…' }).click()
+    await expect(d.getByLabel('Emparejar por', { exact: true })).toHaveValue('0')
+
+    // Quick mode
+    await d.getByLabel('Modo de comparación').selectOption('quick')
+    await d.getByRole('button', { name: 'Comparar', exact: true }).click()
+    await expect(d.locator('.statcard b')).toHaveText(['0', '0', '1', '0'])
+    await d.getByRole('button', { name: 'Copiar TSV', exact: true }).click()
+    await expect.poll(async () => (await copied()).length).toBe(1)
+    const quickLines = (await copied())[0].split('\n').map((l) => l.split('\t'))
+    expect(quickLines[0]).toEqual(['Tipo', 'Clave', 'Columna', 'Antes', 'Después'])
+    expect(quickLines.slice(1).map((r) => r.slice(2))).toEqual(expected)
+    await d.getByRole('button', { name: 'Exportar todo a CSV', exact: true }).click()
+    await expect.poll(() => page.evaluate(() => (window as any).__exports.length)).toBe(1)
+
+    // Disk mode
+    await d.getByRole('button', { name: 'Cambiar configuración' }).click()
+    await d.getByLabel('Modo de comparación').selectOption('disk')
+    await d.getByRole('button', { name: 'Comparar', exact: true }).click()
+    await expect(d.locator('.statcard b')).toHaveText(['0', '0', '1', '0'])
+    await d.getByRole('button', { name: 'Copiar página TSV', exact: true }).click()
+    await expect.poll(async () => (await copied()).length).toBe(2)
+    const diskLines = (await copied())[1].split('\n').map((l) => l.split('\t'))
+    expect(diskLines[0]).toEqual(['Tipo', 'Clave', 'Columna', 'Antes', 'Después'])
+    expect(diskLines.slice(1).map((r) => r.slice(2))).toEqual(expected)
+    await d.getByRole('button', { name: 'Exportar todo a CSV', exact: true }).click()
+    await expect.poll(() => page.evaluate(() => (window as any).__exports.length)).toBe(2)
+    await d.getByRole('button', { name: 'Exportar todo a TSV', exact: true }).click()
+    await expect.poll(() => page.evaluate(() => (window as any).__exports.length)).toBe(3)
+
+    const exports = await page.evaluate(() => (window as any).__exports)
+    expect(exports.map((e: any) => e.csv)).toEqual([true, true, false])
+    for (const exp of exports) {
+      const cols = exp.rows[0].changes.map((c: any) => [c.column, c.before, c.after])
+      expect(cols).toEqual(expected)
+      expect(new Set(cols.map((c: any) => c[0])).size).toBe(2)
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('colisión de etiquetas con flecha en emparejamiento manual (rápido, disco, portapapeles, CSV y TSV)', async ({
+  page,
+}) => {
+  const dir = await mkdtemp(join(tmpdir(), 'folio-arrow-manual-'))
+  try {
+    const fileB = join(dir, 'flecha1.csv')
+    await writeFile(fileB, 'ID;Valor;Valor;Otro\nP1;0;11;21\n', 'utf8')
+    const copied = await mockClipboard(page)
+    await openTable(page, 'ID;Valor;Valor → Valor (columna 3)\nP1;10;20\n')
+    await page.evaluate((path) => {
+      const host = (window as any).__TAURI_INTERNALS__
+      const invoke = host.invoke
+      ;(window as any).__exports = []
+      host.invoke = async (method: string, args: any) => {
+        if (method === 'pick') return [path]
+        if (method === 'export_diff') {
+          const res = await (window as any).engine({
+            action: 'diff_page',
+            report: args.report,
+            filter: args.filter,
+            start: 0,
+          })
+          ;(window as any).__exports.push({
+            csv: args.csv,
+            filter: args.filter,
+            rows: Array.isArray(res) ? res : res.data,
+          })
+          return args.csv ? 'Diferencias.csv' : 'Diferencias.tsv'
+        }
+        return invoke(method, args)
+      }
+    }, fileB)
+
+    const expected = [
+      ['Valor (columna 2) → Valor (columna 3)', '10', '11'],
+      ['Valor → Valor (columna 3)', '20', '21'],
+    ]
+    const d = await analysisDialog(page, 'Comparar con otro archivo…')
+    await d.getByRole('button', { name: 'Abrir otro archivo…' }).click()
+    await expect(d.getByLabel('Emparejar por', { exact: true })).toHaveValue('0')
+    await d.locator('summary').click()
+    await d.getByLabel('Emparejar Valor', { exact: true }).selectOption('2')
+    await d.getByLabel('Emparejar Valor → Valor (columna 3)', { exact: true }).selectOption('3')
+
+    // Quick mode
+    await d.getByLabel('Modo de comparación').selectOption('quick')
+    await d.getByRole('button', { name: 'Comparar', exact: true }).click()
+    await expect(d.locator('.statcard b')).toHaveText(['0', '0', '1', '0'])
+    await d.getByRole('button', { name: 'Copiar TSV', exact: true }).click()
+    await expect.poll(async () => (await copied()).length).toBe(1)
+    const quickLines = (await copied())[0].split('\n').map((l) => l.split('\t'))
+    expect(quickLines[0]).toEqual(['Tipo', 'Clave', 'Columna', 'Antes', 'Después'])
+    expect(quickLines.slice(1).map((r) => r.slice(2))).toEqual(expected)
+    await d.getByRole('button', { name: 'Exportar todo a CSV', exact: true }).click()
+    await expect.poll(() => page.evaluate(() => (window as any).__exports.length)).toBe(1)
+
+    // Disk mode
+    await d.getByRole('button', { name: 'Cambiar configuración' }).click()
+    await d.getByLabel('Modo de comparación').selectOption('disk')
+    await d.getByRole('button', { name: 'Comparar', exact: true }).click()
+    await expect(d.locator('.statcard b')).toHaveText(['0', '0', '1', '0'])
+    await d.getByRole('button', { name: 'Copiar página TSV', exact: true }).click()
+    await expect.poll(async () => (await copied()).length).toBe(2)
+    const diskLines = (await copied())[1].split('\n').map((l) => l.split('\t'))
+    expect(diskLines[0]).toEqual(['Tipo', 'Clave', 'Columna', 'Antes', 'Después'])
+    expect(diskLines.slice(1).map((r) => r.slice(2))).toEqual(expected)
+    await d.getByRole('button', { name: 'Exportar todo a CSV', exact: true }).click()
+    await expect.poll(() => page.evaluate(() => (window as any).__exports.length)).toBe(2)
+    await d.getByRole('button', { name: 'Exportar todo a TSV', exact: true }).click()
+    await expect.poll(() => page.evaluate(() => (window as any).__exports.length)).toBe(3)
+
+    const exports = await page.evaluate(() => (window as any).__exports)
+    expect(exports.map((e: any) => e.csv)).toEqual([true, true, false])
+    for (const exp of exports) {
+      const cols = exp.rows[0].changes.map((c: any) => [c.column, c.before, c.after])
+      expect(cols).toEqual(expected)
+      expect(new Set(cols.map((c: any) => c[0])).size).toBe(2)
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })

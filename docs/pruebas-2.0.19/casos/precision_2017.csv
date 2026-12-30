@@ -1,0 +1,11 @@
+Grupo;Importe
+Cero;0
+CeroNeg;-0,0
+Decima;0,1
+Micro;0,000001
+MedioMicro;0,0000005
+NegMicro;-0,000001
+Frontera;0,00015
+DiezMil;0,100001
+UnoFrac;1,000001
+Grande;2892131764,17

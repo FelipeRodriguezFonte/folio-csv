@@ -2,6 +2,7 @@
 //! retain only the original row and sort rank for each row in the second file.
 use super::*;
 use rayon::prelude::*;
+use std::sync::atomic::AtomicU8;
 use std::sync::Weak;
 
 const ROWS: usize = BATCH as usize;
@@ -66,38 +67,40 @@ struct Entry {
     row: u32,
 }
 
+// Bit 0: ASCII uppercase A..=Z. Bit 1: ASCII lowercase a..=z or gap '['..='`'.
+// Non-ASCII bytes set both bits so exact-case order is never assumed invariant.
+const KEY_CASE_CLASS: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        table[b] = if b >= b'A' as usize && b <= b'Z' as usize {
+            1
+        } else if b >= 91 && b <= b'z' as usize {
+            2
+        } else if b >= 128 {
+            3
+        } else {
+            0
+        };
+        b += 1;
+    }
+    table
+};
+
+#[inline]
+fn key_case_flags(key: &[u8]) -> u8 {
+    let mut flags = 0u8;
+    for &b in key {
+        flags |= KEY_CASE_CLASS[b as usize];
+    }
+    flags
+}
+
 // Exact-case sort order equals case-folded sort order when every non-zero key byte is ASCII
 // and either no byte is in a..=z or '['..='`', or no byte is in A..=Z.
-#[cfg(test)]
-fn is_case_folded_order_invariant(entries: &[Entry]) -> bool {
-    let (no_lower, no_upper) = entries
-        .par_chunks(ROWS)
-        .map(|chunk| {
-            let mut no_lower = true;
-            let mut no_upper = true;
-            for entry in chunk {
-                for &b in &entry.key {
-                    if b == 0 {
-                        break;
-                    }
-                    if !b.is_ascii() {
-                        return (false, false);
-                    }
-                    if b.is_ascii_lowercase() || (91..=96).contains(&b) {
-                        no_lower = false;
-                    }
-                    if b.is_ascii_uppercase() {
-                        no_upper = false;
-                    }
-                    if !no_lower && !no_upper {
-                        return (false, false);
-                    }
-                }
-            }
-            (no_lower, no_upper)
-        })
-        .reduce(|| (true, true), |a, b| (a.0 && b.0, a.1 && b.1));
-    no_lower || no_upper
+#[inline]
+fn case_flags_order_invariant(flags: u8) -> bool {
+    (flags & 3) != 3
 }
 
 fn sorted(
@@ -105,14 +108,14 @@ fn sorted(
     n: usize,
     job: &Job,
     sensitive: bool,
+    track_case: bool,
 ) -> Result<Option<(Vec<Entry>, bool)>> {
     let mut entries = Vec::new();
     if entries.try_reserve_exact(n).is_err() {
         return Ok(None);
     }
     entries.resize(n, Entry::default());
-    let no_lower = AtomicBool::new(sensitive);
-    let no_upper = AtomicBool::new(sensitive);
+    let case_flags = AtomicU8::new(0);
     let valid = entries
         .par_chunks_mut(ROWS)
         .enumerate()
@@ -130,8 +133,7 @@ fn sorted(
                 return Ok(false);
             };
             let mut at = 0;
-            let mut chunk_no_lower = sensitive;
-            let mut chunk_no_upper = sensitive;
+            let mut chunk_flags = 0u8;
             for (i, (entry, len)) in chunk.iter_mut().zip(lengths).enumerate() {
                 let end = at + len as usize;
                 let Some(key) = view.key(&bytes[at..end]) else {
@@ -143,23 +145,9 @@ fn sorted(
                         return Ok(false);
                     }
                     entry.key[..key.len()].copy_from_slice(key);
-                    if sensitive {
-                        if chunk_no_lower || chunk_no_upper {
-                            for &b in key {
-                                if !b.is_ascii() {
-                                    chunk_no_lower = false;
-                                    chunk_no_upper = false;
-                                    break;
-                                }
-                                if b.is_ascii_lowercase() || (91..=96).contains(&b) {
-                                    chunk_no_lower = false;
-                                }
-                                if b.is_ascii_uppercase() {
-                                    chunk_no_upper = false;
-                                }
-                            }
-                        }
-                    } else {
+                    if track_case && chunk_flags != 3 {
+                        chunk_flags |= key_case_flags(key);
+                    } else if !sensitive {
                         entry.key[..key.len()].make_ascii_lowercase();
                     }
                 } else {
@@ -176,13 +164,8 @@ fn sorted(
                 entry.row = (start + i) as u32;
                 at = end;
             }
-            if sensitive {
-                if !chunk_no_lower {
-                    no_lower.store(false, Relaxed);
-                }
-                if !chunk_no_upper {
-                    no_upper.store(false, Relaxed);
-                }
+            if track_case && chunk_flags != 0 {
+                case_flags.fetch_or(chunk_flags, Relaxed);
             }
             Ok(true)
         })
@@ -195,8 +178,7 @@ fn sorted(
         entries.par_sort_unstable_by(|x, y| x.key.cmp(&y.key));
     }
     job.check()?;
-    let case_folded_exact =
-        !sensitive || no_lower.load(Relaxed) || no_upper.load(Relaxed);
+    let case_folded_exact = !sensitive || (track_case && case_flags_order_invariant(case_flags.load(Relaxed)));
     Ok(Some((entries, case_folded_exact)))
 }
 
@@ -220,6 +202,7 @@ fn build(a: &Input, b: &Input, job: &Job, sensitive: bool) -> Result<Option<Arc<
                 n,
                 job,
                 sensitive,
+                sensitive,
             )
         },
         || {
@@ -231,6 +214,7 @@ fn build(a: &Input, b: &Input, job: &Job, sensitive: bool) -> Result<Option<Arc<
                 n,
                 job,
                 sensitive,
+                false,
             )
         },
     );
@@ -370,6 +354,7 @@ fn compare_window(
     };
     // An ASCII alphabetic delimiter changes meaning when folded (e.g. 'X' vs 'x').
     let ascii_fold_safe = !left.doc.delimiter.raw[0].is_ascii_alphabetic();
+    let fold_ascii = !sensitive && ascii_fold_safe;
     // Read one side into memory. Stream the other in indexed blocks, comparing
     // raw bytes exactly. Replay only mismatches through the normal CSV reader.
     let records = window
@@ -420,27 +405,47 @@ fn compare_window(
                 .ok_or("El índice de filas ha cambiado.")?;
             let mut at = 0;
             let mut checked = 0;
-            for (j, (&(row, rank), len)) in chunk.iter().zip(lengths).enumerate() {
-                let end = at + len as usize;
-                let block = row as usize / ROWS;
-                if !window.contains(&block) {
-                    at = end;
-                    continue;
-                }
-                checked += 1;
-                let record = &records[block - window.start];
-                let i = row as usize % ROWS;
-                let raw = &record.data[record.ends[i] as usize..record.ends[i + 1] as usize];
-                let other = &data[at..end];
-                if raw != other
-                    && (sensitive || !ascii_fold_safe || !raw.eq_ignore_ascii_case(other))
-                {
-                    if count.fetch_add(1, Relaxed) >= MAX_CHANGES as u64 {
-                        break;
+            if fold_ascii {
+                for (j, (&(row, rank), len)) in chunk.iter().zip(lengths).enumerate() {
+                    let end = at + len as usize;
+                    let block = row as usize / ROWS;
+                    if !window.contains(&block) {
+                        at = end;
+                        continue;
                     }
-                    changes.push((rank, (row as u64, (start + j) as u64)));
+                    checked += 1;
+                    let record = &records[block - window.start];
+                    let i = row as usize % ROWS;
+                    let raw = &record.data[record.ends[i] as usize..record.ends[i + 1] as usize];
+                    let other = &data[at..end];
+                    if raw != other && !raw.eq_ignore_ascii_case(other) {
+                        if count.fetch_add(1, Relaxed) >= MAX_CHANGES as u64 {
+                            break;
+                        }
+                        changes.push((rank, (row as u64, (start + j) as u64)));
+                    }
+                    at = end;
                 }
-                at = end;
+            } else {
+                for (j, (&(row, rank), len)) in chunk.iter().zip(lengths).enumerate() {
+                    let end = at + len as usize;
+                    let block = row as usize / ROWS;
+                    if !window.contains(&block) {
+                        at = end;
+                        continue;
+                    }
+                    checked += 1;
+                    let record = &records[block - window.start];
+                    let i = row as usize % ROWS;
+                    let raw = &record.data[record.ends[i] as usize..record.ends[i + 1] as usize];
+                    if raw != &data[at..end] {
+                        if count.fetch_add(1, Relaxed) >= MAX_CHANGES as u64 {
+                            break;
+                        }
+                        changes.push((rank, (row as u64, (start + j) as u64)));
+                    }
+                    at = end;
+                }
             }
             job.a.work.fetch_add(2 * checked, Relaxed);
             Ok(changes)
@@ -489,23 +494,22 @@ mod tests {
 
     #[test]
     fn case_folded_order_invariance_rejects_mixed_case_and_ascii_gap() {
-        let make = |keys: &[&str]| {
-            keys.iter()
-                .enumerate()
-                .map(|(i, k)| {
-                    let mut entry = Entry {
-                        key: [0; 16],
-                        row: i as u32,
-                    };
-                    entry.key[..k.len()].copy_from_slice(k.as_bytes());
-                    entry
-                })
-                .collect::<Vec<_>>()
+        let is_invariant = |keys: &[&str]| {
+            let flags = keys.iter().fold(0u8, |acc, k| acc | key_case_flags(k.as_bytes()));
+            case_flags_order_invariant(flags)
         };
-        assert!(is_case_folded_order_invariant(&make(&["PED-0001", "PED-0002"])));
-        assert!(is_case_folded_order_invariant(&make(&["ped-0001", "ped-0002"])));
-        assert!(!is_case_folded_order_invariant(&make(&["PED_0001", "PED_0002"])));
-        assert!(!is_case_folded_order_invariant(&make(&["ABC", "abc"])));
-        assert!(!is_case_folded_order_invariant(&make(&["CÁDIZ", "MADRID"])));
+        assert!(is_invariant(&["PED-0001", "PED-0002"]));
+        assert!(is_invariant(&["ped-0001", "ped-0002"]));
+        assert!(is_invariant(&["ped_0001", "ped_0002"]));
+        assert!(is_invariant(&["PED@0001", "PED@0002"]));
+        assert!(is_invariant(&["ped{0001", "ped{0002"]));
+        assert!(!is_invariant(&["PED[0001", "PED`0002"]));
+        assert!(!is_invariant(&["PED_0001", "PED_0002"]));
+        assert!(!is_invariant(&["ABC", "abc"]));
+        assert!(!is_invariant(&["CÁDIZ", "MADRID"]));
+        assert!(!is_invariant(&["[", "A"]));
+        assert!(!is_invariant(&["`", "Z"]));
+        assert!(is_invariant(&["@", "A", "Z"]));
+        assert!(is_invariant(&["{", "a", "z"]));
     }
 }

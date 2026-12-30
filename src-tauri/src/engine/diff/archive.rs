@@ -161,6 +161,10 @@ impl DiffArchive {
         self.export_delimited(path, filter, owner, b'\t')
     }
 
+    pub fn export_csv(&self, path: &Path, filter: &str, owner: &Document) -> Result<u64> {
+        self.export_delimited(path, filter, owner, b',')
+    }
+
     pub(crate) fn export_delimited(&self, path: &Path, filter: &str, owner: &Document, delimiter: u8) -> Result<u64> {
         let token = owner.start();
         let parent = output_parent(path)?;

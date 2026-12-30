@@ -123,6 +123,97 @@ pub(super) fn column_labels(names: &[String]) -> Vec<String> {
     labels
 }
 
+pub(super) fn resolve_cell_labels(
+    a_names: &[String],
+    b_names: &[String],
+    labels_a: &[String],
+    labels_b: &[String],
+    pairs: &[[usize; 2]],
+) -> Vec<String> {
+    let mut is_arrow = Vec::with_capacity(pairs.len());
+    let mut labels: Vec<String> = pairs
+        .iter()
+        .map(|&[i, j]| {
+            let dup_a = labels_a[i] != a_names[i];
+            let dup_b = labels_b[j] != b_names[j];
+            let arrow = dup_b && (!dup_a || i != j || a_names[i] != b_names[j]);
+            is_arrow.push(arrow);
+            if arrow {
+                format!("{} → {}", labels_a[i], labels_b[j])
+            } else {
+                labels_a[i].clone()
+            }
+        })
+        .collect();
+
+    // Pass 1: if a composed arrow label whose A-side had no "(columna N)" collides,
+    // qualify its A-side first (e.g. "Valor (columna 2) → Valor (columna 2)") so literal headers stay untouched.
+    {
+        let mut counts = HashMap::<&str, usize>::new();
+        for label in &labels {
+            *counts.entry(label.as_str()).or_insert(0) += 1;
+        }
+        let upgrades: Vec<usize> = labels
+            .iter()
+            .enumerate()
+            .filter(|(idx, label)| {
+                let [i, _] = pairs[*idx];
+                counts[label.as_str()] > 1 && is_arrow[*idx] && labels_a[i] == a_names[i]
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        for idx in upgrades {
+            let [i, j] = pairs[idx];
+            labels[idx] = format!("{} (columna {}) → {}", labels_a[i], i + 1, labels_b[j]);
+        }
+    }
+
+    // Pass 2: iteratively disambiguate any remaining colliding composed labels with
+    // explicit 1-based source and target positions, preserving literal headers.
+    loop {
+        let mut counts = HashMap::<&str, usize>::new();
+        for label in &labels {
+            *counts.entry(label.as_str()).or_insert(0) += 1;
+        }
+        let collisions: Vec<usize> = labels
+            .iter()
+            .enumerate()
+            .filter(|(idx, label)| counts[label.as_str()] > 1 && is_arrow[*idx])
+            .map(|(idx, _)| idx)
+            .collect();
+        if collisions.is_empty() {
+            break;
+        }
+        for idx in collisions {
+            let [i, j] = pairs[idx];
+            labels[idx] = format!("{} (columna {} → columna {})", labels[idx], i + 1, j + 1);
+        }
+    }
+
+    // Pass 3: unconditional safety net guaranteeing pairwise uniqueness of all final labels.
+    loop {
+        let mut counts = HashMap::<&str, usize>::new();
+        for label in &labels {
+            *counts.entry(label.as_str()).or_insert(0) += 1;
+        }
+        let extra: Vec<usize> = labels
+            .iter()
+            .enumerate()
+            .filter(|(_, label)| counts[label.as_str()] > 1)
+            .map(|(idx, _)| idx)
+            .collect();
+        if extra.is_empty() {
+            break;
+        }
+        for idx in extra {
+            let [i, j] = pairs[idx];
+            labels[idx] = format!("{} (columna {} → columna {})", labels[idx], i + 1, j + 1);
+        }
+    }
+
+    labels
+}
+
 // Reserve exact matches globally before using case-insensitive fallbacks.
 // Repeated headers consume distinct targets in source order in each pass.
 // Keep this in sync with automatic() in ComparisonOptions.tsx.
@@ -283,19 +374,13 @@ impl Comparison {
         // Count the full source and target schemas even if only one duplicate is selected.
         let labels_a = column_labels(&a.names);
         let labels_b = column_labels(&b.names);
-        let cell_labels = summary
-            .column_pairs
-            .iter()
-            .map(|&[i, j]| {
-                let dup_a = labels_a[i] != a.names[i];
-                let dup_b = labels_b[j] != b.names[j];
-                if dup_b && (!dup_a || i != j || a.names[i] != b.names[j]) {
-                    format!("{} → {}", labels_a[i], labels_b[j])
-                } else {
-                    labels_a[i].clone()
-                }
-            })
-            .collect();
+        let cell_labels = resolve_cell_labels(
+            &a.names,
+            &b.names,
+            &labels_a,
+            &labels_b,
+            &summary.column_pairs,
+        );
         Ok(Self {
             cell_labels,
             summary,

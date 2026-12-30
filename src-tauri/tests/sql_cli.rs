@@ -949,3 +949,100 @@ fn sql_decimal_sum_avg_and_distinct_preserve_small_differences() {
     assert_eq!(result.rows[1], ["Vacia", "", "", ""]);
     assert_eq!(result.rows[2], ["Vigo", "0.000001", "0.0000005", "0.000001"]);
 }
+
+#[test]
+fn cli_diff_disambiguates_arrow_labels_and_respects_csv_tsv() {
+    let dir = tempdir().unwrap();
+    let a = dir.path().join("auto0.csv");
+    let b = dir.path().join("auto1.csv");
+    fs::write(&a, "ID;Valor;Valor → Valor (columna 2)\nP1;10;20\n").unwrap();
+    fs::write(&b, "ID;Valor;Valor;Valor → Valor (columna 2)\nP1;11;0;21\n").unwrap();
+
+    let out_csv = dir.path().join("out.csv");
+    // Pre-populate output file to verify safe overwrite of an existing real file.
+    fs::write(&out_csv, "contenido previo\n").unwrap();
+    let out_tsv = dir.path().join("out.tsv");
+    let bin = env!("CARGO_BIN_EXE_folio-cli");
+
+    let run_csv = Command::new(bin)
+        .args([
+            "diff",
+            a.to_str().unwrap(),
+            b.to_str().unwrap(),
+            "--key",
+            "ID",
+            "-o",
+            out_csv.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run_csv.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run_csv.stderr)
+    );
+    let expected = vec![
+        vec!["Modificada", "P1", "Valor (columna 2) → Valor (columna 2)", "10", "11"],
+        vec!["Modificada", "P1", "Valor → Valor (columna 2)", "20", "21"],
+    ];
+    let read_rows = |path: &std::path::Path, sep: u8| -> Vec<Vec<String>> {
+        let mut rdr = csv::ReaderBuilder::new()
+            .delimiter(sep)
+            .from_path(path)
+            .unwrap();
+        assert_eq!(
+            rdr.headers().unwrap().iter().collect::<Vec<_>>(),
+            vec!["Tipo", "Clave", "Columna", "Antes", "Después"]
+        );
+        rdr.records()
+            .map(|r| r.unwrap().iter().map(str::to_owned).collect())
+            .collect()
+    };
+    let csv_text = fs::read_to_string(&out_csv).unwrap();
+    assert!(csv_text.starts_with("Tipo,Clave,Columna,Antes,Después"), "{csv_text}");
+    assert_eq!(read_rows(&out_csv, b','), expected);
+
+    let run_tsv = Command::new(bin)
+        .args([
+            "diff",
+            a.to_str().unwrap(),
+            b.to_str().unwrap(),
+            "--key",
+            "ID",
+            "-o",
+            out_tsv.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run_tsv.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run_tsv.stderr)
+    );
+    let tsv_text = fs::read_to_string(&out_tsv).unwrap();
+    assert!(tsv_text.starts_with("Tipo\tClave\tColumna\tAntes\tDespués"), "{tsv_text}");
+    assert_eq!(read_rows(&out_tsv, b'\t'), expected);
+
+    // Adversarial: symlink destination must be rejected and target left untouched.
+    #[cfg(unix)]
+    {
+        let target = dir.path().join("protected.csv");
+        fs::write(&target, "NO_TOCAR\n").unwrap();
+        let sym = dir.path().join("link.csv");
+        std::os::unix::fs::symlink(&target, &sym).unwrap();
+        let run_sym = Command::new(bin)
+            .args([
+                "diff",
+                a.to_str().unwrap(),
+                b.to_str().unwrap(),
+                "--key",
+                "ID",
+                "-o",
+                sym.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!run_sym.status.success());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "NO_TOCAR\n");
+    }
+}
