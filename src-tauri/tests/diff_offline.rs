@@ -158,6 +158,28 @@ fn workspace_exports_all_tsv_cells_protects_sources_and_releases_reports() {
             std::thread::sleep(Duration::from_millis(5));
         }
     };
+    let left = open("left.csv", "Valor,Valor,Pedido\n10,20,P1\n30,40,P2\n");
+    let right = open("right.csv", "Valor,Valor,Pedido\n10,20,P1\n30,99,P2\n");
+    let duplicate = ws
+        .dispatch(Action::DiffOffline {
+            id: left,
+            other: right,
+            options: DiffRequest::default(),
+        })
+        .unwrap();
+    let duplicate_id = duplicate["report"].as_u64().unwrap() as u32;
+    let csv = dir.path().join("duplicates.csv");
+    let tsv = dir.path().join("duplicates.tsv");
+    ws.export_diff_csv(duplicate_id, "all", &csv).unwrap();
+    ws.export_diff(duplicate_id, "all", &tsv).unwrap();
+    for (path, separator) in [(csv, b','), (tsv, b'\t')] {
+        let mut reader = csv::ReaderBuilder::new().delimiter(separator).from_path(path).unwrap();
+        let record = reader.records().next().unwrap().unwrap();
+        assert_eq!(&record[2], "Valor (columna 2)");
+        assert_eq!(&record[3], "40");
+        assert_eq!(&record[4], "99");
+    }
+    ws.dispatch(Action::CloseDiff { report: duplicate_id }).unwrap();
     let a = open("a.csv", &("id,x,y\n".to_owned() + &"1,a,b\n".repeat(604)));
     let b = open(
         "b.csv",

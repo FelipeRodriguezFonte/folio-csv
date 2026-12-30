@@ -1178,7 +1178,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "folio-csv"
-version = "2.0.15"
+version = "2.0.16"
 dependencies = [
  "calamine",
  "csv",

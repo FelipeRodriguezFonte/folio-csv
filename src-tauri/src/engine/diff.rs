@@ -190,6 +190,7 @@ impl Job<'_> {
 }
 
 struct Comparison {
+    cell_labels: Vec<String>,
     summary: DiffResult,
     archive: Option<ArchiveWriter>,
     keys: Vec<usize>,
@@ -219,7 +220,21 @@ impl Comparison {
         } else {
             None
         };
+        // Count the full source schema even if the user selected just one duplicate.
+        let mut counts = std::collections::HashMap::new();
+        for name in &a.names {
+            *counts.entry(name).or_insert(0usize) += 1;
+        }
+        let cell_labels = summary.column_pairs.iter().map(|&[i, _]| {
+            let name = &a.names[i];
+            if counts[name] > 1 {
+                format!("{name} (columna {})", i + 1)
+            } else {
+                name.clone()
+            }
+        }).collect();
         Ok(Self {
+            cell_labels,
             summary,
             archive,
             keys,
@@ -238,7 +253,7 @@ impl Comparison {
         let mut changes = Vec::new();
         let mut different = false;
         let collect = self.archive.is_some() || self.summary.samples.len() < DIFF_SAMPLE_CAP;
-        for (i, column) in self.summary.common_columns.iter().enumerate() {
+        for (i, column) in self.cell_labels.iter().enumerate() {
             let before = left.map_or("", |r| text(r, i + 1));
             let after = right.map_or("", |r| text(r, i + 1));
             let changed = if left.is_none() || right.is_none() {

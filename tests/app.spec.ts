@@ -2244,6 +2244,7 @@ test('comparar reserva id e ID antes de emparejar cabeceras por minúsculas', as
 })
 
 test('comparar identifica las columnas repetidas por posición', async ({ page }) => {
+  const copied = await mockClipboard(page)
   await openTable(page, 'Valor;Valor;Pedido\n10;20;P1\n30;40;P2\n')
   await page.evaluate((path) => {
     const host = (window as any).__TAURI_INTERNALS__
@@ -2264,6 +2265,8 @@ test('comparar identifica las columnas repetidas por posición', async ({ page }
   await d.getByRole('button', { name: 'Comparar', exact: true }).click()
   await expect(d.locator('.statcard b')).toHaveText(['0', '0', '1', '1'])
   await expect(d.locator('tbody')).toContainText('Valor (columna 2)')
+  await d.getByRole('button', { name: 'Copiar TSV', exact: true }).click()
+  await expect.poll(async () => (await copied())[0]).toContain('Valor (columna 2)\t40\t99')
 })
 
 test('comparar sale de la espera si falla la lectura de B y permite sustituirlo', async ({ page }) => {
@@ -2295,4 +2298,17 @@ test('comparar sale de la espera si falla la lectura de B y permite sustituirlo'
   await expect(d.getByRole('alert')).toHaveCount(0)
   await expect(d.getByRole('button', { name: 'Comparar', exact: true })).toBeEnabled()
   expect(await page.evaluate(() => (window as any).detections)).toBe(1)
+})
+
+test('agrupar muestra importes muy pequeños con su signo y conserva los ceros', async ({ page }) => {
+  await openTable(page, 'Ciudad;Importe\nVigo;-0,10\nVigo;0,100001\nSur;-0,000001\nNorte;0\n')
+  const d = await analysisDialog(page, 'Agrupar por…')
+  await d.getByLabel('Agrupar por', { exact: true }).selectOption({ label: 'Ciudad' })
+  await d.getByLabel('Calcular sobre', { exact: true }).selectOption({ label: 'Importe' })
+  await d.getByRole('button', { name: 'Calcular', exact: true }).click()
+  const cells = (city: string) => d.locator('.grouptable tbody tr', { hasText: city }).locator('td')
+  await expect(cells('Vigo').nth(2)).toHaveText('0,000001')
+  await expect(cells('Vigo').nth(3)).toHaveText('0,0000005')
+  await expect(cells('Sur').nth(2)).toHaveText('-0,000001')
+  await expect(cells('Norte').nth(2)).toHaveText('0')
 })

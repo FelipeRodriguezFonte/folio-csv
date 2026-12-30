@@ -1,0 +1,13 @@
+Audita de forma independiente Folio CSV 2.0.16 en mi Mac.
+
+Proyecto
+/Users/feliperodriguezfonte/dev/Visor-Csv
+
+Paquete
+/Users/feliperodriguezfonte/dev/Visor-Csv/docs/Folio-CSV-2.0.16-pruebas-Gemini.zip
+
+Descomprime el ZIP en una carpeta temporal, lee LEEME.md y ejecuta los 49 casos. Verifica la versión instalada en ~/Applications/Folio CSV.app y revisa los cambios desde 8ae1f93. Empieza por los casos 47 a 49 sobre precisión de SUM y AVG en SQL, etiquetas de columnas duplicadas en CSV, TSV y portapapeles, y presentación de cantidades pequeñas en Agrupar por. Adjunta evidencias de pantalla y del motor por separado.
+
+Añade pruebas adversas. Compara tres veces los CSV de 5 GB con B desordenado y 10.000 cambios. Coteja cada pareja. Mide indexación, detección, comparación y RSS, separando las tandas con carga. Haz diez ciclos de memoria y contrasta las sumas de las 36 ciudades en céntimos. Compara con 2.0.15.
+
+Trabaja en local. Conserva el código, la instalación y los datos originales. No cierres documentos del usuario. Elimina solo los temporales que generes. Genera informe-qa-folio-2.0.16.md con resultados por caso, incidencias reproducibles y veredicto. Marca lo no ejecutado o bloqueado y explica por qué.

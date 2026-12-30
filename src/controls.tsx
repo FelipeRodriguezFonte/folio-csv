@@ -1070,6 +1070,8 @@ const transformOptions: { value: TransformOp; label: string }[] = [
   { value: 'dot_to_comma', label: 'Decimal: punto a coma (12.5 → 12,5)' },
 ]
 
+const smallGroupNumber = new Intl.NumberFormat('es-ES', { maximumSignificantDigits: 6 })
+
 export function GroupDialog({
   id,
   cols,
@@ -1102,8 +1104,11 @@ export function GroupDialog({
   const [loading, setLoading] = useState(false)
   const [copied, setCopied] = useState(false)
   const [error, setError] = useState('')
-  const numFmt = (v: number | null) =>
-    v === null ? '—' : v.toLocaleString('es-ES', { maximumFractionDigits: 4 })
+  const numFmt = (v: number | null) => {
+    if (v === null) return '—'
+    if (v === 0) return '0'
+    return Math.abs(v) < 0.0001 ? smallGroupNumber.format(v) : decimalFmt.format(v)
+  }
 
   async function compute(col = column, vcol = valueColumn, fOnly = filteredOnly) {
     setLoading(true)

@@ -2214,30 +2214,19 @@ fn eval_agg(name: &str, distinct: bool, args: &[Expr], rows: &[&[Val]]) -> Resul
     let mut seen_bits: HashSet<u64> = HashSet::new();
     match name {
         "SUM" | "AVG" => {
-            let mut sum = 0.0f64;
+            let mut sum = AggregateSum::default();
             let mut cnt = 0u64;
             for r in rows {
                 let v = eval_expr(&args[0], r, None)?;
                 if let Some(n) = v.as_num() {
                     let norm = if n == 0.0 { 0.0 } else { n };
                     if !distinct || seen_bits.insert(norm.to_bits()) {
-                        sum += norm;
+                        sum.add(norm);
                         cnt += 1;
                     }
                 }
             }
-            if cnt == 0 || !sum.is_finite() {
-                Ok(Val::Null)
-            } else if name == "SUM" {
-                Ok(Val::Num(if sum == 0.0 { 0.0 } else { sum }))
-            } else {
-                let avg = sum / cnt as f64;
-                Ok(if avg.is_finite() {
-                    Val::Num(if avg == 0.0 { 0.0 } else { avg })
-                } else {
-                    Val::Null
-                })
-            }
+            Ok(sum.result(cnt, name == "AVG").map_or(Val::Null, Val::Num))
         }
         "MIN" | "MAX" => {
             let mut best: Option<Val> = None;

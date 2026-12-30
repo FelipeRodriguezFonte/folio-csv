@@ -930,3 +930,22 @@ fn edge6_scalar_validation_is_independent_of_rows_and_branches() {
         .unwrap_err()
         .contains("TYPO"));
 }
+
+#[test]
+fn sql_decimal_sum_avg_and_distinct_preserve_small_differences() {
+    let dir = tempdir().unwrap();
+    let (_, doc) = write_and_open(
+        dir.path(),
+        "decimales.csv",
+        "Ciudad;Importe\nMadrid;0,10\nMadrid;0,20\nVigo;-0,10\nVigo;0,100001\nVacia;\n",
+    );
+    let src = [SqlSource { id: 1, name: "decimales.csv".into(), doc }];
+    let result = execute_sql(
+        &src,
+        "SELECT Ciudad, SUM(Importe), AVG(Importe), SUM(DISTINCT Importe) \
+         FROM decimales GROUP BY Ciudad ORDER BY Ciudad",
+    ).unwrap();
+    assert_eq!(result.rows[0], ["Madrid", "0.3", "0.15", "0.3"]);
+    assert_eq!(result.rows[1], ["Vacia", "", "", ""]);
+    assert_eq!(result.rows[2], ["Vigo", "0.000001", "0.0000005", "0.000001"]);
+}
