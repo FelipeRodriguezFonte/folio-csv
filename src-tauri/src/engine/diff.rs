@@ -4,7 +4,7 @@ use super::*;
 use std::collections::VecDeque;
 mod aligned;
 use aligned::permutation;
-pub(super) use permutation::Mapping;
+pub(super) use permutation::invalidate;
 mod archive;
 mod rules;
 mod runs;
@@ -316,30 +316,30 @@ impl Comparison {
         {
             return Ok(None);
         }
-        let Some(i) = (0..a.columns.len()).find(|i| !self.keys.contains(i)) else {
-            return Ok(None);
-        };
-        let mut seen = std::collections::HashSet::new();
-        let mut bytes = 0;
-        let (mut left, mut right) = (ByteRecord::new(), ByteRecord::new());
-        for id in 0..a.total {
-            if id.is_multiple_of(2048) {
-                job.check()?;
+        'candidate: for i in (0..a.columns.len()).filter(|i| !self.keys.contains(i)) {
+            let mut seen = std::collections::HashSet::new();
+            let mut bytes = 0;
+            let (mut left, mut right) = (ByteRecord::new(), ByteRecord::new());
+            for id in 0..a.total {
+                if id.is_multiple_of(2048) {
+                    job.check()?;
+                }
+                a.read(id, self.sensitive, &mut left)?;
+                b.read(id, self.sensitive, &mut right)?;
+                let l = a.normalization.key(&left, &[i + 1], self.sensitive);
+                let r = b.normalization.key(&right, &[i + 1], self.sensitive);
+                bytes += l.len();
+                if bytes > 16 * 1024 * 1024
+                    || text(&left, i + 1).trim().is_empty()
+                    || l != r
+                    || !seen.insert(l.into_owned())
+                {
+                    continue 'candidate;
+                }
             }
-            a.read(id, self.sensitive, &mut left)?;
-            b.read(id, self.sensitive, &mut right)?;
-            let l = a.normalization.key(&left, &[i + 1], self.sensitive);
-            let r = b.normalization.key(&right, &[i + 1], self.sensitive);
-            bytes += l.len();
-            if bytes > 16 * 1024 * 1024
-                || text(&left, i + 1).trim().is_empty()
-                || l != r
-                || !seen.insert(l.into_owned())
-            {
-                return Ok(None);
-            }
+            return Ok(Some(a.columns[i]));
         }
-        Ok(Some(a.columns[i]))
+        Ok(None)
     }
 
     fn positional(&mut self, a: &mut Input, b: &mut Input, job: &Job) -> Result<()> {

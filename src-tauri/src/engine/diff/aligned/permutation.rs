@@ -8,7 +8,34 @@ const ROWS: usize = BATCH as usize;
 const MAX_CHANGES: usize = 100_000;
 static MEMORY_JOB: Mutex<()> = Mutex::new(());
 
-pub(in crate::engine) struct Mapping {
+// Single bounded cache. Neither endpoint is kept alive by the correspondence.
+static CACHE: Mutex<Option<Arc<Mapping>>> = Mutex::new(None);
+
+pub(in crate::engine) fn invalidate(doc: &Document) {
+    let index = Arc::downgrade(&doc.index);
+    let removed = CACHE
+        .lock()
+        .unwrap()
+        .take_if(|m| m.owner.ptr_eq(&index) || m.other.ptr_eq(&index));
+    #[cfg(target_os = "macos")]
+    let large = removed
+        .as_ref()
+        .is_some_and(|m| m.positions.len() >= 1_000_000);
+    drop(removed);
+    #[cfg(target_os = "macos")]
+    if large {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut libc::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: macOS defines NULL and zero as releasing unused pages in all zones.
+        unsafe {
+            malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+}
+
+struct Mapping {
+    owner: Weak<RwLock<Index>>,
     other: Weak<RwLock<Index>>,
     columns: (usize, usize),
     positions: Vec<(u32, u32)>,
@@ -97,16 +124,6 @@ pub(in crate::engine::diff) fn detect(a: &Input, b: &Input, job: &Job) -> Result
     let n = a.total as usize;
     let columns = (a.keys[0], b.keys[0]);
     let other = Arc::downgrade(&b.doc.index);
-    {
-        let mut cache = a.doc.diff_mapping.lock().unwrap();
-        if cache
-            .as_ref()
-            .is_some_and(|m| m.columns == columns && m.other.ptr_eq(&other))
-        {
-            return Ok(true);
-        }
-        *cache = None;
-    }
     let (left, right) = rayon::join(
         || {
             sorted(
@@ -148,8 +165,10 @@ pub(in crate::engine::diff) fn detect(a: &Input, b: &Input, job: &Job) -> Result
         }
         positions[y.row as usize] = (x.row, rank as u32);
     }
+    let mut slot = CACHE.lock().unwrap();
     job.check()?;
-    *a.doc.diff_mapping.lock().unwrap() = Some(Arc::new(Mapping {
+    *slot = Some(Arc::new(Mapping {
+        owner: Arc::downgrade(&a.doc.index),
         other,
         columns,
         positions,
@@ -171,11 +190,12 @@ pub(in crate::engine::diff) fn compare(
         return Ok(None);
     }
     let other = Arc::downgrade(&b.doc.index);
-    let cache = a.doc.diff_mapping.lock().unwrap();
-    if !cache
-        .as_ref()
-        .is_some_and(|m| m.other.ptr_eq(&other) && m.columns == (a.keys[0], b.keys[0]))
-    {
+    let cache = CACHE.lock().unwrap();
+    if !cache.as_ref().is_some_and(|m| {
+        m.owner.ptr_eq(&Arc::downgrade(&a.doc.index))
+            && m.other.ptr_eq(&other)
+            && m.columns == (a.keys[0], b.keys[0])
+    }) {
         return Ok(None);
     }
     let mapping = cache.as_ref().unwrap().clone();
@@ -188,7 +208,9 @@ pub(in crate::engine::diff) fn compare(
     let blocks = total.div_ceil(BATCH) as usize;
     // Keep only a window of A resident. Re-scan B once per window. The
     // sorted correspondence ensures each pair is checked in exactly one pass.
-    let available = budget().saturating_sub(total * 8 + (64 << 20));
+    let available = budget()
+        .saturating_sub(total * 8 + (64 << 20))
+        .min(1536 << 20);
     if available < BATCH * 260 {
         return Ok(None);
     }
@@ -315,4 +337,36 @@ fn compare_window(
             x.append(&mut y);
             Ok(x)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn closing_either_side_or_switching_to_an_ineligible_file_releases_mapping() {
+        let open = || Document::open(None, Default::default()).unwrap();
+        let a = open();
+        let b = open();
+        let c = open();
+        let seed = || {
+            let entry = Arc::new(Mapping {
+                owner: Arc::downgrade(&a.index),
+                other: Arc::downgrade(&b.index),
+                columns: (0, 0),
+                positions: vec![(0, 0)],
+            });
+            let probe = Arc::downgrade(&entry);
+            *CACHE.lock().unwrap() = Some(entry);
+            probe
+        };
+        let probe = seed();
+        let _ = a.detect_diff_key(&c);
+        assert!(probe.upgrade().is_none());
+        let probe = seed();
+        b.close();
+        assert!(probe.upgrade().is_none());
+        let probe = seed();
+        a.close();
+        assert!(probe.upgrade().is_none());
+    }
 }

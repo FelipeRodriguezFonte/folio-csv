@@ -270,7 +270,6 @@ impl Document {
                 ..History::default()
             }),
             view: RwLock::default(),
-            diff_mapping: Mutex::default(),
             generation: AtomicU64::default(),
             cancel_epoch: self.cancel_epoch.clone(),
             validation_epoch: Some(self.cancel_epoch.load(Relaxed)),

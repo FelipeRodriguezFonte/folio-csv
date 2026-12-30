@@ -19,3 +19,6 @@ playwright-report/
 *.pem
 *.p12
 *.key
+
+# Paquetes de auditoría generados desde docs/pruebas-*
+docs/Folio-CSV-*-pruebas-Gemini.zip

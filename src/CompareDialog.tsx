@@ -237,10 +237,13 @@ export function CompareDialog({
   }
 
   async function copyTsv() {
-    const lines = ['Tipo\tClave\tCambios']
+    const lines = [tsvLine(['Tipo', 'Clave', 'Columna', 'Antes', 'Después'])]
     for (const row of shown) {
-      const detail = row.changes.map((c) => c.column + ': ' + c.before + ' -> ' + c.after).join('; ')
-      lines.push(tsvLine([labels[row.kind], row.key, detail]))
+      const prefix = [labels[row.kind], row.key]
+      if (!row.changes.length) lines.push(tsvLine([...prefix, '', '', '']))
+      for (const cell of row.changes) {
+        lines.push(tsvLine([...prefix, cell.column, cell.before, cell.after]))
+      }
     }
     try {
       await navigator.clipboard.writeText(lines.join('\n'))
@@ -512,18 +515,10 @@ export function CompareDialog({
                       checked={caseSensitive}
                       disabled={!!busy}
                       onChange={(e) => {
-                        const auto = automatic(doc, otherDoc, caseSensitive).mapping
-                        const useAuto = mapping.every((v, i) => v === auto[i])
-                        const next = useAuto ? automatic(doc, otherDoc, e.target.checked).mapping : mapping
-                        change({
-                          ...settings,
-                          caseSensitive: e.target.checked,
-                          mapping: next,
-                          keys: keys.filter((i) => next[i] >= 0),
-                        })
+                        change({ ...settings, caseSensitive: e.target.checked })
                       }}
                     />
-                    Distinguir mayúsculas
+                    Distinguir mayúsculas en los valores
                   </label>
                 </div>
               </>

@@ -1128,10 +1128,6 @@ export function GroupDialog({
     }
   }
 
-  useEffect(() => {
-    void compute(column, valueColumn, filteredOnly)
-  }, [])
-
   function groupRows(result: GroupResult) {
     const hasVal = result.valueColumn !== null
     const header = hasVal
@@ -1251,6 +1247,9 @@ export function GroupDialog({
           <div role="status" className="replacepreview">
             {saved}
           </div>
+        )}
+        {!loading && !calculated && !error && (
+          <div className="hint">Elige las columnas y pulsa «Calcular» para ver los grupos.</div>
         )}
         {!loading && calculated && !result && (
           <div className="hint">Pulsa «Calcular» para actualizar los grupos.</div>

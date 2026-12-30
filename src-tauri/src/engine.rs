@@ -258,12 +258,17 @@ pub struct Document {
     index: Arc<RwLock<Index>>,
     history: Mutex<History>,
     view: RwLock<View>,
-    diff_mapping: Mutex<Option<Arc<diff::Mapping>>>,
     generation: AtomicU64,
     cancel_epoch: Arc<AtomicU64>,
     validation_epoch: Option<u64>,
     work: AtomicU64,
     closed: AtomicBool,
+}
+
+impl Drop for Document {
+    fn drop(&mut self) {
+        diff::invalidate(self);
+    }
 }
 
 fn demo() -> Arc<[u8]> {
@@ -691,7 +696,6 @@ impl Document {
             index: Arc::new(RwLock::new(ix)),
             history: Mutex::default(),
             view: RwLock::default(),
-            diff_mapping: Mutex::default(),
             generation: AtomicU64::default(),
             cancel_epoch: Arc::default(),
             validation_epoch: None,
@@ -874,6 +878,7 @@ impl Document {
     pub fn close(&self) {
         self.closed.store(true, Relaxed);
         self.cancel();
+        diff::invalidate(self);
     }
     pub fn cancel(&self) {
         self.cancel_epoch.fetch_add(1, Relaxed);

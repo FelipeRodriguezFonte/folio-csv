@@ -123,6 +123,7 @@ fn candidate<'a>(a: &mut Input<'a>, b: &mut Input<'a>, job: &Job) -> Result<Scan
 
 impl Document {
     pub fn detect_diff_key(&self, other: &Document) -> Result<Option<usize>> {
+        permutation::invalidate(self);
         let job = Job {
             a: self,
             b: other,
@@ -132,19 +133,23 @@ impl Document {
         let mut a = Input::open(self)?;
         let mut b = Input::open(other)?;
         let size = a.total.max(b.total);
-        if a.total.min(b.total) == 0 {
+        // No key can meet the 80% overlap threshold for such different sizes.
+        if size == 0 || a.total.min(b.total) < size - size / 5 {
             return Ok(None);
         }
         let mut pairs = Vec::new();
         let mut names = HashMap::new();
         for (j, name) in b.names.iter().enumerate() {
             names
-                .entry(name.as_str())
+                .entry(name.to_lowercase())
                 .or_insert_with(VecDeque::new)
                 .push_back(j);
         }
         for (i, name) in a.names.iter().enumerate() {
-            if let Some(j) = names.get_mut(name.as_str()).and_then(VecDeque::pop_front) {
+            if let Some(j) = names
+                .get_mut(&name.to_lowercase())
+                .and_then(VecDeque::pop_front)
+            {
                 let name = name.trim().to_lowercase();
                 let rank = if name == "id" || name.starts_with("id_") || name.ends_with("_id") {
                     0

@@ -13,7 +13,7 @@ export type Settings = {
   formats: boolean
 }
 export function automatic(a: Doc, b: Doc | undefined, sensitive = true): Settings {
-  const norm = (s: string) => (sensitive ? s : s.toLowerCase())
+  const norm = (s: string) => s.toLowerCase()
   const byName = new Map<string, number[]>()
   b?.info.columns.forEach((column, i) => {
     const key = norm(column.name)

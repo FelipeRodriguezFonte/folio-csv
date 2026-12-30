@@ -652,3 +652,21 @@ fn shuffled_key_index_tracks_columns_source_and_edits() {
         (1, 1, 10_000)
     );
 }
+
+#[test]
+fn detects_case_variant_headers_and_checks_later_alternatives() {
+    let (_fa, a) = fixture("pedido,Ciudad\nP1,Madrid\nP2,Vigo\nP3,Cadiz\n");
+    let (_fb, b) = fixture("PEDIDO,Ciudad\nP3,Cadiz\nP1,Madrid\nP2,Vigo\n");
+    assert_eq!(a.detect_diff_key(&b).unwrap(), Some(0));
+    let (_fc, c) = fixture("Ciudad,Estado,Pedido\nM,OK,1\nM,OK,2\nV,OK,3\nV,OK,4\n");
+    let (_fd, d) = fixture("Ciudad,Estado,Pedido\nM,NO,1\nM,OK,2\nW,OK,3\nV,OK,4\n");
+    let request = DiffRequest {
+        key_column: Some("Ciudad".into()),
+        case_sensitive: true,
+    };
+    assert_eq!(c.diff(&d, request.clone()).unwrap().suggested_key, Some(2));
+    assert_eq!(
+        c.diff_offline(&d, request).unwrap().summary.suggested_key,
+        Some(2)
+    );
+}
