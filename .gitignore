@@ -22,3 +22,4 @@ playwright-report/
 
 # Paquetes de auditoría generados desde docs/pruebas-*
 docs/Folio-CSV-*-pruebas-Gemini.zip
+docs/Folio-CSV-*-pruebas-Codex.zip

@@ -5,6 +5,7 @@ import { FormulaDialog } from './FormulaDialog'
 import { RecipeDialog } from './RecipeDialog'
 import { PivotChartDialog } from './PivotChartDialog'
 import { SqlDialog } from './SqlDialog'
+import { formatDecimal, formatExactNumber } from './numberFormat'
 import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { invoke, isTauri } from '@tauri-apps/api/core'
@@ -1394,10 +1395,18 @@ function App() {
               {selectionSummary && (
                 <>
                   <em />
-                  <span className="selsummary" role="status">
+                  <span
+                    className="selsummary"
+                    role="status"
+                    title={
+                      selectionSummary.numericCount > 0
+                        ? `Suma: ${formatExactNumber(selectionSummary.sum)} · Media: ${formatExactNumber(selectionSummary.avg)}`
+                        : undefined
+                    }
+                  >
                     {n(selectionSummary.cells)} celdas
                     {selectionSummary.numericCount > 0
-                      ? ` · Suma ${selectionSummary.sum.toLocaleString('es-ES', { maximumFractionDigits: 2 })} · Media ${selectionSummary.avg.toLocaleString('es-ES', { maximumFractionDigits: 2 })}`
+                      ? ` · Suma ${formatDecimal(selectionSummary.sum)} · Media ${formatDecimal(selectionSummary.avg)}`
                       : ` · ${n(selectionSummary.nonEmpty)} con valor`}
                     {selectionSummary.partial ? ' (parcial)' : ''}
                   </span>

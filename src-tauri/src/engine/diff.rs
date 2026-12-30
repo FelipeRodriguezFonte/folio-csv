@@ -63,6 +63,27 @@ pub struct DiffResult {
     pub suggested_key: Option<usize>,
 }
 
+pub(super) fn name_counts(names: &[String]) -> HashMap<&str, usize> {
+    let mut counts = HashMap::new();
+    for name in names {
+        *counts.entry(name.as_str()).or_insert(0usize) += 1;
+    }
+    counts
+}
+
+pub(super) fn disambiguated_name(
+    names: &[String],
+    counts: &HashMap<&str, usize>,
+    index: usize,
+) -> String {
+    let name = &names[index];
+    if counts.get(name.as_str()).copied().unwrap_or(0) > 1 {
+        format!("{name} (columna {})", index + 1)
+    } else {
+        name.clone()
+    }
+}
+
 // Reserve exact matches globally before using case-insensitive fallbacks.
 // Repeated headers consume distinct targets in source order in each pass.
 // Keep this in sync with automatic() in ComparisonOptions.tsx.
@@ -220,19 +241,24 @@ impl Comparison {
         } else {
             None
         };
-        // Count the full source schema even if the user selected just one duplicate.
-        let mut counts = std::collections::HashMap::new();
-        for name in &a.names {
-            *counts.entry(name).or_insert(0usize) += 1;
-        }
-        let cell_labels = summary.column_pairs.iter().map(|&[i, _]| {
-            let name = &a.names[i];
-            if counts[name] > 1 {
-                format!("{name} (columna {})", i + 1)
-            } else {
-                name.clone()
-            }
-        }).collect();
+        // Count the full source and target schemas even if only one duplicate is selected.
+        let counts_a = name_counts(&a.names);
+        let counts_b = name_counts(&b.names);
+        let cell_labels = summary
+            .column_pairs
+            .iter()
+            .map(|&[i, j]| {
+                let dup_a = counts_a.get(a.names[i].as_str()).copied().unwrap_or(0) > 1;
+                let dup_b = counts_b.get(b.names[j].as_str()).copied().unwrap_or(0) > 1;
+                let label_a = disambiguated_name(&a.names, &counts_a, i);
+                let label_b = disambiguated_name(&b.names, &counts_b, j);
+                if dup_b && (!dup_a || i != j || a.names[i] != b.names[j]) {
+                    format!("{label_a} → {label_b}")
+                } else {
+                    label_a
+                }
+            })
+            .collect();
         Ok(Self {
             cell_labels,
             summary,
@@ -451,18 +477,18 @@ impl Comparison {
 
     fn disk_keyed(&mut self, a: &mut Input, b: &mut Input, job: &Job) -> Result<()> {
         let norm = &self.rules.normalization;
-        if self.sensitive && !norm.ignore_spaces && !norm.ignore_accents && !norm.formats {
-            let changes = match permutation::compare(a, b, job)? {
+        if !norm.ignore_spaces && !norm.ignore_accents && !norm.formats {
+            let changes = match permutation::compare(a, b, job, self.sensitive)? {
                 Some(pairs) => Some(pairs),
-                None => aligned::verify(a, b, job, true)?,
+                None => aligned::verify(a, b, job, true, self.sensitive)?,
             };
             if let Some(changed) = changes {
                 self.summary.unchanged = a.total - changed.len() as u64;
                 let (mut left, mut right) = (ByteRecord::new(), ByteRecord::new());
                 for (i, j) in changed {
                     job.check()?;
-                    a.read(i, true, &mut left)?;
-                    b.read(j, true, &mut right)?;
+                    a.read(i, self.sensitive, &mut left)?;
+                    b.read(j, self.sensitive, &mut right)?;
                     self.compare(Some(&left), Some(&right), 1)?;
                 }
                 return Ok(());

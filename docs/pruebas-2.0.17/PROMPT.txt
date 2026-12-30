@@ -1,0 +1,12 @@
+Actúa como auditor sénior independiente de Folio CSV 2.0.17 en macOS.
+
+Ejecuta los 60 casos descritos en `LEEME.md`, empezando por los casos 50 a 60 (`NEW-10`, `NEW-11`, `NEW-12` y `NEW-13`), y después confirma los 49 casos de regresión.
+
+Prioridades:
+1. Confirmar que `Excluidas:` desambigua columnas duplicadas (`Valor (columna 1)`).
+2. Confirmar que duplicados únicamente en B muestran `Valor → Valor (columna 3)` en UI, modo rápido, modo disco, CSV, TSV y portapapeles.
+3. Confirmar que la precisión decimal visual está unificada sin saltos en `0,0001` en Agrupar por, Estadísticas, Tablas dinámicas y barra de selección.
+4. Repetir los 8 escenarios de rendimiento en 5 GB (`34.379.765` filas, `10.000` ediciones, semilla `20261229`) — especialmente `caseSensitive=false` y sin `rules` explícitos — verificando `< 10 s` en reposo, `0` falsos positivos/negativos, `< 5 GiB` RSS y `0` temporales persistentes.
+5. Ejecutar `validar_parche_2017.py`, `cabeceras.py`, `validar_parche.py`, `validar_exportacion.py`, `cotejar_pagina.py` y `validar_sumas.py`.
+
+No modifiques el código, la instalación ni los datos originales. Entrega un informe completo con veredicto, tiempos, RSS, coberturas y hallazgos clasificados por gravedad.

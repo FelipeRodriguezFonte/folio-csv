@@ -105,7 +105,7 @@ fn candidate<'a>(a: &mut Input<'a>, b: &mut Input<'a>, job: &Job) -> Result<Scan
         }
         job.check()?;
     }
-    if aligned::verify(a, b, job, false)?.is_some() {
+    if aligned::verify(a, b, job, false, true)?.is_some() {
         return Ok(Scan::Matches(a.total));
     }
     if permutation::detect(a, b, job)? {

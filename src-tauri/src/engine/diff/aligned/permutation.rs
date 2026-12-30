@@ -38,6 +38,8 @@ struct Mapping {
     owner: Weak<RwLock<Index>>,
     other: Weak<RwLock<Index>>,
     columns: (usize, usize),
+    sensitive: bool,
+    case_folded_exact: bool,
     positions: Vec<(u32, u32)>,
 }
 
@@ -64,7 +66,40 @@ struct Entry {
     row: u32,
 }
 
-fn sorted(view: &FileView, n: usize, job: &Job) -> Result<Option<Vec<Entry>>> {
+// Exact-case sort order equals case-folded sort order when every non-zero key byte is ASCII
+// and either no byte is in a..=z or '['..='`', or no byte is in A..=Z.
+fn is_case_folded_order_invariant(entries: &[Entry]) -> bool {
+    let (no_lower, no_upper) = entries
+        .par_chunks(ROWS)
+        .map(|chunk| {
+            let mut no_lower = true;
+            let mut no_upper = true;
+            for entry in chunk {
+                for &b in &entry.key {
+                    if b == 0 {
+                        break;
+                    }
+                    if !b.is_ascii() {
+                        return (false, false);
+                    }
+                    if b.is_ascii_lowercase() || (91..=96).contains(&b) {
+                        no_lower = false;
+                    }
+                    if b.is_ascii_uppercase() {
+                        no_upper = false;
+                    }
+                    if !no_lower && !no_upper {
+                        return (false, false);
+                    }
+                }
+            }
+            (no_lower, no_upper)
+        })
+        .reduce(|| (true, true), |a, b| (a.0 && b.0, a.1 && b.1));
+    no_lower || no_upper
+}
+
+fn sorted(view: &FileView, n: usize, job: &Job, sensitive: bool) -> Result<Option<Vec<Entry>>> {
     let mut entries = Vec::new();
     if entries.try_reserve_exact(n).is_err() {
         return Ok(None);
@@ -93,10 +128,25 @@ fn sorted(view: &FileView, n: usize, job: &Job) -> Result<Option<Vec<Entry>>> {
                     return Ok(false);
                 };
                 // No truncation or fingerprints. Exclude NUL to make padding injective.
-                if key.len() > entry.key.len() || key.contains(&0) {
-                    return Ok(false);
+                if sensitive || key.is_ascii() {
+                    if key.len() > entry.key.len() || key.contains(&0) {
+                        return Ok(false);
+                    }
+                    entry.key[..key.len()].copy_from_slice(key);
+                    if !sensitive {
+                        entry.key[..key.len()].make_ascii_lowercase();
+                    }
+                } else {
+                    let Ok(text) = std::str::from_utf8(key) else {
+                        return Ok(false);
+                    };
+                    let folded = text.to_lowercase();
+                    let raw = folded.as_bytes();
+                    if raw.len() > entry.key.len() || raw.contains(&0) {
+                        return Ok(false);
+                    }
+                    entry.key[..raw.len()].copy_from_slice(raw);
                 }
-                entry.key[..key.len()].copy_from_slice(key);
                 entry.row = (start + i) as u32;
                 at = end;
             }
@@ -114,12 +164,12 @@ fn sorted(view: &FileView, n: usize, job: &Job) -> Result<Option<Vec<Entry>>> {
     Ok(Some(entries))
 }
 
-pub(in crate::engine::diff) fn detect(a: &Input, b: &Input, job: &Job) -> Result<bool> {
+fn build(a: &Input, b: &Input, job: &Job, sensitive: bool) -> Result<Option<Arc<Mapping>>> {
     if !eligible(a, b) || a.total * 48 > budget() {
-        return Ok(false);
+        return Ok(None);
     }
     let Ok(_guard) = MEMORY_JOB.try_lock() else {
-        return Ok(false);
+        return Ok(None);
     };
     let n = a.total as usize;
     let columns = (a.keys[0], b.keys[0]);
@@ -133,6 +183,7 @@ pub(in crate::engine::diff) fn detect(a: &Input, b: &Input, job: &Job) -> Result
                 },
                 n,
                 job,
+                sensitive,
             )
         },
         || {
@@ -143,20 +194,22 @@ pub(in crate::engine::diff) fn detect(a: &Input, b: &Input, job: &Job) -> Result
                 },
                 n,
                 job,
+                sensitive,
             )
         },
     );
     let (Some(left), Some(right)) = (left?, right?) else {
-        return Ok(false);
+        return Ok(None);
     };
     if !left.par_iter().zip(&right).all(|(x, y)| x.key == y.key)
         || !left.par_windows(2).all(|p| p[0].key != p[1].key)
     {
-        return Ok(false);
+        return Ok(None);
     }
+    let case_folded_exact = !sensitive || is_case_folded_order_invariant(&left);
     let mut positions = Vec::new();
     if positions.try_reserve_exact(n).is_err() {
-        return Ok(false);
+        return Ok(None);
     }
     positions.resize(n, (0, 0));
     for (rank, (x, y)) in left.iter().zip(&right).enumerate() {
@@ -165,15 +218,22 @@ pub(in crate::engine::diff) fn detect(a: &Input, b: &Input, job: &Job) -> Result
         }
         positions[y.row as usize] = (x.row, rank as u32);
     }
-    let mut slot = CACHE.lock().unwrap();
-    job.check()?;
-    *slot = Some(Arc::new(Mapping {
+    let mapping = Arc::new(Mapping {
         owner: Arc::downgrade(&a.doc.index),
         other,
         columns,
+        sensitive,
+        case_folded_exact,
         positions,
-    }));
-    Ok(true)
+    });
+    let mut slot = CACHE.lock().unwrap();
+    job.check()?;
+    *slot = Some(mapping.clone());
+    Ok(Some(mapping))
+}
+
+pub(in crate::engine::diff) fn detect(a: &Input, b: &Input, job: &Job) -> Result<bool> {
+    Ok(build(a, b, job, true)?.is_some())
 }
 
 struct Records {
@@ -185,21 +245,32 @@ pub(in crate::engine::diff) fn compare(
     a: &Input,
     b: &Input,
     job: &Job,
+    sensitive: bool,
 ) -> Result<Option<Vec<Pair>>> {
     if !eligible(a, b) || a.columns != b.columns {
         return Ok(None);
     }
+    let owner = Arc::downgrade(&a.doc.index);
     let other = Arc::downgrade(&b.doc.index);
-    let cache = CACHE.lock().unwrap();
-    if !cache.as_ref().is_some_and(|m| {
-        m.owner.ptr_eq(&Arc::downgrade(&a.doc.index))
-            && m.other.ptr_eq(&other)
-            && m.columns == (a.keys[0], b.keys[0])
-    }) {
-        return Ok(None);
-    }
-    let mapping = cache.as_ref().unwrap().clone();
-    drop(cache);
+    let cached = {
+        let cache = CACHE.lock().unwrap();
+        cache
+            .as_ref()
+            .filter(|m| {
+                m.owner.ptr_eq(&owner)
+                    && m.other.ptr_eq(&other)
+                    && m.columns == (a.keys[0], b.keys[0])
+                    && (m.sensitive == sensitive || (!sensitive && m.case_folded_exact))
+            })
+            .cloned()
+    };
+    let mapping = match cached {
+        Some(m) => m,
+        None => match build(a, b, job, sensitive)? {
+            Some(m) => m,
+            None => return Ok(None),
+        },
+    };
 
     let Ok(_guard) = MEMORY_JOB.try_lock() else {
         return Ok(None);
@@ -236,7 +307,7 @@ pub(in crate::engine::diff) fn compare(
             }
             last
         };
-        changed.extend(compare_window(job, &mapping, first..last, &count)?);
+        changed.extend(compare_window(job, &mapping, first..last, &count, sensitive)?);
         if count.load(Relaxed) > MAX_CHANGES as u64 {
             return Ok(None);
         }
@@ -251,6 +322,7 @@ fn compare_window(
     mapping: &Mapping,
     window: std::ops::Range<usize>,
     count: &AtomicU64,
+    sensitive: bool,
 ) -> Result<Vec<(u32, Pair)>> {
     let total = mapping.positions.len() as u64;
     let left = FileView {
@@ -322,7 +394,8 @@ fn compare_window(
                 let record = &records[block - window.start];
                 let i = row as usize % ROWS;
                 let raw = &record.data[record.ends[i] as usize..record.ends[i + 1] as usize];
-                if raw != &data[at..end] {
+                let other = &data[at..end];
+                if raw != other && (sensitive || !raw.eq_ignore_ascii_case(other)) {
                     if count.fetch_add(1, Relaxed) >= MAX_CHANGES as u64 {
                         break;
                     }
@@ -353,6 +426,8 @@ mod tests {
                 owner: Arc::downgrade(&a.index),
                 other: Arc::downgrade(&b.index),
                 columns: (0, 0),
+                sensitive: true,
+                case_folded_exact: false,
                 positions: vec![(0, 0)],
             });
             let probe = Arc::downgrade(&entry);
@@ -371,5 +446,27 @@ mod tests {
         let probe = seed();
         a.close();
         assert!(probe.upgrade().is_none());
+    }
+
+    #[test]
+    fn case_folded_order_invariance_rejects_mixed_case_and_ascii_gap() {
+        let make = |keys: &[&str]| {
+            keys.iter()
+                .enumerate()
+                .map(|(i, k)| {
+                    let mut entry = Entry {
+                        key: [0; 16],
+                        row: i as u32,
+                    };
+                    entry.key[..k.len()].copy_from_slice(k.as_bytes());
+                    entry
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(is_case_folded_order_invariant(&make(&["PED-0001", "PED-0002"])));
+        assert!(is_case_folded_order_invariant(&make(&["ped-0001", "ped-0002"])));
+        assert!(!is_case_folded_order_invariant(&make(&["PED_0001", "PED_0002"])));
+        assert!(!is_case_folded_order_invariant(&make(&["ABC", "abc"])));
+        assert!(!is_case_folded_order_invariant(&make(&["CÁDIZ", "MADRID"])));
     }
 }

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { AlertTriangle, BarChart3 } from 'lucide-react'
 import { Dialog } from './controls'
+import { formatDecimal, formatExactNumber } from './numberFormat'
 import {
   type ChartData,
   type ChartKind,
@@ -41,9 +42,7 @@ const palette = [
 ]
 
 function fmtNum(v: number | null): string {
-  if (v === null || !Number.isFinite(v)) return '—'
-  if (Math.abs(v) >= 1e12 || (v !== 0 && Math.abs(v) < 0.01)) return v.toExponential(2)
-  return v.toLocaleString('es-ES', { maximumFractionDigits: 2 })
+  return formatDecimal(v)
 }
 
 function shortLabel(s: string, max = 14): string {
@@ -899,11 +898,13 @@ export function PivotChartDialog({
                         </button>
                       </td>
                       {r.cells.map((c, ci) => (
-                        <td key={ci} style={{ textAlign: 'right' }}>
+                        <td key={ci} style={{ textAlign: 'right' }} title={formatExactNumber(c)}>
                           {fmtNum(c)}
                         </td>
                       ))}
-                      <td style={{ textAlign: 'right', fontWeight: 600 }}>{fmtNum(r.total)}</td>
+                      <td style={{ textAlign: 'right', fontWeight: 600 }} title={formatExactNumber(r.total)}>
+                        {fmtNum(r.total)}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -911,11 +912,13 @@ export function PivotChartDialog({
                   <tr>
                     <td>Total</td>
                     {pivot.colTotals.map((ct, ci) => (
-                      <td key={ci} style={{ textAlign: 'right' }}>
+                      <td key={ci} style={{ textAlign: 'right' }} title={formatExactNumber(ct)}>
                         {fmtNum(ct)}
                       </td>
                     ))}
-                    <td style={{ textAlign: 'right' }}>{fmtNum(pivot.grandTotal)}</td>
+                    <td style={{ textAlign: 'right' }} title={formatExactNumber(pivot.grandTotal)}>
+                      {fmtNum(pivot.grandTotal)}
+                    </td>
                   </tr>
                 </tfoot>
               </table>

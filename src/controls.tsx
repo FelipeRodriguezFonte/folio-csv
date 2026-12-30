@@ -946,9 +946,10 @@ export function SaveDialog({
   )
 }
 
-const decimalFmt = new Intl.NumberFormat('es-ES', { maximumFractionDigits: 4 })
+import { formatDecimal, formatExactNumber } from './numberFormat'
+
 const pctFmt = new Intl.NumberFormat('es-ES', { maximumFractionDigits: 1 })
-const dec = (v: number | null) => (v === null ? '—' : decimalFmt.format(v))
+const dec = (v: number | null) => formatDecimal(v)
 
 export function StatsDialog({
   column,
@@ -1003,19 +1004,19 @@ export function StatsDialog({
           <div className="statsgrid">
             <div className="statcard">
               <span>Suma</span>
-              <b>{dec(stats.sum)}</b>
+              <b title={formatExactNumber(stats.sum)}>{dec(stats.sum)}</b>
             </div>
             <div className="statcard">
               <span>Media</span>
-              <b>{dec(stats.avg)}</b>
+              <b title={formatExactNumber(stats.avg)}>{dec(stats.avg)}</b>
             </div>
             <div className="statcard">
               <span>Mínimo</span>
-              <b>{dec(stats.min)}</b>
+              <b title={formatExactNumber(stats.min)}>{dec(stats.min)}</b>
             </div>
             <div className="statcard">
               <span>Máximo</span>
-              <b>{dec(stats.max)}</b>
+              <b title={formatExactNumber(stats.max)}>{dec(stats.max)}</b>
             </div>
           </div>
         )}
@@ -1070,8 +1071,6 @@ const transformOptions: { value: TransformOp; label: string }[] = [
   { value: 'dot_to_comma', label: 'Decimal: punto a coma (12.5 → 12,5)' },
 ]
 
-const smallGroupNumber = new Intl.NumberFormat('es-ES', { maximumSignificantDigits: 6 })
-
 export function GroupDialog({
   id,
   cols,
@@ -1104,11 +1103,7 @@ export function GroupDialog({
   const [loading, setLoading] = useState(false)
   const [copied, setCopied] = useState(false)
   const [error, setError] = useState('')
-  const numFmt = (v: number | null) => {
-    if (v === null) return '—'
-    if (v === 0) return '0'
-    return Math.abs(v) < 0.0001 ? smallGroupNumber.format(v) : decimalFmt.format(v)
-  }
+  const numFmt = formatDecimal
 
   async function compute(col = column, vcol = valueColumn, fOnly = filteredOnly) {
     setLoading(true)
@@ -1317,10 +1312,18 @@ export function GroupDialog({
                       <td className="num">{n(g.count)}</td>
                       {result.valueColumn !== null && (
                         <>
-                          <td className="num">{numFmt(g.sum)}</td>
-                          <td className="num">{numFmt(g.avg)}</td>
-                          <td className="num">{numFmt(g.min)}</td>
-                          <td className="num">{numFmt(g.max)}</td>
+                          <td className="num" title={formatExactNumber(g.sum)}>
+                            {numFmt(g.sum)}
+                          </td>
+                          <td className="num" title={formatExactNumber(g.avg)}>
+                            {numFmt(g.avg)}
+                          </td>
+                          <td className="num" title={formatExactNumber(g.min)}>
+                            {numFmt(g.min)}
+                          </td>
+                          <td className="num" title={formatExactNumber(g.max)}>
+                            {numFmt(g.max)}
+                          </td>
                         </>
                       )}
                     </tr>

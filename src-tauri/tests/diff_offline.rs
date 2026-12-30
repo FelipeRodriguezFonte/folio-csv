@@ -760,3 +760,305 @@ fn compare_accepts_omitted_rules_as_automatic_pairs() {
     };
     assert!(rules.pairs.is_none() && rules.keys.is_empty());
 }
+
+#[test]
+fn new10_and_new11_disambiguate_excluded_only_and_b_only_duplicates() {
+    use folio_csv::engine::DiffRules;
+    // 1. NEW-10: duplicate excluded column reports positional label.
+    let (_fa, a) = fixture("Valor,Valor,Pedido\n10,20,P1\n30,40,P2\n");
+    let (_fb, b) = fixture("Valor,Valor,Pedido\n10,20,P1\n30,99,P2\n");
+    let req = DiffRequest {
+        case_sensitive: true,
+        key_column: Some("Pedido".into()),
+    };
+    let rules = DiffRules {
+        keys: vec![2],
+        pairs: Some(vec![[1, 1], [2, 2]]),
+        ..Default::default()
+    };
+    let quick = a.diff_with(&b, req.clone(), rules.clone()).unwrap();
+    let disk = a.diff_offline_with(&b, req.clone(), rules).unwrap();
+    assert_eq!(quick.ignored_columns, vec!["Valor (columna 1)"]);
+    assert_eq!(disk.summary.ignored_columns, vec!["Valor (columna 1)"]);
+    assert_eq!(quick.samples[0].changes[0].column, "Valor (columna 2)");
+    assert_eq!(disk.page("all", 0).unwrap()[0].changes[0].column, "Valor (columna 2)");
+
+    // 2. Non-contiguous duplicates in both files + unique extra columns kept plain.
+    let (_fa, a) = fixture("Valor,Pedido,Valor,Unica\n10,P1,20,x\n30,P2,40,x\n");
+    let (_fb, b) = fixture("Valor,Pedido,Valor,Unica\n10,P1,20,x\n30,P2,99,x\n");
+    let req = DiffRequest {
+        case_sensitive: true,
+        key_column: Some("Pedido".into()),
+    };
+    let rules = DiffRules {
+        keys: vec![1],
+        pairs: Some(vec![[1, 1], [2, 2]]),
+        ..Default::default()
+    };
+    let res = a.diff_offline_with(&b, req, rules).unwrap();
+    assert_eq!(res.summary.ignored_columns, vec!["Valor (columna 1)", "Unica"]);
+    assert_eq!(res.page("all", 0).unwrap()[0].changes[0].column, "Valor (columna 3)");
+
+    // 3. NEW-11: duplicates ONLY in B, mapped manually to column 3 of B.
+    let (_fa, a) = fixture("Pedido,Valor\nP1,20\nP2,40\n");
+    let (_fb, b) = fixture("Pedido,Valor,Valor\nP1,10,20\nP2,30,99\n");
+    let req = DiffRequest {
+        case_sensitive: true,
+        key_column: Some("Pedido".into()),
+    };
+    let rules = DiffRules {
+        keys: vec![0],
+        pairs: Some(vec![[0, 0], [1, 2]]),
+        ..Default::default()
+    };
+    let quick = a.diff_with(&b, req.clone(), rules.clone()).unwrap();
+    let disk = a.diff_offline_with(&b, req.clone(), rules).unwrap();
+    assert_eq!(quick.samples[0].changes[0].column, "Valor → Valor (columna 3)");
+    assert_eq!(disk.page("all", 0).unwrap()[0].changes[0].column, "Valor → Valor (columna 3)");
+    assert_eq!(quick.only_in_b, vec!["Valor (columna 2)"]);
+    assert_eq!(disk.summary.only_in_b, vec!["Valor (columna 2)"]);
+
+    // Export CSV and TSV via Workspace preserve exact NEW-11 label.
+    let ws = Workspace::default();
+    let dir = tempfile::tempdir().unwrap();
+    let open = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        let value = ws
+            .dispatch(Action::Open {
+                path: Some(path),
+                format: Format::default(),
+                replace: None,
+            })
+            .unwrap();
+        let id = value["id"].as_u64().unwrap() as u32;
+        while !ws.dispatch(Action::Status { id }).unwrap()["ready"]
+            .as_bool()
+            .unwrap()
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        id
+    };
+    let da = open("a.csv", "Pedido;Valor\nP1;20\nP2;40\n");
+    let db = open("b.csv", "Pedido;Valor;Valor\nP1;10;20\nP2;30;99\n");
+    let rep_val = ws
+        .dispatch(Action::Compare {
+            id: da,
+            other: db,
+            disk: true,
+            options: DiffRequest {
+                case_sensitive: true,
+                key_column: Some("Pedido".into()),
+            },
+            rules: DiffRules {
+                keys: vec![0],
+                pairs: Some(vec![[0, 0], [1, 2]]),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    let rep = rep_val["report"].as_u64().unwrap() as u32;
+    let csv_path = dir.path().join("new11.csv");
+    let tsv_path = dir.path().join("new11.tsv");
+    ws.export_diff_csv(rep, "all", &csv_path).unwrap();
+    ws.export_diff(rep, "all", &tsv_path).unwrap();
+    let csv_text = std::fs::read_to_string(&csv_path).unwrap();
+    let tsv_text = std::fs::read_to_string(&tsv_path).unwrap();
+    assert!(csv_text.contains("Valor → Valor (columna 3)"), "{csv_text}");
+    assert!(tsv_text.contains("Valor → Valor (columna 3)"), "{tsv_text}");
+
+    // 4. Shifted duplicates in both files (A col 1 -> B col 2).
+    let (_fa, a) = fixture("Valor,Valor,Pedido\n40,20,P1\n");
+    let (_fb, b) = fixture("Valor,Valor,Pedido\n10,99,P1\n");
+    let rules = DiffRules {
+        keys: vec![2],
+        pairs: Some(vec![[0, 1], [2, 2]]),
+        ..Default::default()
+    };
+    let shifted = a.diff_offline_with(&b, req.clone(), rules).unwrap();
+    assert_eq!(
+        shifted.page("all", 0).unwrap()[0].changes[0].column,
+        "Valor (columna 1) → Valor (columna 2)"
+    );
+
+    // 5. Inverted duplicate only in A (A has duplicate, B has unique).
+    let (_fa, a) = fixture("Pedido,Valor,Valor\nP1,10,20\nP2,30,40\n");
+    let (_fb, b) = fixture("Pedido,Valor\nP1,20\nP2,99\n");
+    let rules = DiffRules {
+        keys: vec![0],
+        pairs: Some(vec![[0, 0], [2, 1]]),
+        ..Default::default()
+    };
+    let a_only = a.diff_offline_with(&b, req, rules).unwrap();
+    assert_eq!(a_only.page("all", 0).unwrap()[0].changes[0].column, "Valor (columna 3)");
+    assert_eq!(a_only.summary.only_in_a, vec!["Valor (columna 2)"]);
+    assert!(a_only.summary.only_in_b.is_empty());
+}
+
+#[test]
+fn new13_case_insensitive_fast_path_handles_shuffled_mixed_case_unicode_and_collisions() {
+    use std::fmt::Write as _;
+    let n = 10_000usize;
+    let mut left = String::from("id,ciudad,estado,extra\n");
+    let mut right = String::from("id,ciudad,estado,extra\n");
+    let mut keys: Vec<String> = (0..n)
+        .map(|i| match i % 5 {
+            0 => format!("PED-{i:06}"),
+            1 => format!("ped-{i:06}"),
+            2 => format!("Ped_{i:06}"), // contains '_' in ASCII gap 91..=96
+            3 => format!("Ñ-{i:06}"),
+            _ => format!("ß-{i:06}"),
+        })
+        .collect();
+    // Deterministic permutation of B
+    let mut idx: Vec<usize> = (0..n).collect();
+    for i in (1..n).rev() {
+        let j = (i * 2654435761usize + 17) % (i + 1);
+        idx.swap(i, j);
+    }
+    let mut expected_mods = 0u64;
+    for i in 0..n {
+        let city = if i % 3 == 0 { "Cádiz" } else { "Madrid" };
+        writeln!(left, "{},{city},OK,v{i}", keys[i]).unwrap();
+    }
+    for &i in &idx {
+        // Flip key casing on some rows to ensure case-insensitive join matches them
+        let k_b = match i % 5 {
+            0 => keys[i].to_lowercase(),
+            1 => keys[i].to_uppercase(),
+            2 => keys[i].to_uppercase(),
+            3 => keys[i].replace('Ñ', "ñ"),
+            _ => keys[i].replace('ß', "ẞ"),
+        };
+        let city_b = if i % 3 == 0 { "CÁDIZ" } else { "MADRID" };
+        let (state_b, is_mod) = if i % 100 == 0 { ("MOD", true) } else { ("ok", false) };
+        if is_mod {
+            expected_mods += 1;
+        }
+        writeln!(right, "{k_b},{city_b},{state_b},V{i}").unwrap();
+    }
+    let (_fa, a) = fixture(&left);
+    let (_fb, b) = fixture(&right);
+    let req_ci = DiffRequest {
+        case_sensitive: false,
+        key_column: Some("id".into()),
+    };
+    let fast_ci = a.diff(&b, req_ci.clone()).unwrap();
+    let disk_ci = a.diff_offline(&b, req_ci).unwrap();
+    assert_eq!(disk_ci.summary.added, fast_ci.added);
+    assert_eq!(disk_ci.summary.removed, fast_ci.removed);
+    assert_eq!(disk_ci.summary.modified, expected_mods);
+    assert_eq!(disk_ci.summary.unchanged, n as u64 - expected_mods);
+    assert_eq!(disk_ci.summary.modified, fast_ci.modified);
+    assert_eq!(disk_ci.summary.unchanged, fast_ci.unchanged);
+    assert!(!disk_ci.summary.repeated_key);
+
+    // Also test differential equivalence across all 100 modified rows.
+    let mut got_keys: Vec<String> = Vec::new();
+    let mut start = 0;
+    loop {
+        let page = disk_ci.page("all", start).unwrap();
+        if page.is_empty() {
+            break;
+        }
+        for row in &page {
+            assert_eq!(row.kind, "modified");
+            assert_eq!(row.changes.len(), 1);
+            assert_eq!(row.changes[0].column, "estado");
+            got_keys.push(row.key.to_lowercase());
+        }
+        start += page.len() as u64;
+    }
+    assert_eq!(got_keys.len() as u64, expected_mods);
+
+    // Case-folding collision (ABC and abc, plus ß and ẞ) MUST fall back safely and flag repeated_key.
+    keys[1] = "ABC".into();
+    keys[2] = "abc".into();
+    let mut col_a = String::from("id,val\n");
+    let mut col_b = String::from("id,val\n");
+    for i in 0..9000usize {
+        let k = if i == 1 {
+            "ABC".to_string()
+        } else if i == 2 {
+            "abc".to_string()
+        } else if i == 3 {
+            "ßX".to_string()
+        } else if i == 4 {
+            "ẞX".to_string()
+        } else {
+            format!("K-{i:06}")
+        };
+        writeln!(col_a, "{k},v{i}").unwrap();
+        writeln!(col_b, "{k},{}", if i == 2 { "diff" } else { "v" }).unwrap();
+    }
+    let (_fca, ca) = fixture(&col_a);
+    let (_fcb, cb) = fixture(&col_b);
+    let req_ci2 = DiffRequest {
+        case_sensitive: false,
+        key_column: Some("id".into()),
+    };
+    let fast_col = ca.diff(&cb, req_ci2.clone()).unwrap();
+    let disk_col = ca.diff_offline(&cb, req_ci2).unwrap();
+    assert!(disk_col.summary.repeated_key);
+    assert_eq!(
+        (disk_col.summary.added, disk_col.summary.removed, disk_col.summary.modified, disk_col.summary.unchanged),
+        (fast_col.added, fast_col.removed, fast_col.modified, fast_col.unchanged)
+    );
+}
+
+#[test]
+fn new13_differential_random_datasets_match_reference_engine() {
+    use std::fmt::Write as _;
+    let mut seed = 0x2017_c0de_u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed
+    };
+    let n = 8_500usize;
+    for case_sensitive in [true, false] {
+        let mut left = String::from("id,ciudad,estado,nota\n");
+        let mut right = String::from("id,ciudad,estado,nota\n");
+        let mut order: Vec<usize> = (0..n).collect();
+        for i in (1..n).rev() {
+            let j = (next() as usize) % (i + 1);
+            order.swap(i, j);
+        }
+        let mut keys = Vec::with_capacity(n);
+        for i in 0..n {
+            let k = match next() % 4 {
+                0 => format!("ID-{i:06}"),
+                1 => format!("id-{i:06}"),
+                2 => format!("İ-{i:05}"),
+                _ => format!("ñ-{i:06}"),
+            };
+            let city = if next() % 2 == 0 { "Madrid" } else { "Cádiz" };
+            let state = if next() % 2 == 0 { "OK" } else { "Pend" };
+            let note = if next() % 20 == 0 { "\"a;b\"" } else { "x" };
+            writeln!(left, "{k},{city},{state},{note}").unwrap();
+            keys.push((k, city, state, note));
+        }
+        for &i in &order {
+            let (ref k, city, state, note) = keys[i];
+            let k2 = if next() % 3 == 0 { k.to_lowercase() } else { k.to_uppercase() };
+            let city2 = if next() % 4 == 0 { city.to_uppercase() } else { city.to_owned() };
+            let state2 = if next() % 25 == 0 { "CHANGED" } else { state };
+            let note2 = if next() % 50 == 0 { "\"c;d\"" } else { note };
+            writeln!(right, "{k2},{city2},{state2},{note2}").unwrap();
+        }
+        let (_fa, a) = fixture(&left);
+        let (_fb, b) = fixture(&right);
+        let req = DiffRequest {
+            case_sensitive,
+            key_column: Some("id".into()),
+        };
+        let reference = a.diff(&b, req.clone()).unwrap();
+        let disk = a.diff_offline(&b, req).unwrap();
+        assert_eq!(
+            (disk.summary.added, disk.summary.removed, disk.summary.modified, disk.summary.unchanged),
+            (reference.added, reference.removed, reference.modified, reference.unchanged),
+            "mismatch for case_sensitive={case_sensitive}"
+        );
+        assert_eq!(disk.summary.repeated_key, reference.repeated_key);
+    }
+}

@@ -2312,3 +2312,79 @@ test('agrupar muestra importes muy pequeños con su signo y conserva los ceros',
   await expect(cells('Sur').nth(2)).toHaveText('-0,000001')
   await expect(cells('Norte').nth(2)).toHaveText('0')
 })
+
+test('NEW-10 y NEW-11: excluidas con posición y duplicados solo en B', async ({ page }) => {
+  const copied = await mockClipboard(page)
+  await openTable(page, 'Valor;Valor;Pedido\n10;20;P1\n30;40;P2\n')
+  await page.evaluate((path) => {
+    const host = (window as any).__TAURI_INTERNALS__
+    const invoke = host.invoke
+    host.invoke = (method: string, args: any) =>
+      method === 'pick' ? Promise.resolve([path]) : invoke(method, args)
+  }, process.cwd() + '/docs/pruebas-2.0.15/casos/adv_rep_b.csv')
+  const d = await analysisDialog(page, 'Comparar con otro archivo…')
+  await d.getByRole('button', { name: 'Abrir otro archivo…' }).click()
+  await d.getByLabel('Comparar Valor (columna 1)').uncheck()
+  await d.getByRole('button', { name: 'Comparar', exact: true }).click()
+  await expect(d).toContainText('Excluidas: Valor (columna 1).')
+  await d.getByRole('button', { name: 'Copiar TSV', exact: true }).click()
+  await expect.poll(async () => (await copied())[0]).toContain('Valor (columna 2)\t40\t99')
+})
+
+test('NEW-12: precisión decimal unificada en agrupar y estadísticas sin saltos en 0,0001', async ({ page }) => {
+  await openTable(
+    page,
+    [
+      'Grupo;Importe',
+      'Cero;0',
+      'CeroNeg;-0,0',
+      'Decima;0,1',
+      'Micro;0,000001',
+      'MedioMicro;0,0000005',
+      'NegMicro;-0,000001',
+      'Frontera;0,00015',
+      'DiezMil;0,100001',
+      'UnoFrac;1,000001',
+      'Grande;2892131764,17',
+    ].join('\n') + '\n',
+  )
+  const d = await analysisDialog(page, 'Agrupar por…')
+  await d.getByLabel('Agrupar por', { exact: true }).selectOption({ label: 'Grupo' })
+  await d.getByLabel('Calcular sobre', { exact: true }).selectOption({ label: 'Importe' })
+  await d.getByRole('button', { name: 'Calcular', exact: true }).click()
+  const val = (group: string) =>
+    d
+      .locator('.grouptable tbody tr')
+      .filter({ has: page.getByRole('cell', { name: group, exact: true }) })
+      .locator('td')
+      .nth(2)
+  await expect(val('Cero')).toHaveText('0')
+  await expect(val('CeroNeg')).toHaveText('0')
+  await expect(val('Decima')).toHaveText('0,1')
+  await expect(val('Micro')).toHaveText('0,000001')
+  await expect(val('MedioMicro')).toHaveText('0,0000005')
+  await expect(val('NegMicro')).toHaveText('-0,000001')
+  await expect(val('Frontera')).toHaveText('0,00015')
+  await expect(val('DiezMil')).toHaveText('0,100001')
+  await expect(val('UnoFrac')).toHaveText('1,000001')
+  await expect(val('Grande')).toHaveText('2.892.131.764,17')
+  await expect(val('Frontera')).toHaveAttribute('title', '0.00015')
+  await d.getByRole('button', { name: 'Listo' }).click()
+})
+
+test('NEW-12: estadísticas y barra de selección preservan importes pequeños', async ({ page }) => {
+  await openTable(page, 'Grupo;Importe\nA;0,000001\nB;0,000001\n')
+  await page.getByRole('button', { name: 'Importe', exact: true }).click()
+  await page.getByRole('button', { name: 'Estadísticas de columna' }).click()
+  const stats = page.getByRole('dialog')
+  await expect(stats.locator('.statcard', { hasText: 'Suma' }).locator('b')).toHaveText('0,000002')
+  await expect(stats.locator('.statcard', { hasText: 'Media' }).locator('b')).toHaveText('0,000001')
+  await expect(stats.locator('.statcard', { hasText: 'Media' }).locator('b')).toHaveAttribute('title', '0.000001')
+  await stats.getByRole('button', { name: 'Listo' }).click()
+  // Check selection summary bar (2+ selected cells)
+  const cells = page.locator('[role="gridcell"]')
+  await cells.nth(1).click()
+  await cells.nth(3).click({ modifiers: ['Shift'] })
+  await expect(page.locator('.selsummary')).toContainText('Suma 0,000002 · Media 0,000001')
+  await expect(page.locator('.selsummary')).toHaveAttribute('title', /Suma: 0\.000002/)
+})

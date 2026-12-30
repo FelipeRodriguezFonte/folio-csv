@@ -1,6 +1,7 @@
 //! Exact shortcut for snapshots whose keys occupy the same indexed blocks.
 //! No report is changed until every block and boundary has been verified.
 use super::*;
+use std::borrow::Cow;
 
 const BATCH: u64 = 8192;
 const MAX_REPLAY: usize = 8192;
@@ -15,6 +16,22 @@ struct Block {
 struct FileView<'a> {
     doc: &'a Document,
     column: usize,
+}
+
+fn fold_key<'a>(raw: &'a [u8], sensitive: bool) -> Option<Cow<'a, [u8]>> {
+    if sensitive {
+        return Some(Cow::Borrowed(raw));
+    }
+    if raw.is_ascii() {
+        return if raw.iter().any(|b| b.is_ascii_uppercase()) {
+            Some(Cow::Owned(raw.to_ascii_lowercase()))
+        } else {
+            Some(Cow::Borrowed(raw))
+        };
+    }
+    Some(Cow::Owned(
+        std::str::from_utf8(raw).ok()?.to_lowercase().into_bytes(),
+    ))
 }
 
 impl FileView<'_> {
@@ -75,18 +92,23 @@ impl FileView<'_> {
         Some(key)
     }
 
-    fn rows<'a>(&self, buf: &'a [u8], lengths: &[u8]) -> Option<Vec<(&'a [u8], usize, &'a [u8])>> {
+    fn rows<'a>(
+        &self,
+        buf: &'a [u8],
+        lengths: &[u8],
+        sensitive: bool,
+    ) -> Option<Vec<(Cow<'a, [u8]>, usize, &'a [u8])>> {
         let mut rows = Vec::with_capacity(lengths.len());
         let mut offset = 0;
         for (i, &len) in lengths.iter().enumerate() {
             let end = offset + len as usize;
             let raw = &buf[offset..end];
             offset = end;
-            let key = self.key(raw)?;
+            let key = fold_key(self.key(raw)?, sensitive)?;
             rows.push((key, i, raw));
         }
         if !rows.windows(2).all(|p| p[0].0 < p[1].0) {
-            rows.sort_unstable_by_key(|r| r.0);
+            rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             if rows.windows(2).any(|p| p[0].0 == p[1].0) {
                 return None;
             }
@@ -118,7 +140,13 @@ fn eligible(a: &Input, b: &Input) -> bool {
 
 pub(super) mod permutation;
 
-pub(super) fn verify(a: &Input, b: &Input, job: &Job, compare: bool) -> Result<Option<Vec<Pair>>> {
+pub(super) fn verify(
+    a: &Input,
+    b: &Input,
+    job: &Job,
+    compare: bool,
+    sensitive: bool,
+) -> Result<Option<Vec<Pair>>> {
     if !eligible(a, b) || (compare && a.columns != b.columns) {
         return Ok(None);
     }
@@ -152,30 +180,30 @@ pub(super) fn verify(a: &Input, b: &Input, job: &Job, compare: bool) -> Result<O
                 let Some(r) = right.load(&mut *g, start, end, &mut y)? else {
                     return Ok(None);
                 };
-                let Some(rows) = left.rows(&x, &l) else {
+                let Some(rows) = left.rows(&x, &l, sensitive) else {
                     return Ok(None);
                 };
                 let mut changed = Vec::new();
                 if left.column != right.column || l != r || x != y {
-                    let Some(other) = right.rows(&y, &r) else {
+                    let Some(other) = right.rows(&y, &r, sensitive) else {
                         return Ok(None);
                     };
-                    for (&(ka, i, ra), (kb, j, rb)) in rows.iter().zip(other) {
-                        if ka != kb {
+                    for ((ka, i, ra), (kb, j, rb)) in rows.iter().zip(other) {
+                        if ka != &kb {
                             return Ok(None);
                         }
-                        if compare && ra != rb {
+                        if compare && *ra != rb && (sensitive || !ra.eq_ignore_ascii_case(rb)) {
                             if replay.fetch_add(1, Relaxed) >= MAX_REPLAY as u64 {
                                 return Ok(None);
                             }
-                            changed.push((start + i as u64, start + j as u64));
+                            changed.push((start + *i as u64, start + j as u64));
                         }
                     }
                 }
                 Ok(Some(Block {
                     start,
-                    first: rows[0].0.to_vec(),
-                    last: rows.last().unwrap().0.to_vec(),
+                    first: rows[0].0.as_ref().to_vec(),
+                    last: rows.last().unwrap().0.as_ref().to_vec(),
                     changed,
                 }))
             };
