@@ -28,7 +28,7 @@ struct Acc {
     non_empty: u64,
     empty: u64,
     numeric_count: u64,
-    sum: f64,
+    sum: AggregateSum,
     min: Option<f64>,
     max: Option<f64>,
     counts: HashMap<String, u64>,
@@ -44,7 +44,7 @@ impl Acc {
         self.non_empty += 1;
         if let Some(n) = number(value) {
             self.numeric_count += 1;
-            self.sum += n;
+            self.sum.add(n);
             self.min = Some(self.min.map_or(n, |m| m.min(n)));
             self.max = Some(self.max.map_or(n, |m| m.max(n)));
         }
@@ -65,7 +65,7 @@ impl Acc {
         self.non_empty += other.non_empty;
         self.empty += other.empty;
         self.numeric_count += other.numeric_count;
-        self.sum += other.sum;
+        self.sum.merge(other.sum);
         if let Some(n) = other.min {
             self.min = Some(self.min.map_or(n, |m| m.min(n)));
         }
@@ -144,7 +144,7 @@ impl Document {
                     acc.non_empty = len;
                     if let Some(n) = number(value) {
                         acc.numeric_count = len;
-                        acc.sum = n * (len as f64);
+                        acc.sum.repeat(n, len);
                         acc.min = Some(n);
                         acc.max = Some(n);
                     }
@@ -362,8 +362,8 @@ fn finalize_stats(column: usize, total: u64, filtered: bool, acc: Acc) -> Column
         pairs.truncate(TOP_LIMIT);
         (unique, pairs)
     };
-    let sum = (acc.numeric_count > 0 && acc.sum.is_finite()).then_some(acc.sum);
-    let avg = sum.map(|s| s / acc.numeric_count as f64).filter(|v| v.is_finite());
+    let sum = acc.sum.result(acc.numeric_count, false);
+    let avg = acc.sum.result(acc.numeric_count, true);
     ColumnStats {
         column,
         total,

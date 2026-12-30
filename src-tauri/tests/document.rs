@@ -1807,3 +1807,26 @@ fn accuracy_capped_previews_count_only_reported_cells() {
     );
     assert!(!d.status().undo);
 }
+
+#[test]
+fn grouped_decimal_totals_keep_cents_and_micro_units() {
+    use folio_csv::engine::GroupRequest;
+    let (_file, doc) = open(
+        b"Ciudad;Importe\nMadrid;0,10\nMadrid;0,20\nVigo;-0,10\nVigo;0,100001\n",
+        Format::default(),
+    );
+    let stats = doc.stats(1).unwrap();
+    assert_eq!(stats.sum, Some(0.300001));
+    assert_eq!(stats.avg, Some(0.07500025));
+    let result = doc
+        .group_by(GroupRequest {
+            column: 0,
+            value_column: Some(1),
+            filtered_only: false,
+        })
+        .unwrap();
+    let group = |city: &str| result.groups.iter().find(|row| row.value == city).unwrap();
+    assert_eq!(group("Madrid").sum, Some(0.3));
+    assert_eq!(group("Madrid").avg, Some(0.15));
+    assert_eq!(group("Vigo").sum, Some(0.000001));
+}

@@ -363,6 +363,9 @@ mod tests {
         let _ = a.detect_diff_key(&c);
         assert!(probe.upgrade().is_none());
         let probe = seed();
+        let _ = c.detect_diff_key(&b);
+        assert!(probe.upgrade().is_none());
+        let probe = seed();
         b.close();
         assert!(probe.upgrade().is_none());
         let probe = seed();

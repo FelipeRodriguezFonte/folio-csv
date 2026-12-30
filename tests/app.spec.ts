@@ -2242,3 +2242,57 @@ test('comparar reserva id e ID antes de emparejar cabeceras por minúsculas', as
     await dialog.getByRole('button', { name: 'Cambiar configuración' }).click()
   }
 })
+
+test('comparar identifica las columnas repetidas por posición', async ({ page }) => {
+  await openTable(page, 'Valor;Valor;Pedido\n10;20;P1\n30;40;P2\n')
+  await page.evaluate((path) => {
+    const host = (window as any).__TAURI_INTERNALS__
+    const invoke = host.invoke
+    host.invoke = (method: string, args: any) =>
+      method === 'pick' ? Promise.resolve([path]) : invoke(method, args)
+  }, process.cwd() + '/docs/pruebas-2.0.15/casos/adv_rep_b.csv')
+  const d = await analysisDialog(page, 'Comparar con otro archivo…')
+  await d.getByRole('button', { name: 'Abrir otro archivo…' }).click()
+  await expect(d.getByLabel('Emparejar por', { exact: true })).toHaveValue('2')
+  await expect(d.locator('.diffchoices label')).toHaveText(['Valor (columna 1)', 'Valor (columna 2)'])
+  await d.getByLabel('Comparar Valor (columna 2)').uncheck()
+  await d.getByRole('button', { name: 'Comparar', exact: true }).click()
+  await expect(d.locator('.statcard b')).toHaveText(['0', '0', '0', '2'])
+  await d.getByText('Cambiar configuración').click()
+  await d.getByLabel('Comparar Valor (columna 2)').check()
+  await d.getByLabel('Comparar Valor (columna 1)').uncheck()
+  await d.getByRole('button', { name: 'Comparar', exact: true }).click()
+  await expect(d.locator('.statcard b')).toHaveText(['0', '0', '1', '1'])
+  await expect(d.locator('tbody')).toContainText('Valor (columna 2)')
+})
+
+test('comparar sale de la espera si falla la lectura de B y permite sustituirlo', async ({ page }) => {
+  await page.evaluate((paths) => {
+    const w = window as any
+    const engine = w.engine
+    const host = w.__TAURI_INTERNALS__
+    const invoke = host.invoke
+    host.invoke = (method: string, args: any) =>
+      method === 'pick' ? Promise.resolve([paths.shift()]) : invoke(method, args)
+    w.detections = 0
+    w.engine = async (req: any) => {
+      if (req.action === 'detect_diff_key') w.detections++
+      const result = await engine(req)
+      if (req.action === 'open' && req.path.endsWith('/A.csv')) {
+        result.data.info.status.ready = false
+        result.data.info.status.error = 'Error de lectura simulado'
+      }
+      return result
+    }
+  }, ['A.csv', 'B-orden.csv'].map((name) => process.cwd() + '/docs/pruebas-2.0.15/casos/' + name))
+  const d = await analysisDialog(page, 'Comparar con otro archivo…')
+  await d.getByRole('button', { name: 'Abrir segundo archivo…' }).click()
+  await expect(d.getByRole('alert')).toContainText('Error de lectura simulado')
+  await expect(d.getByText(/Esperando a que|Buscando una clave/)).toHaveCount(0)
+  await expect(d.getByRole('button', { name: 'Comparar', exact: true })).toBeDisabled()
+  expect(await page.evaluate(() => (window as any).detections)).toBe(0)
+  await d.getByRole('button', { name: 'Abrir otro archivo…' }).click()
+  await expect(d.getByRole('alert')).toHaveCount(0)
+  await expect(d.getByRole('button', { name: 'Comparar', exact: true })).toBeEnabled()
+  expect(await page.evaluate(() => (window as any).detections)).toBe(1)
+})

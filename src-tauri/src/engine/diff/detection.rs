@@ -124,6 +124,7 @@ fn candidate<'a>(a: &mut Input<'a>, b: &mut Input<'a>, job: &Job) -> Result<Scan
 impl Document {
     pub fn detect_diff_key(&self, other: &Document) -> Result<Option<usize>> {
         permutation::invalidate(self);
+        permutation::invalidate(other);
         let job = Job {
             a: self,
             b: other,

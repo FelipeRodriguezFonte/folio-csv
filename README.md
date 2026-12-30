@@ -105,7 +105,9 @@ En el modo en disco, **Todas**, **Modificadas**, **Añadidas** y **Eliminadas** 
 
 El proceso es local y admite cancelación. Prevé espacio libre en el volumen temporal del sistema para la ordenación y el informe, y en el destino para la exportación. El espacio necesario depende de las columnas comunes y del número y tamaño de los cambios. Al cancelar una comparación o cerrar su informe, Folio elimina los temporales. Si quieres conservar el resultado, expórtalo antes de cambiar los criterios o cerrar la ventana.
 
-En 2.0.13, al cerrar cualquiera de los documentos o iniciar una nueva detección se descarta la correspondencia anterior. El motor conserva una sola pareja y limita a 1,5 GiB la ventana de datos del primer archivo. La memoria residente del proceso puede superar ese tamaño. **Copiar página TSV** y **Copiar TSV** utilizan las mismas cinco columnas que la exportación, con una línea lógica por celda distinta.
+Desde 2.0.15, al comparar archivos, las cabeceras repetidas indican su posición empezando por 1. Si falla la lectura del segundo archivo, puedes elegir otro en el mismo diálogo. La agrupación, las estadísticas y las tablas dinámicas acumulan en unidades enteras los valores que se pueden representar exactamente a escala de seis decimales dentro del rango admitido. Para el resto usan suma compensada. El resultado final sigue siendo de coma flotante.
+
+Al cerrar cualquiera de los documentos o iniciar una nueva detección que comparte uno de ellos se descarta la correspondencia anterior. El motor conserva una sola pareja y limita a 1,5 GiB la ventana de datos del primer archivo. La memoria residente del proceso puede superar ese tamaño. **Copiar página TSV** y **Copiar TSV** utilizan las mismas cinco columnas que la exportación, con una línea lógica por celda distinta.
 
 ### Opciones avanzadas y comparación visual (1.2.0)
 

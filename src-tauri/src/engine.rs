@@ -1,4 +1,6 @@
 use crate::filter::{self, Query};
+mod aggregate_sum;
+use aggregate_sum::AggregateSum;
 mod analytics;
 mod audit;
 mod combine;

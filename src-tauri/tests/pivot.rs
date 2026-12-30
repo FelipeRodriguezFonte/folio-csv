@@ -442,3 +442,28 @@ fn edge6_constant_histogram_label_retains_value_and_normalizes_zero() {
         assert_eq!(chart["series"][0]["count"], 2);
     }
 }
+
+#[test]
+fn pivot_retains_decimal_totals_across_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::default();
+    let id = open_doc(&ws, dir.path(), "decimal.csv", "City,Value\nA,0.1\nB,0.2\n");
+    for (agg, expected) in [("sum", 0.3), ("avg", 0.15)] {
+        let pivot = ws
+            .dispatch(Action::Pivot {
+                id,
+                options: PivotRequest {
+                    row_column: 0,
+                    col_column: None,
+                    value_column: Some(1),
+                    agg: agg.into(),
+                    filtered: false,
+                    top_rows: 10,
+                    top_cols: 10,
+                    sort_by: "value_desc".into(),
+                },
+            })
+            .unwrap();
+        assert_eq!(pivot["grandTotal"].as_f64(), Some(expected));
+    }
+}

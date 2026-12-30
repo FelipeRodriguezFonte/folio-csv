@@ -14,7 +14,7 @@ struct AggAcc {
     count: u64,
     non_empty: u64,
     numeric_count: u64,
-    sum: f64,
+    sum: AggregateSum,
     min: Option<f64>,
     max: Option<f64>,
 }
@@ -30,7 +30,7 @@ impl AggAcc {
         if let Some(n) = number(v) {
             if n.is_finite() {
                 self.numeric_count += 1;
-                self.sum += n;
+                self.sum.add(n);
                 self.min = Some(self.min.map_or(n, |m| m.min(n)));
                 self.max = Some(self.max.map_or(n, |m| m.max(n)));
             }
@@ -41,7 +41,7 @@ impl AggAcc {
         self.count += other.count;
         self.non_empty += other.non_empty;
         self.numeric_count += other.numeric_count;
-        self.sum += other.sum;
+        self.sum.merge(other.sum);
         if let Some(n) = other.min {
             self.min = Some(self.min.map_or(n, |m| m.min(n)));
         }
@@ -54,14 +54,8 @@ impl AggAcc {
         match agg {
             "count" => Some(self.count as f64),
             "count_non_empty" => Some(self.non_empty as f64),
-            "sum" => (self.numeric_count > 0 && self.sum.is_finite()).then_some(self.sum),
-            "avg" => {
-                if self.numeric_count == 0 || !self.sum.is_finite() {
-                    return None;
-                }
-                let a = self.sum / self.numeric_count as f64;
-                a.is_finite().then_some(a)
-            }
+            "sum" => self.sum.result(self.numeric_count, false),
+            "avg" => self.sum.result(self.numeric_count, true),
             "min" => self.min,
             "max" => self.max,
             _ => None,

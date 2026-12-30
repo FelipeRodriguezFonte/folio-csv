@@ -74,6 +74,7 @@ type Recipe = { name: string; settings: Settings; disk: boolean }
 export function ComparisonOptions({
   a,
   b,
+  labelsA,
   settings: s,
   change,
   disk,
@@ -81,6 +82,7 @@ export function ComparisonOptions({
 }: {
   a: Doc
   b: Doc
+  labelsA: string[]
   settings: Settings
   change: (s: Settings) => void
   disk: boolean
@@ -247,7 +249,7 @@ export function ComparisonOptions({
         {filtered.slice(page * 25, (page + 1) * 25).map(({ i, name }) => (
           <div key={i}>
             <input
-              aria-label={'Clave ' + name}
+              aria-label={'Clave ' + labelsA[i]}
               type="checkbox"
               disabled={s.mapping[i] < 0}
               checked={s.keys.includes(i)}
@@ -259,7 +261,7 @@ export function ComparisonOptions({
               {i + 1}. {name}
             </span>
             <select
-              aria-label={'Emparejar ' + name}
+              aria-label={'Emparejar ' + labelsA[i]}
               value={s.mapping[i]}
               onChange={(e) => mapColumn(i, Number(e.target.value))}
             >
@@ -319,12 +321,16 @@ export function diffSegments(
 }
 
 export function ComparedRow({
+  labelsA,
+  labelsB,
   row,
   a,
   b,
   result,
   onJump,
 }: {
+  labelsA: string[]
+  labelsB: string[]
   row: DiffRow
   a: Doc
   b: Doc
@@ -401,14 +407,14 @@ export function ComparedRow({
       </td>
       <td className="diffpair" colSpan={2}>
         {values.map((c) => {
-          const nameB = b.info.columns[c.columnB - 1].name
+          const nameB = labelsB[c.columnB - 1]
           const highlight = changed.has(c.columnA)
           const inline = highlight && row.rowA !== null && row.rowB !== null && c.before !== '' && c.after !== ''
           const segs = inline ? diffSegments(c.before, c.after) : null
           return (
             <div className="pairline" key={c.columnA}>
               <div className={highlight && row.rowA ? 'oldvalue' : ''}>
-                <small>{c.column}</small>
+                <small>{labelsA[c.columnA - 1]}</small>
                 {row.rowA ? (
                   segs ? (
                     segs.left.map(([text, diff], idx) =>

@@ -72,7 +72,7 @@ pub struct TransformRequest {
 struct GroupAcc {
     count: u64,
     numeric_count: u64,
-    sum: f64,
+    sum: AggregateSum,
     min: Option<f64>,
     max: Option<f64>,
 }
@@ -82,7 +82,7 @@ impl GroupAcc {
         self.count += 1;
         if let Some(n) = value {
             self.numeric_count += 1;
-            self.sum += n;
+            self.sum.add(n);
             self.min = Some(self.min.map_or(n, |m| m.min(n)));
             self.max = Some(self.max.map_or(n, |m| m.max(n)));
         }
@@ -91,7 +91,7 @@ impl GroupAcc {
     fn merge(&mut self, other: GroupAcc) {
         self.count += other.count;
         self.numeric_count += other.numeric_count;
-        self.sum += other.sum;
+        self.sum.merge(other.sum);
         if let Some(n) = other.min {
             self.min = Some(self.min.map_or(n, |m| m.min(n)));
         }
@@ -305,13 +305,13 @@ impl Document {
             .entries
             .into_iter()
             .map(|(value, acc)| {
-                let sum = (acc.numeric_count > 0 && acc.sum.is_finite()).then_some(acc.sum);
+                let sum = acc.sum.result(acc.numeric_count, false);
                 GroupRow {
                     value,
                     count: acc.count,
                     numeric_count: acc.numeric_count,
                     sum,
-                    avg: sum.map(|n| n / acc.numeric_count as f64),
+                    avg: acc.sum.result(acc.numeric_count, true),
                     min: acc.min,
                     max: acc.max,
                 }

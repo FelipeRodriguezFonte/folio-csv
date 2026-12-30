@@ -1,5 +1,5 @@
 import { automatic, asRules, ComparisonOptions, ComparedRow, type Settings } from './ComparisonOptions'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { AlertTriangle, ChevronLeft, ChevronRight, FolderOpen, GitCompareArrows } from 'lucide-react'
 import { Dialog } from './controls'
@@ -15,6 +15,16 @@ const filters = [
   ['added', 'Añadidas'],
   ['removed', 'Eliminadas'],
 ] as const
+
+function comparisonLabels(columns: Doc['info']['columns']) {
+  const seen = new Set<string>()
+  const repeated = new Set<string>()
+  for (const { name } of columns) {
+    if (seen.has(name)) repeated.add(name)
+    seen.add(name)
+  }
+  return columns.map(({ name }, i) => (repeated.has(name) ? name + ' (columna ' + (i + 1) + ')' : name))
+}
 
 export function CompareDialog({
   doc,
@@ -53,10 +63,13 @@ export function CompareDialog({
   const [detected, setDetected] = useState<number | null>()
   const skipDetection = useRef<() => void>(() => {})
   const otherReady = otherDoc?.info.status.ready
-  const detecting = !!otherDoc && detected === undefined
+  const otherError = otherDoc?.info.status.error
+  const detecting = !!otherDoc && !otherError && detected === undefined
+  const labelsA = useMemo(() => comparisonLabels(doc.info.columns), [doc.info.columns])
+  const labelsB = useMemo(() => comparisonLabels(otherDoc?.info.columns ?? []), [otherDoc?.info.columns])
   useEffect(() => {
     setDetected(undefined)
-    if (!otherReady || !otherDoc) return
+    if (!otherReady || !otherDoc || otherError) return
     let pending = true
     const stop = () => {
       if (!pending) return
@@ -85,7 +98,7 @@ export function CompareDialog({
       stop()
       skipDetection.current = () => {}
     }
-  }, [doc.id, otherDoc?.id, otherReady])
+  }, [doc.id, otherDoc?.id, otherReady, otherError])
   const paired = mapping.filter((i) => i >= 0).length
   const selectedFields = settings.fields && new Set(settings.fields)
   const fieldCount = mapping.filter(
@@ -93,7 +106,7 @@ export function CompareDialog({
   ).length
   const suggested = result?.suggestedKey
   const review = suggested != null && !keepKeys
-  const keyNames = keys.map((i) => doc.info.columns[i].name).join(' + ')
+  const keyNames = keys.map((i) => labelsA[i]).join(' + ')
   const aRows = doc.info.status.total
   const bRows = otherDoc?.info.status.total ?? 0
   const disk = diskChoice ?? Math.max(aRows, bRows) > 200_000
@@ -326,12 +339,11 @@ export function CompareDialog({
             </div>
             <div>
               <strong>B · Nueva versión</strong>
-              {otherDoc && (
+              {otherDoc && !otherError && (
                 <span className="hint" role="status">
-                  {otherDoc.info.status.error ||
-                    (otherDoc.info.status.ready
+                  {otherDoc.info.status.ready
                       ? n(bRows) + ' filas · ' + n(otherDoc.info.columns.length) + ' columnas'
-                      : 'Leyendo el archivo…')}
+                      : 'Leyendo el archivo…'}
                 </span>
               )}
               {otherDoc && (
@@ -369,7 +381,12 @@ export function CompareDialog({
             {error}
           </div>
         )}
-        {otherDoc && (
+        {otherError && (
+          <div className="readwarning" role="alert">
+            No se pudo leer el archivo B. {otherError} Elige otro archivo para continuar.
+          </div>
+        )}
+        {otherDoc && !otherError && (
           <>
             {!result ? (
               <>
@@ -390,11 +407,11 @@ export function CompareDialog({
                           {keyNames}
                         </option>
                       )}
-                      {doc.info.columns.map(
-                        (c, i) =>
+                      {labelsA.map(
+                        (name, i) =>
                           mapping[i] >= 0 && (
                             <option key={i} value={i}>
-                              {c.name}
+                              {name}
                             </option>
                           ),
                       )}
@@ -457,8 +474,8 @@ export function CompareDialog({
                       </button>
                     </div>
                     <div className="diffchoices">
-                      {doc.info.columns.map(
-                        ({ name }, i) =>
+                      {labelsA.map(
+                        (name, i) =>
                           mapping[i] >= 0 &&
                           !keys.includes(i) && (
                             <label key={i} className="check">
@@ -498,6 +515,7 @@ export function CompareDialog({
                       key={otherDoc.id}
                       a={doc}
                       b={otherDoc}
+                      labelsA={labelsA}
                       settings={settings}
                       change={change}
                       disk={disk}
@@ -541,7 +559,7 @@ export function CompareDialog({
                   {review && (
                     <>
                       {' '}
-                      «{doc.info.columns[suggested].name}» es única y coincide fila por fila en ambos
+                      «{labelsA[suggested]}» es única y coincide fila por fila en ambos
                       archivos.
                     </>
                   )}
@@ -561,7 +579,7 @@ export function CompareDialog({
                     })
                   }
                 >
-                  Comparar por {doc.info.columns[suggested].name}
+                  Comparar por {labelsA[suggested]}
                 </button>
                 <button className="btn" onClick={() => setKeepKeys(true)}>
                   Ver resultado con la clave repetida
@@ -757,6 +775,8 @@ export function CompareDialog({
                                 key={i}
                                 a={doc}
                                 b={otherDoc}
+                                labelsA={labelsA}
+                                labelsB={labelsB}
                                 row={row}
                                 result={result}
                                 onJump={busy ? undefined : onJump}
