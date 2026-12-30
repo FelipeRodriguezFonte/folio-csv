@@ -23,7 +23,32 @@ function comparisonLabels(columns: Doc['info']['columns']) {
     if (seen.has(name)) repeated.add(name)
     seen.add(name)
   }
-  return columns.map(({ name }, i) => (repeated.has(name) ? name + ' (columna ' + (i + 1) + ')' : name))
+  const labels = columns.map(({ name }, i) =>
+    repeated.has(name) ? `${name} (columna ${i + 1})` : name,
+  )
+  // Resolve collisions between literal headers (e.g. "Valor (columna 2)") and generated labels.
+  for (;;) {
+    const counts = new Map<string, number>()
+    for (const label of labels) counts.set(label, (counts.get(label) ?? 0) + 1)
+    const collisions = labels
+      .map((label, i) => ({ label, i }))
+      .filter(
+        ({ label, i }) =>
+          (counts.get(label) ?? 0) > 1 && label !== `${columns[i].name} (columna ${i + 1})`,
+      )
+    if (!collisions.length) break
+    for (const { i } of collisions) labels[i] = `${labels[i]} (columna ${i + 1})`
+  }
+  for (;;) {
+    const counts = new Map<string, number>()
+    for (const label of labels) counts.set(label, (counts.get(label) ?? 0) + 1)
+    const extra = labels
+      .map((label, i) => ({ label, i }))
+      .filter(({ label }) => (counts.get(label) ?? 0) > 1)
+    if (!extra.length) break
+    for (const { i } of extra) labels[i] = `${labels[i]} (columna ${i + 1})`
+  }
+  return labels
 }
 
 export function CompareDialog({

@@ -1,0 +1,6 @@
+Pedido;Ciudad;Estado;Importe
+P01;madrid;Entregado;10
+P02;madrid;Pendiente;20
+P03;cádiz;Devuelto;30
+P04;cádiz;Pendiente;40
+P05;oviedo;Entregado;50

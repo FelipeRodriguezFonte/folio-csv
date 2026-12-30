@@ -2388,3 +2388,26 @@ test('NEW-12: estadísticas y barra de selección preservan importes pequeños',
   await expect(page.locator('.selsummary')).toContainText('Suma 0,000002 · Media 0,000001')
   await expect(page.locator('.selsummary')).toHaveAttribute('title', /Suma: 0\.000002/)
 })
+
+test('NEW-11 (caso 51): duplicados solo en B con etiquetas separadas y flecha en TSV', async ({ page }) => {
+  const copied = await mockClipboard(page)
+  await openTable(page, 'Pedido;Valor\nP1;20\nP2;40\n')
+  await page.evaluate((path) => {
+    const host = (window as any).__TAURI_INTERNALS__
+    const invoke = host.invoke
+    host.invoke = (method: string, args: any) =>
+      method === 'pick' ? Promise.resolve([path]) : invoke(method, args)
+  }, process.cwd() + '/docs/pruebas-2.0.17/casos/b_dup_b.csv')
+  const d = await analysisDialog(page, 'Comparar con otro archivo…')
+  await d.getByRole('button', { name: 'Abrir otro archivo…' }).click()
+  await expect(d.getByLabel('Emparejar por', { exact: true })).toHaveValue('0')
+  await d.locator('summary').click()
+  await d.getByLabel('Emparejar Valor', { exact: true }).selectOption('2')
+  await d.getByRole('button', { name: 'Comparar', exact: true }).click()
+  await expect(d.locator('.statcard b')).toHaveText(['0', '0', '1', '1'])
+  await expect(d).toContainText('Valor (columna 2)')
+  await expect(d.locator('tbody')).toContainText('Valor')
+  await expect(d.locator('tbody')).toContainText('Valor (columna 3)')
+  await d.getByRole('button', { name: 'Copiar TSV', exact: true }).click()
+  await expect.poll(async () => (await copied())[0]).toContain('Valor → Valor (columna 3)\t40\t99')
+})

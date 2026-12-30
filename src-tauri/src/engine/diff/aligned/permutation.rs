@@ -68,6 +68,7 @@ struct Entry {
 
 // Exact-case sort order equals case-folded sort order when every non-zero key byte is ASCII
 // and either no byte is in a..=z or '['..='`', or no byte is in A..=Z.
+#[cfg(test)]
 fn is_case_folded_order_invariant(entries: &[Entry]) -> bool {
     let (no_lower, no_upper) = entries
         .par_chunks(ROWS)
@@ -99,12 +100,19 @@ fn is_case_folded_order_invariant(entries: &[Entry]) -> bool {
     no_lower || no_upper
 }
 
-fn sorted(view: &FileView, n: usize, job: &Job, sensitive: bool) -> Result<Option<Vec<Entry>>> {
+fn sorted(
+    view: &FileView,
+    n: usize,
+    job: &Job,
+    sensitive: bool,
+) -> Result<Option<(Vec<Entry>, bool)>> {
     let mut entries = Vec::new();
     if entries.try_reserve_exact(n).is_err() {
         return Ok(None);
     }
     entries.resize(n, Entry::default());
+    let no_lower = AtomicBool::new(sensitive);
+    let no_upper = AtomicBool::new(sensitive);
     let valid = entries
         .par_chunks_mut(ROWS)
         .enumerate()
@@ -122,6 +130,8 @@ fn sorted(view: &FileView, n: usize, job: &Job, sensitive: bool) -> Result<Optio
                 return Ok(false);
             };
             let mut at = 0;
+            let mut chunk_no_lower = sensitive;
+            let mut chunk_no_upper = sensitive;
             for (i, (entry, len)) in chunk.iter_mut().zip(lengths).enumerate() {
                 let end = at + len as usize;
                 let Some(key) = view.key(&bytes[at..end]) else {
@@ -133,7 +143,23 @@ fn sorted(view: &FileView, n: usize, job: &Job, sensitive: bool) -> Result<Optio
                         return Ok(false);
                     }
                     entry.key[..key.len()].copy_from_slice(key);
-                    if !sensitive {
+                    if sensitive {
+                        if chunk_no_lower || chunk_no_upper {
+                            for &b in key {
+                                if !b.is_ascii() {
+                                    chunk_no_lower = false;
+                                    chunk_no_upper = false;
+                                    break;
+                                }
+                                if b.is_ascii_lowercase() || (91..=96).contains(&b) {
+                                    chunk_no_lower = false;
+                                }
+                                if b.is_ascii_uppercase() {
+                                    chunk_no_upper = false;
+                                }
+                            }
+                        }
+                    } else {
                         entry.key[..key.len()].make_ascii_lowercase();
                     }
                 } else {
@@ -150,6 +176,14 @@ fn sorted(view: &FileView, n: usize, job: &Job, sensitive: bool) -> Result<Optio
                 entry.row = (start + i) as u32;
                 at = end;
             }
+            if sensitive {
+                if !chunk_no_lower {
+                    no_lower.store(false, Relaxed);
+                }
+                if !chunk_no_upper {
+                    no_upper.store(false, Relaxed);
+                }
+            }
             Ok(true)
         })
         .try_reduce(|| true, |x, y| Ok(x && y))?;
@@ -161,7 +195,9 @@ fn sorted(view: &FileView, n: usize, job: &Job, sensitive: bool) -> Result<Optio
         entries.par_sort_unstable_by(|x, y| x.key.cmp(&y.key));
     }
     job.check()?;
-    Ok(Some(entries))
+    let case_folded_exact =
+        !sensitive || no_lower.load(Relaxed) || no_upper.load(Relaxed);
+    Ok(Some((entries, case_folded_exact)))
 }
 
 fn build(a: &Input, b: &Input, job: &Job, sensitive: bool) -> Result<Option<Arc<Mapping>>> {
@@ -198,7 +234,7 @@ fn build(a: &Input, b: &Input, job: &Job, sensitive: bool) -> Result<Option<Arc<
             )
         },
     );
-    let (Some(left), Some(right)) = (left?, right?) else {
+    let (Some((left, case_folded_exact)), Some((right, _))) = (left?, right?) else {
         return Ok(None);
     };
     if !left.par_iter().zip(&right).all(|(x, y)| x.key == y.key)
@@ -206,7 +242,6 @@ fn build(a: &Input, b: &Input, job: &Job, sensitive: bool) -> Result<Option<Arc<
     {
         return Ok(None);
     }
-    let case_folded_exact = !sensitive || is_case_folded_order_invariant(&left);
     let mut positions = Vec::new();
     if positions.try_reserve_exact(n).is_err() {
         return Ok(None);
@@ -333,6 +368,8 @@ fn compare_window(
         doc: job.b,
         column: mapping.columns.1,
     };
+    // An ASCII alphabetic delimiter changes meaning when folded (e.g. 'X' vs 'x').
+    let ascii_fold_safe = !left.doc.delimiter.raw[0].is_ascii_alphabetic();
     // Read one side into memory. Stream the other in indexed blocks, comparing
     // raw bytes exactly. Replay only mismatches through the normal CSV reader.
     let records = window
@@ -395,7 +432,9 @@ fn compare_window(
                 let i = row as usize % ROWS;
                 let raw = &record.data[record.ends[i] as usize..record.ends[i + 1] as usize];
                 let other = &data[at..end];
-                if raw != other && (sensitive || !raw.eq_ignore_ascii_case(other)) {
+                if raw != other
+                    && (sensitive || !ascii_fold_safe || !raw.eq_ignore_ascii_case(other))
+                {
                     if count.fetch_add(1, Relaxed) >= MAX_CHANGES as u64 {
                         break;
                     }

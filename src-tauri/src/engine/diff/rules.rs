@@ -144,26 +144,24 @@ impl DiffRules {
             summary.common_columns.push(a.names[i].clone());
             summary.column_pairs.push([i, j]);
         }
-        let counts_a = name_counts(&a.names);
-        let counts_b = name_counts(&b.names);
+        let labels_a = column_labels(&a.names);
+        let labels_b = column_labels(&b.names);
         let ignored: Vec<_> = automatic
             .into_iter()
             .filter(|[i, j]| !used_a.contains(i) && !used_b.contains(j))
             .collect();
         for [i, j] in ignored {
-            summary
-                .ignored_columns
-                .push(disambiguated_name(&a.names, &counts_a, i));
+            summary.ignored_columns.push(labels_a[i].clone());
             used_a.insert(i);
             used_b.insert(j);
         }
         summary.only_in_a = (0..a.names.len())
             .filter(|i| !used_a.contains(i))
-            .map(|i| disambiguated_name(&a.names, &counts_a, i))
+            .map(|i| labels_a[i].clone())
             .collect();
         summary.only_in_b = (0..b.names.len())
             .filter(|j| !used_b.contains(j))
-            .map(|j| disambiguated_name(&b.names, &counts_b, j))
+            .map(|j| labels_b[j].clone())
             .collect();
         let mut keys = Vec::new();
         if self.keys.is_empty() {

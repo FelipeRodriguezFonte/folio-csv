@@ -1026,24 +1026,24 @@ fn new13_differential_random_datasets_match_reference_engine() {
         }
         let mut keys = Vec::with_capacity(n);
         for i in 0..n {
-            let k = match next() % 4 {
+            let k = match (next() >> 32) % 4 {
                 0 => format!("ID-{i:06}"),
                 1 => format!("id-{i:06}"),
                 2 => format!("İ-{i:05}"),
                 _ => format!("ñ-{i:06}"),
             };
-            let city = if next() % 2 == 0 { "Madrid" } else { "Cádiz" };
-            let state = if next() % 2 == 0 { "OK" } else { "Pend" };
-            let note = if next() % 20 == 0 { "\"a;b\"" } else { "x" };
+            let city = if (next() >> 32) % 2 == 0 { "Madrid" } else { "Cádiz" };
+            let state = if (next() >> 32) % 2 == 0 { "OK" } else { "Pend" };
+            let note = if (next() >> 32) % 20 == 0 { "\"a;b\"" } else { "x" };
             writeln!(left, "{k},{city},{state},{note}").unwrap();
             keys.push((k, city, state, note));
         }
         for &i in &order {
             let (ref k, city, state, note) = keys[i];
-            let k2 = if next() % 3 == 0 { k.to_lowercase() } else { k.to_uppercase() };
-            let city2 = if next() % 4 == 0 { city.to_uppercase() } else { city.to_owned() };
-            let state2 = if next() % 25 == 0 { "CHANGED" } else { state };
-            let note2 = if next() % 50 == 0 { "\"c;d\"" } else { note };
+            let k2 = if (next() >> 32) % 3 == 0 { k.to_lowercase() } else { k.to_uppercase() };
+            let city2 = if (next() >> 32) % 4 == 0 { city.to_uppercase() } else { city.to_owned() };
+            let state2 = if (next() >> 32) % 25 == 0 { "CHANGED" } else { state };
+            let note2 = if (next() >> 32) % 50 == 0 { "\"c;d\"" } else { note };
             writeln!(right, "{k2},{city2},{state2},{note2}").unwrap();
         }
         let (_fa, a) = fixture(&left);
@@ -1061,4 +1061,80 @@ fn new13_differential_random_datasets_match_reference_engine() {
         );
         assert_eq!(disk.summary.repeated_key, reference.repeated_key);
     }
+}
+
+#[test]
+fn new13_alphabetic_delimiter_never_skips_shifted_fields() {
+    use std::fmt::Write as _;
+    let open_sep = |text: &str, sep: &str| {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+        let format = Format {
+            separator: Some(sep.into()),
+            ..Default::default()
+        };
+        let doc = Document::open(Some(file.path().to_path_buf()), format).unwrap();
+        while !doc.status().ready {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        (file, doc)
+    };
+    for (n, sep, reverse) in [
+        (8_191usize, "X", false),
+        (8_192usize, "X", false),
+        (8_192usize, "x", false),
+        (9_000usize, "X", false),
+        (9_000usize, "X", true),
+    ] {
+        let other_sep = if sep == "X" { "x" } else { "X" };
+        let mut left = format!("ID{sep}V{sep}W\n");
+        let mut right = left.clone();
+        for i in 0..n {
+            writeln!(left, "{i}{sep}ab{sep}cd{other_sep}ef").unwrap();
+        }
+        let rows: Vec<usize> = if reverse { (0..n).rev().collect() } else { (0..n).collect() };
+        for i in rows {
+            if i == 5 {
+                writeln!(right, "{i}{sep}ab{other_sep}cd{sep}ef").unwrap();
+            } else {
+                writeln!(right, "{i}{sep}ab{sep}cd{other_sep}ef").unwrap();
+            }
+        }
+        let (_fa, a) = open_sep(&left, sep);
+        let (_fb, b) = open_sep(&right, sep);
+        let req = DiffRequest {
+            case_sensitive: false,
+            key_column: Some("ID".into()),
+        };
+        let quick = a.diff(&b, req.clone()).unwrap();
+        let disk = a.diff_offline(&b, req).unwrap();
+        assert_eq!(quick.modified, 1, "quick n={n} sep={sep} rev={reverse}");
+        assert_eq!(disk.summary.modified, 1, "disk n={n} sep={sep} rev={reverse}");
+        assert_eq!(disk.summary.unchanged, n as u64 - 1);
+        let row = &disk.page("all", 0).unwrap()[0];
+        assert_eq!(row.changes.len(), 2);
+        assert_eq!(row.changes[0].after, format!("ab{other_sep}cd"));
+        assert_eq!(row.changes[1].before, format!("cd{other_sep}ef"));
+    }
+}
+
+#[test]
+fn new10_11_literal_column_suffix_never_collides() {
+    let (_fa, a) = fixture("ID,Valor,Valor,Valor (columna 2)\nP1,10,20,30\n");
+    let (_fb, b) = fixture("ID,Valor,Valor,Valor (columna 2)\nP1,11,20,31\n");
+    let req = DiffRequest {
+        case_sensitive: true,
+        key_column: Some("ID".into()),
+    };
+    let quick = a.diff(&b, req.clone()).unwrap();
+    let disk = a.diff_offline(&b, req).unwrap();
+    let qcols: Vec<&str> = quick.samples[0].changes.iter().map(|c| c.column.as_str()).collect();
+    let dpage = disk.page("all", 0).unwrap();
+    let dcols: Vec<&str> = dpage[0]
+        .changes
+        .iter()
+        .map(|c| c.column.as_str())
+        .collect();
+    assert_eq!(qcols, vec!["Valor (columna 2)", "Valor (columna 2) (columna 4)"]);
+    assert_eq!(dcols, vec!["Valor (columna 2)", "Valor (columna 2) (columna 4)"]);
 }

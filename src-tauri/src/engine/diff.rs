@@ -63,25 +63,64 @@ pub struct DiffResult {
     pub suggested_key: Option<usize>,
 }
 
-pub(super) fn name_counts(names: &[String]) -> HashMap<&str, usize> {
+pub(super) fn column_labels(names: &[String]) -> Vec<String> {
     let mut counts = HashMap::new();
     for name in names {
         *counts.entry(name.as_str()).or_insert(0usize) += 1;
     }
-    counts
-}
-
-pub(super) fn disambiguated_name(
-    names: &[String],
-    counts: &HashMap<&str, usize>,
-    index: usize,
-) -> String {
-    let name = &names[index];
-    if counts.get(name.as_str()).copied().unwrap_or(0) > 1 {
-        format!("{name} (columna {})", index + 1)
-    } else {
-        name.clone()
+    let mut labels: Vec<String> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            if counts[name.as_str()] > 1 {
+                format!("{name} (columna {})", i + 1)
+            } else {
+                name.clone()
+            }
+        })
+        .collect();
+    // Resolve collisions between literal headers (e.g. "Valor (columna 2)") and generated labels.
+    loop {
+        let mut label_counts = HashMap::new();
+        for label in &labels {
+            *label_counts.entry(label.as_str()).or_insert(0usize) += 1;
+        }
+        let collisions: Vec<usize> = labels
+            .iter()
+            .enumerate()
+            .filter(|(i, label)| {
+                label_counts[label.as_str()] > 1
+                    && label.as_str() != format!("{} (columna {})", names[*i], i + 1)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if collisions.is_empty() {
+            break;
+        }
+        for i in collisions {
+            labels[i] = format!("{} (columna {})", labels[i], i + 1);
+        }
     }
+    // Safety net for contrived multi-collision names that already end in their own "(columna N)".
+    loop {
+        let mut label_counts = HashMap::new();
+        for label in &labels {
+            *label_counts.entry(label.as_str()).or_insert(0usize) += 1;
+        }
+        let extra: Vec<usize> = labels
+            .iter()
+            .enumerate()
+            .filter(|(_, label)| label_counts[label.as_str()] > 1)
+            .map(|(i, _)| i)
+            .collect();
+        if extra.is_empty() {
+            break;
+        }
+        for i in extra {
+            labels[i] = format!("{} (columna {})", labels[i], i + 1);
+        }
+    }
+    labels
 }
 
 // Reserve exact matches globally before using case-insensitive fallbacks.
@@ -242,20 +281,18 @@ impl Comparison {
             None
         };
         // Count the full source and target schemas even if only one duplicate is selected.
-        let counts_a = name_counts(&a.names);
-        let counts_b = name_counts(&b.names);
+        let labels_a = column_labels(&a.names);
+        let labels_b = column_labels(&b.names);
         let cell_labels = summary
             .column_pairs
             .iter()
             .map(|&[i, j]| {
-                let dup_a = counts_a.get(a.names[i].as_str()).copied().unwrap_or(0) > 1;
-                let dup_b = counts_b.get(b.names[j].as_str()).copied().unwrap_or(0) > 1;
-                let label_a = disambiguated_name(&a.names, &counts_a, i);
-                let label_b = disambiguated_name(&b.names, &counts_b, j);
+                let dup_a = labels_a[i] != a.names[i];
+                let dup_b = labels_b[j] != b.names[j];
                 if dup_b && (!dup_a || i != j || a.names[i] != b.names[j]) {
-                    format!("{label_a} → {label_b}")
+                    format!("{} → {}", labels_a[i], labels_b[j])
                 } else {
-                    label_a
+                    labels_a[i].clone()
                 }
             })
             .collect();

@@ -159,6 +159,8 @@ pub(super) fn verify(
         doc: b.doc,
         column: b.keys[0],
     };
+    // An ASCII alphabetic delimiter changes meaning when folded (e.g. 'X' vs 'x').
+    let ascii_fold_safe = !left.doc.delimiter.raw[0].is_ascii_alphabetic();
     let cursor = AtomicU64::new(0);
     let stopped = AtomicBool::new(false);
     let replay = AtomicU64::new(0);
@@ -192,7 +194,10 @@ pub(super) fn verify(
                         if ka != &kb {
                             return Ok(None);
                         }
-                        if compare && *ra != rb && (sensitive || !ra.eq_ignore_ascii_case(rb)) {
+                        if compare
+                            && *ra != rb
+                            && (sensitive || !ascii_fold_safe || !ra.eq_ignore_ascii_case(rb))
+                        {
                             if replay.fetch_add(1, Relaxed) >= MAX_REPLAY as u64 {
                                 return Ok(None);
                             }

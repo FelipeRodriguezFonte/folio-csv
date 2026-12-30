@@ -16,10 +16,7 @@ const scientificFmt = new Intl.NumberFormat('es-ES', {
 })
 
 export function normalizeNumber(value: number): number {
-  if (value === 0 || Object.is(value, -0)) return 0
-  // Remove binary float dust (e.g. 0.30000000000000004 -> 0.3) while keeping 15 sig figs.
-  const cleaned = Number(value.toPrecision(15))
-  return cleaned === 0 || Object.is(cleaned, -0) ? 0 : cleaned
+  return value === 0 || Object.is(value, -0) ? 0 : value
 }
 
 export function formatDecimal(value: number | null | undefined): string {
@@ -34,6 +31,5 @@ export function formatDecimal(value: number | null | undefined): string {
 
 export function formatExactNumber(value: number | null | undefined): string | undefined {
   if (value === null || value === undefined || !Number.isFinite(value)) return undefined
-  const clean = value === 0 || Object.is(value, -0) ? 0 : value
-  return String(clean)
+  return String(normalizeNumber(value))
 }

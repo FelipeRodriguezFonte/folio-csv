@@ -1,0 +1,10 @@
+Actúa como auditor sénior independiente de Folio CSV 2.0.18 en macOS.
+
+Ejecuta los 63 casos descritos en `LEEME.md`, empezando por los casos 61 a 63 (hallazgos de tu auditoría de 2.0.17):
+1. Separadores alfabéticos `X` y `x` sin distinguir mayúsculas (`8191`, `8192` y `9000` filas invertidas): ambos modos deben detectar `modified=1` y las dos celdas desplazadas.
+2. Colisión de sufijo literal `(columna 2)` en `labels0.csv` / `labels1.csv`: dos etiquetas distintas (`Valor (columna 2)` y `Valor (columna 2) (columna 4)`).
+3. Dígitos representables y límites en `src/numberFormat.ts`: `1234567890.123456`, `123456789012345.5`, `Number.MAX_VALUE` y `Number.MIN_VALUE`.
+4. Caso 51 aclarado: en pantalla dos rótulos separados (`Valor` bajo A y `Valor (columna 3)` bajo B), y `Valor → Valor (columna 3)` en motor, CSV, TSV y portapapeles.
+5. Rendimiento en 5 GB (`S1`–`S8`), especialmente en reposo y verificando `< 10 s`, `< 5 GiB` RSS, `0` FP/FN y `0` temporales persistentes.
+
+No modifiques el código, la instalación ni los datos originales.
