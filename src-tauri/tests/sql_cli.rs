@@ -1109,7 +1109,7 @@ fn cli_diff_autodetects_multiline_and_supports_explicit_separators() {
         let mut rdr = csv::ReaderBuilder::new().delimiter(delim).from_path(out).unwrap();
         let rows: Vec<_> = rdr.records().map(|r| r.unwrap()).collect();
         assert_eq!(rows.len(), 3);
-        assert!(rows[0][2].contains('\n'), "expected multiline header preserved: {:?}", &rows[0]);
+        assert!(rows[0][2].contains('\n'), "expected multiline header preserved: {:?}", rows[0]);
         let uniq: std::collections::HashSet<&str> = rows.iter().map(|r| &r[2]).collect();
         assert_eq!(uniq.len(), 3);
     }

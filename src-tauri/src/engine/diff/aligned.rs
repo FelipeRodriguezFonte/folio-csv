@@ -6,6 +6,8 @@ use std::borrow::Cow;
 const BATCH: u64 = 8192;
 const MAX_REPLAY: usize = 8192;
 type Pair = (u64, u64);
+/// Folded key, position within the block and raw record.
+type KeyedRow<'a> = (Cow<'a, [u8]>, usize, &'a [u8]);
 struct Block {
     start: u64,
     first: Vec<u8>,
@@ -97,7 +99,7 @@ impl FileView<'_> {
         buf: &'a [u8],
         lengths: &[u8],
         sensitive: bool,
-    ) -> Option<Vec<(Cow<'a, [u8]>, usize, &'a [u8])>> {
+    ) -> Option<Vec<KeyedRow<'a>>> {
         let mut rows = Vec::with_capacity(lengths.len());
         let mut offset = 0;
         for (i, &len) in lengths.iter().enumerate() {
@@ -118,24 +120,20 @@ impl FileView<'_> {
 }
 
 fn eligible(a: &Input, b: &Input) -> bool {
-    if a.total != b.total
-        || a.total < BATCH
-        || a.total > MAX_LENGTH_BYTES as u64
-        || a.keys.len() != 1
-        || b.keys.len() != 1
-        || a.layout.live()
-        || b.layout.live()
-        || !a.edits.is_empty()
-        || !b.edits.is_empty()
-        || a.doc.latin
-        || b.doc.latin
-        || !a.doc.delimiter.simple()
-        || !b.doc.delimiter.simple()
-        || a.doc.delimiter.raw != b.doc.delimiter.raw
-    {
-        return false;
-    }
-    true
+    a.total == b.total
+        && a.total >= BATCH
+        && a.total <= MAX_LENGTH_BYTES as u64
+        && a.keys.len() == 1
+        && b.keys.len() == 1
+        && !a.layout.live()
+        && !b.layout.live()
+        && a.edits.is_empty()
+        && b.edits.is_empty()
+        && !a.doc.latin
+        && !b.doc.latin
+        && a.doc.delimiter.simple()
+        && b.doc.delimiter.simple()
+        && a.doc.delimiter.raw == b.doc.delimiter.raw
 }
 
 pub(super) mod permutation;

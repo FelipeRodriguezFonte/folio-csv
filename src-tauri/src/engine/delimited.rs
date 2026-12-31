@@ -447,22 +447,21 @@ fn analyze_candidate(bytes: &[u8], sep: u8, collapse_spaces: bool, more: bool) -
             let start = pos;
             let mut end = len;
             let mut term = 0u8;
-            while pos < len {
-                let Some(rel) = memchr::memchr3(sep, b'\r', b'\n', &bytes[pos..]) else {
+            if pos < len {
+                if let Some(rel) = memchr::memchr3(sep, b'\r', b'\n', &bytes[pos..]) {
+                    let at = pos + rel;
+                    if memchr(b'"', &bytes[pos..at]).is_some() {
+                        record_bad_quote = true;
+                    }
+                    end = at;
+                    term = bytes[at];
+                    pos = at + 1;
+                } else {
                     if memchr(b'"', &bytes[pos..]).is_some() {
                         record_bad_quote = true;
                     }
                     pos = len;
-                    break;
-                };
-                let at = pos + rel;
-                if memchr(b'"', &bytes[pos..at]).is_some() {
-                    record_bad_quote = true;
                 }
-                end = at;
-                term = bytes[at];
-                pos = at + 1;
-                break;
             }
             let field_empty = end == start;
             if field_empty {

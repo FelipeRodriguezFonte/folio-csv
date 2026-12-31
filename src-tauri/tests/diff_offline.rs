@@ -918,9 +918,9 @@ fn new13_case_insensitive_fast_path_handles_shuffled_mixed_case_unicode_and_coll
         idx.swap(i, j);
     }
     let mut expected_mods = 0u64;
-    for i in 0..n {
+    for (i, key) in keys.iter().enumerate().take(n) {
         let city = if i % 3 == 0 { "Cádiz" } else { "Madrid" };
-        writeln!(left, "{},{city},OK,v{i}", keys[i]).unwrap();
+        writeln!(left, "{},{city},OK,v{i}", key).unwrap();
     }
     for &i in &idx {
         // Flip key casing on some rows to ensure case-insensitive join matches them
