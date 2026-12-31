@@ -2835,3 +2835,14 @@ test('recupera ediciones desde disco tras perder la memoria del motor y bloquea 
   await expect(page.getByText(/Copia conservada en/)).toBeVisible()
   await expect(page.getByText('Granada', { exact: true })).toBeVisible()
 })
+
+test('la auditoría distingue líneas físicas y campos de más o de menos', async ({ page }) => {
+  await openTable(page, 'ID;Nota\n1;"uno\ndos"\n2;normal\n3\n4;extra;otro\n5;normal\n')
+  const dialog = await analysisDialog(page, 'Auditoría y calidad…')
+  await dialog.getByRole('button', { name: 'Analizar calidad' }).click()
+  const details = dialog.locator('.structureissues')
+  await expect(details.locator('summary')).toContainText('2 registros afectados')
+  await details.locator('summary').click()
+  await expect(details.getByRole('listitem').first()).toHaveText('Línea 5 · 1 campo')
+  await expect(details.getByRole('listitem').last()).toHaveText('Línea 6 · 3 campos')
+})

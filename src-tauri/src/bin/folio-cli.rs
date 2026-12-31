@@ -464,6 +464,14 @@ fn cmd_audit(args: &[String]) -> std::result::Result<(), ExitErr> {
             "Salud: {}/100 | Filas: {} | Columnas: {} | Incidencias: {}",
             report.health_score, report.total_rows, report.total_columns, report.total_issues
         );
+        if let Some(s) = &report.structure {
+            println!("Original: {} campos esperados | Registros afectados: {} | Cortos: {} | Largos: {} | Comillas incorrectas: {}",
+                s.expected_fields, s.affected_records, s.short_rows, s.long_rows, s.malformed_quotes);
+            for issue in &s.samples {
+                println!("Línea {}: {} campos{}", issue.line, issue.fields,
+                    if issue.quote.is_some() { ", comillas incorrectas" } else { "" });
+            }
+        }
     }
     Ok(())
 }

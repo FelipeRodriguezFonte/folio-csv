@@ -3295,3 +3295,25 @@ select.mode {
 }
 .diffchoices .check { min-width: 0; }
 .diffchoices input { flex-shrink: 0; }
+
+.structureissues {
+  background: var(--amberBg);
+  border-radius: 7px;
+  padding: 10px 12px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.structureissues summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--amber);
+}
+.structureissues ul {
+  max-height: 18vh;
+  overflow: auto;
+  padding-left: 20px;
+  user-select: text;
+}
+.structureissues p {
+  margin: 8px 0 0;
+}

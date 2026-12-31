@@ -262,7 +262,17 @@ export type ColumnAudit = {
   outlierCount: number
   sampleIssueRows: AnomalySample[]
 }
+export type StructureReport = {
+  expectedFields: number
+  records: number
+  shortRows: number
+  longRows: number
+  malformedQuotes: number
+  affectedRecords: number
+  samples: { line: number; fields: number; quote: 'unclosed' | 'unexpected' | 'afterClosing' | null; header: boolean }[]
+}
 export type AuditReport = {
+  structure: StructureReport | null
   totalRows: number
   totalColumns: number
   filtered: boolean

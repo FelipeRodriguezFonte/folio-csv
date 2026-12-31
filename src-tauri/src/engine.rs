@@ -22,6 +22,8 @@ mod replace;
 mod sql;
 mod stats;
 mod structure;
+mod structure_audit;
+pub use structure_audit::{StructureIssue, StructureReport};
 pub use analytics::{
     DuplicateRequest, DuplicateResult, GroupRequest, GroupResult, GroupRow, TransformRequest,
 };

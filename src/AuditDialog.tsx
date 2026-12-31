@@ -4,6 +4,7 @@ import { AlertTriangle, Plus, ShieldCheck, Trash2 } from 'lucide-react'
 import { Dialog } from './controls'
 import {
   type AuditReport,
+  type StructureReport,
   type Doc,
   type Status,
   type ValidationReport,
@@ -14,6 +15,38 @@ import {
   persisted,
   request,
 } from './model'
+
+const quoteLabels = {
+  unclosed: 'comillas sin cerrar',
+  unexpected: 'comillas dentro de un campo sin entrecomillar',
+  afterClosing: 'texto después de las comillas de cierre',
+}
+
+function OriginalStructure({ data }: { data: StructureReport }) {
+  if (!data.affectedRecords) {
+    return <p className="hint">Estructura del original · {n(data.records)} registros sin anomalías de campos ni comillas.</p>
+  }
+  return (
+    <details className="structureissues">
+      <summary>
+        Estructura del original · {n(data.affectedRecords)} {data.affectedRecords === 1 ? 'registro afectado' : 'registros afectados'}
+      </summary>
+      <p>
+        Se esperaban {n(data.expectedFields)} campos por registro. Con menos campos: {n(data.shortRows)}.
+        Con más campos: {n(data.longRows)}. Con comillas incorrectas: {n(data.malformedQuotes)}.
+      </p>
+      <ul>
+        {data.samples.map((issue) => (
+          <li key={issue.line}>
+            Línea {n(issue.line)}{issue.header ? ' (cabecera)' : ''} · {n(issue.fields)} {issue.fields === 1 ? 'campo' : 'campos'}
+            {issue.quote && ' · ' + quoteLabels[issue.quote]}
+          </li>
+        ))}
+      </ul>
+      <p className="hint">Se muestran las primeras {data.samples.length} incidencias por línea de inicio, antes de las ediciones. Se cuentan aparte de la salud de las columnas.</p>
+    </details>
+  )
+}
 
 type Tab = 'profile' | 'rules'
 type SavedProfile = { name: string; rules: ValidationRule[] }
@@ -342,7 +375,7 @@ export function AuditDialog({
                     <b>{n(report.totalRows)}</b>
                   </div>
                   <div className="statcard">
-                    <span>Incidencias</span>
+                    <span>Incidencias de columna</span>
                     <b>{n(report.totalIssues)}</b>
                   </div>
                   <div className="statcard">
@@ -350,6 +383,7 @@ export function AuditDialog({
                     <b>{n(report.emptyRows)}</b>
                   </div>
                 </div>
+                {report.structure && <OriginalStructure data={report.structure} />}
                 <div className="grouptablewrap">
                   <table className="grouptable audittable">
                     <thead>

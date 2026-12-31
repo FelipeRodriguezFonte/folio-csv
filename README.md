@@ -155,7 +155,11 @@ Desde el menú **Analizar** puedes combinar y dividir archivos abiertos sin sali
 - **Unir archivos…**: apila verticalmente dos o más archivos abiertos en el orden elegido. Modos **Unión** (todas las columnas), **Intersección** (solo columnas comunes, listando explícitamente las columnas omitidas) y **Por posición**. Permite añadir una columna de archivo origen (desambiguada si colisiona), deduplicar filas exactas (hasta 500.000 claves únicas) y respetar solo las filas visibles.
 - **Dividir archivo…**: divide un archivo (completo o vista filtrada) **por número de filas**, **en N partes iguales** (hasta 1.000 archivos) o **por valor de columna** (hasta 500 valores distintos, con pool acotado de 64 descriptores). Sanitiza nombres en una sola pasada (traversal, caracteres reservados, nombres reservados de Windows, longitud máxima de 64 caracteres y desambiguación insensible a mayúsculas para macOS/Windows), rechaza enlaces simbólicos y valida todos los destinos antes de mover ningún archivo desde la carpeta temporal de staging.
 
-## Auditoría y calidad de datos (1.4.0)
+## Auditoría y calidad de datos
+
+Desde la versión 2.0.24, al analizar un archivo delimitado completo, Folio realiza una lectura adicional del original sin aplicar las ediciones pendientes. Usa la cabecera o, si no hay cabecera, el primer registro como referencia para contar campos. Indica cuántos registros tienen campos de más, campos de menos o comillas incorrectas. Una comilla sin cerrar puede reunir varias líneas en un solo registro.
+
+Los primeros 12 ejemplos indican la línea física inicial sin mostrar el contenido de las celdas. El informe JSON conserva los ejemplos y las exportaciones CSV y TSV incluyen los recuentos generales. Esta comprobación es independiente de la puntuación de calidad y se omite al analizar una vista filtrada.
 
 Desde **Analizar → Auditoría y calidad…** puedes perfilar la salud del archivo completo o de la vista filtrada actual y validar reglas declarativas:
 

@@ -279,6 +279,7 @@ pub struct ColumnAudit {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuditReport {
+    pub structure: Option<StructureReport>,
     pub total_rows: u64,
     pub total_columns: usize,
     pub filtered: bool,
@@ -506,8 +507,10 @@ pub fn audit_document(doc: &Arc<Document>, req: &AuditRequest) -> Result<AuditRe
     };
     doc.check_source()?;
     let filtered = ids.is_some();
+    let structure = if filtered { None } else { structure_audit::scan(doc, token)? };
     if width == 0 {
         return Ok(AuditReport {
+            structure,
             total_rows: total,
             total_columns: 0,
             filtered,
@@ -688,6 +691,7 @@ pub fn audit_document(doc: &Arc<Document>, req: &AuditRequest) -> Result<AuditRe
     doc.check_source()?;
     doc.work.store(total, Relaxed);
     Ok(AuditReport {
+        structure,
         total_rows: total,
         total_columns: width,
         filtered,
@@ -1212,6 +1216,10 @@ pub fn export_audit_report(report: &AuditReport, format: &str, path: &Path) -> R
             "Mayúsculas mixtas",
             "Atípicos",
             "Únicas acotadas",
+            "Original: campos esperados",
+            "Original: registros cortos",
+            "Original: registros largos",
+            "Original: registros con comillas incorrectas",
         ])
         .map_err(err)?;
         for col in &report.columns {
@@ -1231,6 +1239,10 @@ pub fn export_audit_report(report: &AuditReport, format: &str, path: &Path) -> R
                 &col.inconsistent_case_groups.to_string(),
                 &col.outlier_count.to_string(),
                 if col.unique_capped { "Sí" } else { "No" },
+                &report.structure.as_ref().map(|r| r.expected_fields.to_string()).unwrap_or_default(),
+                &report.structure.as_ref().map(|r| r.short_rows.to_string()).unwrap_or_default(),
+                &report.structure.as_ref().map(|r| r.long_rows.to_string()).unwrap_or_default(),
+                &report.structure.as_ref().map(|r| r.malformed_quotes.to_string()).unwrap_or_default(),
             ])
             .map_err(err)?;
         }

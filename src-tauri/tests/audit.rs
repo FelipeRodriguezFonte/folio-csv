@@ -7,13 +7,25 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 fn open_doc(ws: &Workspace, dir: &Path, name: &str, content: &str) -> u32 {
+    open_with_format(ws, dir, name, content, ",", false)
+}
+
+fn open_with_format(
+    ws: &Workspace,
+    dir: &Path,
+    name: &str,
+    content: &str,
+    sep: &str,
+    no_header: bool,
+) -> u32 {
     let path = dir.join(name);
     std::fs::write(&path, content).unwrap();
     let res = ws
         .dispatch(Action::Open {
             path: Some(path),
             format: Format {
-                separator: Some(",".into()),
+                separator: Some(sep.into()),
+                no_header,
                 ..Default::default()
             },
             replace: None,
@@ -122,6 +134,7 @@ fn audit_profiles_types_anomalies_outliers_and_pending_edits() {
         .unwrap();
     assert_eq!(f_report["totalRows"], 1);
     assert_eq!(f_report["filtered"], true);
+    assert!(f_report["structure"].is_null());
 }
 
 #[test]
@@ -398,5 +411,84 @@ fn io4_capped_audit_retains_known_case_groups_and_exports_limits() {
             .map(|r| r.unwrap()[flag].to_owned())
             .collect();
         assert_eq!(rows, ["Sí", "No"]);
+    }
+}
+
+#[test]
+fn structural_audit_counts_original_records_and_physical_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::default();
+    let data = "\u{feff}id,note\r\n1,\"a\r\nb\"\"c\"\r\n\r\n2\r\n3,x,y\r\n4,ab\"c\r\n5,\"a\"b\r\n6,\"open\nend";
+    let id = open_doc(&ws, dir.path(), "broken.csv", data);
+    let r = ws
+        .dispatch(Action::Audit {
+            id,
+            options: AuditRequest::default(),
+        })
+        .unwrap();
+    let s = &r["structure"];
+    assert_eq!(s["records"], 6);
+    assert_eq!(s["expectedFields"], 2);
+    assert_eq!(s["shortRows"], 1);
+    assert_eq!(s["longRows"], 1);
+    assert_eq!(s["affectedRecords"], 5);
+    assert_eq!(s["malformedQuotes"], 3);
+    assert_eq!(s["samples"][0]["line"], 5);
+    assert_eq!(s["samples"][2]["quote"], "unexpected");
+    assert_eq!(s["samples"][3]["quote"], "afterClosing");
+    assert_eq!(s["samples"][4]["quote"], "unclosed");
+}
+
+#[test]
+fn structural_audit_scans_past_preview_and_bounds_samples() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::default();
+    let data = format!(
+        "id,note\n1,\"{}\"\n{}",
+        "x".repeat(150000),
+        "2\n".repeat(25)
+    );
+    let id = open_doc(&ws, dir.path(), "long.csv", &data);
+    let r = ws
+        .dispatch(Action::Audit {
+            id,
+            options: AuditRequest::default(),
+        })
+        .unwrap();
+    assert_eq!(r["structure"]["shortRows"], 25);
+    assert_eq!(r["structure"]["samples"].as_array().unwrap().len(), 12);
+    assert_eq!(r["structure"]["malformedQuotes"], 0);
+}
+
+#[test]
+fn structural_audit_handles_split_separator_without_header() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::default();
+    let data = format!("{}||b\r\n1||\"x||y\"\n2\n", "a".repeat(131073));
+    let id = open_with_format(&ws, dir.path(), "split.csv", &data, "||", true);
+    let r = ws
+        .dispatch(Action::Audit {
+            id,
+            options: AuditRequest::default(),
+        })
+        .unwrap();
+    let s = &r["structure"];
+    assert_eq!(s["records"], 3);
+    assert_eq!(s["expectedFields"], 2);
+    assert_eq!(s["affectedRecords"], 1);
+    assert_eq!(s["samples"][0]["line"], 3);
+    for (fmt, sep) in [("csv", b','), ("tsv", b'\t')] {
+        let path = dir.path().join(format!("audit.{fmt}"));
+        ws.export_audit(id, AuditRequest::default(), fmt, &path)
+            .unwrap();
+        let mut reader = csv::ReaderBuilder::new()
+            .delimiter(sep)
+            .from_path(path)
+            .unwrap();
+        let row = reader.records().next().unwrap().unwrap();
+        assert_eq!(
+            row.iter().skip(row.len() - 4).collect::<Vec<_>>(),
+            ["2", "1", "0", "0"]
+        );
     }
 }
