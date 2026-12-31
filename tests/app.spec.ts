@@ -820,7 +820,9 @@ test('agrupar por exporta más de 500 grupos y evita resultados obsoletos', asyn
   const save = dialog.getByRole('button', { name: 'Exportar CSV' })
   await dialog.getByLabel('Calcular sobre').selectOption('')
   await dialog.getByRole('button', { name: 'Calcular', exact: true }).click()
-  await expect(dialog.locator('tbody tr')).toHaveCount(500)
+  // Wait for the full 24,850-group calculation before checking the preview limit.
+  await expect(save).toBeEnabled({ timeout: 20_000 })
+  await expect(dialog.locator('.grouptable tbody tr')).toHaveCount(500)
   await save.click()
   await expect(dialog.getByRole('status')).toContainText('Grupos.csv')
   const rows = await page.evaluate(() => (window as any).__groupRows)
