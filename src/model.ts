@@ -723,7 +723,23 @@ export type Doc = {
 }
 export type Row = { id: number; added: boolean; cells: string[]; changed: number[]; truncated: number[] }
 export type ThemeId =
-  'system' | 'light' | 'paper' | 'nord-light' | 'contrast-light' | 'dark' | 'nord' | 'espresso' | 'midnight'
+  | 'system'
+  | 'light'
+  | 'paper'
+  | 'nord-light'
+  | 'contrast-light'
+  | 'dawn'
+  | 'latte'
+  | 'aubergine'
+  | 'dark'
+  | 'nord'
+  | 'espresso'
+  | 'midnight'
+  | 'dracula'
+  | 'arctic'
+  | 'tokyo'
+  | 'gruvbox'
+  | 'synthwave'
 export type ThemeMeta = {
   id: ThemeId
   name: string
@@ -751,6 +767,24 @@ export const themes: ThemeMeta[] = [
     group: 'light',
     swatches: ['#ffffff', '#efefef', '#005a46', '#0a0f14'],
   },
+  {
+    id: 'dawn',
+    name: 'Amanecer',
+    group: 'light',
+    swatches: ['#faf4ed', 'linear-gradient(#f8d3c5, #dccbea)', '#975366', '#464261'],
+  },
+  {
+    id: 'latte',
+    name: 'Latte',
+    group: 'light',
+    swatches: ['#eff1f5', 'linear-gradient(#7428d8, #1b57d6)', '#8538ea', '#33364d'],
+  },
+  {
+    id: 'aubergine',
+    name: 'Berenjena',
+    group: 'light',
+    swatches: ['#f8f4f9', 'linear-gradient(#5a1a61, #2f0a33)', '#611f69', '#1d1c1d'],
+  },
   { id: 'dark', name: 'Oscuro', group: 'dark', swatches: ['#181e24', '#13191e', '#63d7b8', '#f3f6f7'] },
   {
     id: 'nord',
@@ -769,6 +803,36 @@ export const themes: ThemeMeta[] = [
     name: 'Medianoche',
     group: 'dark',
     swatches: ['#0e1116', '#090b0f', '#8b9cf7', '#e6ebf5'],
+  },
+  {
+    id: 'dracula',
+    name: 'Dracula',
+    group: 'dark',
+    swatches: ['#282a36', 'linear-gradient(#5b3f8c, #2b2440)', '#ff7cc7', '#f8f8f2'],
+  },
+  {
+    id: 'arctic',
+    name: 'Nord',
+    group: 'dark',
+    swatches: ['#2e3440', 'linear-gradient(#3f6a8c, #2b3a50)', '#88c0d0', '#fafbfc'],
+  },
+  {
+    id: 'tokyo',
+    name: 'Tokyo Night',
+    group: 'dark',
+    swatches: ['#1a1b26', 'linear-gradient(#2c3f86, #3d2160)', '#7aa2f7', '#c0caf5'],
+  },
+  {
+    id: 'gruvbox',
+    name: 'Gruvbox',
+    group: 'dark',
+    swatches: ['#282828', 'linear-gradient(#8a3a08, #3a2015)', '#fabd2f', '#fbf1c7'],
+  },
+  {
+    id: 'synthwave',
+    name: 'Neón',
+    group: 'dark',
+    swatches: ['#262335', 'linear-gradient(#8a1f82, #1f2a78)', '#ff7edb', '#ffffff'],
   },
 ]
 export const isValidTheme = (v: unknown): v is ThemeId =>

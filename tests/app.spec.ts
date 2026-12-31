@@ -5,6 +5,7 @@ import { mkdirSync, writeFileSync, appendFileSync, rmSync } from 'node:fs'
 import { mkdtemp, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { themes } from '../src/model'
 
 let stopBridge: (() => Promise<void>) | undefined
 const large = process.cwd() + '/.build/large-test.csv'
@@ -720,6 +721,43 @@ test('cambia entre temas visuales y persiste el tema elegido', async ({ page }) 
 
   await page.reload()
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'midnight')
+})
+
+test('los temas con la barra lateral en color se leen en la tabla y en la barra', async ({ page }) => {
+  const coloured = ['dawn', 'latte', 'aubergine', 'dracula', 'arctic', 'tokyo', 'gruvbox', 'synthwave']
+  for (const theme of coloured) {
+    await page.evaluate((id) => (document.documentElement.dataset.theme = id), theme)
+    await expect(page.locator('aside')).toHaveCSS('background-image', /linear-gradient/)
+    const low = await page.evaluate(() => {
+      const luminance = (hex: string) => {
+        const [r, g, b] = [1, 3, 5]
+          .map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+          .map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4))
+        return r * 0.2126 + g * 0.7152 + b * 0.0722
+      }
+      const bad: string[] = []
+      const check = (el: Element, texts: string[], surfaces: string[]) => {
+        const style = getComputedStyle(el)
+        const colors = (name: string) => style.getPropertyValue('--' + name).match(/#[0-9a-f]{6}/g) ?? []
+        for (const text of texts)
+          for (const surface of surfaces)
+            for (const a of colors(text))
+              for (const b of colors(surface)) {
+                const [x, y] = [luminance(a), luminance(b)].sort((p, q) => q - p)
+                if ((x + 0.05) / (y + 0.05) < 4.5) bad.push(`${el.tagName} ${text} ${a} / ${surface} ${b}`)
+              }
+      }
+      const root = document.documentElement
+      const aside = document.querySelector('aside')!
+      check(root, ['ink', 'text', 'sub', 'muted', 'brand'], ['bg', 'side', 'header', 'row', 'hover'])
+      check(root, ['text', 'brand'], ['soft', 'tint'])
+      for (const tone of ['green', 'blue', 'amber', 'red']) check(root, [tone], ['bg', tone + 'Bg'])
+      check(aside, ['ink', 'text', 'sub', 'muted', 'brand'], ['side', 'bg', 'hover', 'soft'])
+      for (const el of [root, aside]) check(el, ['onPrimary'], ['primary', 'strong'])
+      return bad
+    })
+    expect(low, theme).toEqual([])
+  }
 })
 
 test('ordenación por varias columnas, fijar y reordenar columnas', async ({ page }) => {
@@ -2152,8 +2190,7 @@ test('el botón de cancelar apertura mantiene el contraste en todos los temas', 
   await page.getByRole('button', { name: /^Abrir archivo/ }).first().click()
   const cancel = page.getByRole('button', { name: 'Cancelar apertura' })
   await expect(cancel).toBeVisible()
-  const themes = ['light', 'paper', 'nord-light', 'contrast-light', 'dark', 'nord', 'espresso', 'midnight']
-  for (const theme of themes) {
+  for (const theme of themes.map((t) => t.id).filter((id) => id !== 'system')) {
     await page.evaluate((id) => (document.documentElement.dataset.theme = id), theme)
     const toast = page.locator('.toast')
     const ink = await toast.evaluate((el) => getComputedStyle(el).backgroundColor)
