@@ -1,6 +1,7 @@
 import { getSorts, keyFor, persisted, type Doc, type Format } from './model'
 
 export type SessionTab = Pick<Doc, 'query' | 'sorts' | 'order' | 'hidden' | 'widths' | 'frozen'> & {
+  recoveryToken?: string
   path: string
   format: Format
   schema: string
@@ -34,6 +35,7 @@ export function sessionTabs(docs: Doc[], active?: number): SessionTab[] {
     if (!path || d.info.status.error) return []
     return [
       {
+        recoveryToken: d.recoveryToken,
         path,
         format,
         active: d.id === active,

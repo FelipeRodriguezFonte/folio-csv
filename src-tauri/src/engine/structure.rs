@@ -2,18 +2,18 @@
 // A span describes consecutive source IDs. Only insertions and deletions split it.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Span {
     start: u64,
     source: u64,
 }
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Slot {
     pub(super) key: usize,
     pub(super) column: Column,
     pub(super) initial: String,
 }
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 pub(super) struct Layout {
     spans: Vec<Span>,
     inserted: HashMap<u64, Arc<BTreeMap<usize, String>>>,
@@ -25,6 +25,32 @@ pub(super) struct Layout {
     pub(super) next_col: usize,
 }
 impl Layout {
+    pub(super) fn valid_snapshot(&self, rows: u64, width: usize, edits: &Edits) -> bool {
+        let (max_row, max_col) = if self.live() {
+            if self.original != rows || self.base_width != width || self.next_row < rows
+                || self.next_col < width || self.total > self.next_row
+                || self.columns.iter().any(|c| c.key >= self.next_col)
+                || (self.total > 0 && self.spans.first().map(|s| s.start) != Some(0))
+                || self.inserted.iter().any(|(r, v)| *r < rows || *r >= self.next_row
+                    || v.keys().any(|k| *k >= self.next_col))
+            {
+                return false;
+            }
+            for (i, span) in self.spans.iter().enumerate() {
+                let end = self.spans.get(i + 1).map_or(self.total, |s| s.start);
+                if end <= span.start || end > self.total
+                    || span.source.checked_add(end - span.start).is_none_or(|n| n > self.next_row)
+                {
+                    return false;
+                }
+            }
+            (self.next_row, self.next_col)
+        } else {
+            (rows, width)
+        };
+        edits.iter().all(|(r, values)| *r < max_row && values.keys().all(|k| *k < max_col))
+    }
+
     pub(super) fn live(&self) -> bool {
         !self.columns.is_empty()
     }

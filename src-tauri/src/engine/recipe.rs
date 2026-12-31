@@ -250,7 +250,7 @@ impl Document {
             sample: self.sample.clone(),
             size: self.size,
             source_size: self.source_size,
-            modified: self.modified,
+            stamp: self.stamp.clone(),
             delimiter: self.delimiter.clone(),
             encoding: self.encoding,
             latin: self.latin,

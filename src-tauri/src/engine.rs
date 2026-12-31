@@ -16,6 +16,8 @@ mod pivot;
 mod preview;
 mod query;
 mod recipe;
+pub(crate) mod recovery;
+use recovery::Stamp;
 mod replace;
 mod sql;
 mod stats;
@@ -116,7 +118,7 @@ pub struct Sort {
     pub column: usize,
     pub desc: bool,
 }
-#[derive(Clone, Serialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Column {
     pub name: String,
     pub kind: String,
@@ -246,7 +248,7 @@ pub struct Document {
     sample: Option<Arc<[u8]>>,
     size: u64,
     source_size: u64,
-    modified: Option<SystemTime>,
+    stamp: Option<Stamp>,
     delimiter: Delimiter,
     encoding: Encoding,
     latin: bool,
@@ -685,7 +687,7 @@ impl Document {
             sample,
             size,
             source_size,
-            modified: meta.as_ref().and_then(|m| m.modified().ok()),
+            stamp: meta.as_ref().map(Stamp::new),
             delimiter,
             encoding,
             latin,
@@ -763,7 +765,7 @@ impl Document {
         }
     }
     fn check(&self, meta: &Metadata) -> Result<()> {
-        if meta.len() != self.source_size || meta.modified().ok() != self.modified {
+        if self.stamp.as_ref().is_some_and(|stamp| *stamp != Stamp::new(meta)) {
             return Err(
                 "El archivo ha cambiado en disco. Vuelve a abrirlo para actualizar el índice."
                     .into(),
@@ -771,9 +773,11 @@ impl Document {
         }
         Ok(())
     }
-    fn check_source(&self) -> Result<()> {
+    pub fn check_source(&self) -> Result<()> {
         if let Some(path) = &self.path {
-            self.check(&std::fs::metadata(path).map_err(err)?)?;
+            self.check(&std::fs::metadata(path).map_err(|e| format!(
+                "No se puede comprobar el original «{}». Se ha cancelado la operación: {e}", path.display()
+            ))?)?;
         }
         Ok(())
     }
@@ -1268,6 +1272,8 @@ impl Document {
                 return Err("Elige otro nombre para conservar el original.".into());
             }
         }
+        self.check_source()?;
+        let destination = recovery::destination_stamp(path)?;
         let export_format = options.format.as_deref().unwrap_or("csv");
         if !matches!(export_format, "csv" | "tsv" | "json" | "jsonl" | "xlsx") {
             return Err("Formato de exportación no válido.".into());
@@ -1430,12 +1436,10 @@ impl Document {
             }
         }
         self.active(token)?;
-        if let Some(path) = &self.path {
-            self.check(&std::fs::metadata(path).map_err(err)?)?;
-        }
         tmp.as_file().sync_all().map_err(err)?;
         self.active(token)?;
-        tmp.persist(path).map_err(err)?;
+        self.check_source()?;
+        recovery::publish(tmp, path, destination)?;
         Ok(count)
     }
 }

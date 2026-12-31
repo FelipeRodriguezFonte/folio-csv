@@ -60,6 +60,7 @@ async fn export(
     state: State<'_, Arc<Workspace>>,
 ) -> Result<Option<PathBuf>> {
     let ws = state.inner().clone();
+    ws.check_source(id)?;
     let dest = rfd::AsyncFileDialog::new()
         .set_title("Guardar una copia")
         .set_file_name(name)
@@ -441,9 +442,11 @@ async fn export_sql(
     .map_err(|e| e.to_string())?
 }
 #[tauri::command]
-fn quit(app: tauri::AppHandle, state: State<'_, Arc<Workspace>>) {
+fn quit(app: tauri::AppHandle, state: State<'_, Arc<Workspace>>) -> Result<()> {
+    state.clear_recovery()?;
     state.shutdown();
     app.exit(0);
+    Ok(())
 }
 fn main() {
     let ws = Arc::new(Workspace::default());
@@ -455,6 +458,11 @@ fn main() {
     );
     let app = tauri::Builder::default()
         .manage(ws.clone())
+        .setup(|app| {
+            let dir = app.path().app_local_data_dir()?.join("recovery-v1");
+            app.state::<Arc<Workspace>>().set_recovery_dir(dir);
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             dispatch,
             pending,

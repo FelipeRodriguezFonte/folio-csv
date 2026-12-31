@@ -2757,11 +2757,7 @@ test('vista previa permite sobrescribir manualmente el separador autodetectado',
 // A browser reload alone leaves the test bridge running. Release its copy so
 // recovery must open the on-disk file and execute the saved query again.
 async function releaseDocument(page: import('@playwright/test').Page) {
-  await page.evaluate(async (path) => {
-    const engine = (window as any).engine
-    const { data } = await engine({ action: 'open', path, format: {} })
-    await engine({ action: 'close', id: data.id })
-  }, delimited)
+  await page.evaluate(() => (window as any).engine({ action: 'interrupt_test_session' }))
 }
 
 test('recupera el formato y la búsqueda tras interrumpir una sesión y permite descartarla', async ({
@@ -2782,8 +2778,10 @@ test('recupera el formato y la búsqueda tras interrumpir una sesión y permite 
   await expect(page.getByLabel('Buscar en la tabla')).toHaveValue('Madrid')
   await expect(page.locator('.resultcount')).toContainText('de 2')
   await expect(page.locator('.separator-info')).toContainText('Punto y coma')
+  await releaseDocument(page)
   await page.reload()
   await dialog.getByRole('button', { name: 'Descartar sesión' }).click()
+  await expect(dialog).toHaveCount(0)
   await page.reload()
   await expect(dialog).toHaveCount(0)
   await expect(page.getByText('PED-34850', { exact: true })).toBeVisible()
@@ -2809,4 +2807,31 @@ test('descarta filtros si cambian las cabeceras y borra la sesión al desactivar
   await expect.poll(() => page.evaluate(() => localStorage.getItem('folio:session-v1'))).toBe('[]')
   await page.reload()
   await expect(page.getByText('PED-34850', { exact: true })).toBeVisible()
+})
+
+test('recupera ediciones desde disco tras perder la memoria del motor y bloquea un original cambiado', async ({ page }) => {
+  writeFileSync(delimited, 'ID;Ciudad\n1;Madrid\n2;Vigo\n')
+  await page.getByRole('button', { name: 'Abrir con vista previa' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('button', { name: 'Abrir archivo', exact: true }).click()
+  await expect(page.locator('.resultcount')).toHaveText('2 filas')
+  await page.getByText('Madrid', { exact: true }).dblclick()
+  const input = page.getByLabel('Editar celda')
+  await input.fill('Sevilla')
+  await input.press('Enter')
+  await expect(page.getByText('Sevilla', { exact: true })).toBeVisible()
+  await releaseDocument(page)
+  await page.reload()
+  await dialog.getByRole('button', { name: 'Recuperar sesión' }).click()
+  await expect(page.getByText('Sevilla', { exact: true })).toBeVisible()
+  await expect(page.locator('.dot').first()).toBeVisible()
+  writeFileSync(delimited, 'ID;Ciudad\n1;Granada\n2;Vigo\n')
+  await page.getByRole('button', { name: 'Guardar como', exact: true }).click()
+  await dialog.getByRole('button', { name: 'Elegir destino…' }).click()
+  await expect(page.getByText(/El archivo ha cambiado en disco/).first()).toBeVisible()
+  await releaseDocument(page)
+  await page.reload()
+  await dialog.getByRole('button', { name: 'Recuperar sesión' }).click()
+  await expect(page.getByText(/Copia conservada en/)).toBeVisible()
+  await expect(page.getByText('Granada', { exact: true })).toBeVisible()
 })

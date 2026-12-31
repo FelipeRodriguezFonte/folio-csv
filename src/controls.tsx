@@ -775,7 +775,7 @@ export function Preferences({
             checked={prefs.recovery !== false}
             onChange={(e) => set({ ...prefs, recovery: e.target.checked })}
           />
-          Recordar rutas, filtros y vista para recuperar la sesión tras un cierre inesperado
+          Recordar rutas, filtros y ediciones sin guardar en este equipo para recuperar la sesión
         </label>
       </div>
       <footer>

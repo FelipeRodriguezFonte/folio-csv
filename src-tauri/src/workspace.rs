@@ -25,6 +25,14 @@ use std::{
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Action {
+    Recovery {
+        id: u32,
+        token: Option<String>,
+        #[serde(default)]
+        restore: bool,
+    },
+    DiscardRecovery { token: String },
+    CheckSource { id: u32 },
     Open {
         path: Option<PathBuf>,
         format: Format,
@@ -217,6 +225,8 @@ struct Report {
 
 #[derive(Default)]
 pub struct Workspace {
+    recovery_dir: std::sync::OnceLock<PathBuf>,
+    snapshots: Mutex<HashMap<u32, PathBuf>>,
     report: Mutex<Option<Report>>,
     docs: Mutex<HashMap<u32, Arc<Document>>>,
     next: AtomicU32,
@@ -225,6 +235,40 @@ pub struct Workspace {
     pub pending: Mutex<Vec<PathBuf>>,
 }
 impl Workspace {
+    pub fn set_recovery_dir(&self, dir: PathBuf) {
+        let _ = self.recovery_dir.set(dir);
+    }
+
+    fn snapshot_path(&self, token: &str) -> Result<PathBuf> {
+        if token.len() != 32 || !token.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err("Identificador de recuperación inválido.".into());
+        }
+        let dir = self.recovery_dir.get().ok_or("Recuperación no disponible.")?;
+        Ok(dir.join(format!("{token}.json")))
+    }
+
+    fn forget(&self, id: u32) -> Result<()> {
+        let mut files = self.snapshots.lock().unwrap();
+        if let Some(path) = files.get(&id) {
+            crate::engine::recovery::remove(path)?;
+            files.remove(&id);
+        }
+        Ok(())
+    }
+
+    pub fn clear_recovery(&self) -> Result<()> {
+        let mut files = self.snapshots.lock().unwrap();
+        for path in files.values() {
+            crate::engine::recovery::remove(path)?;
+        }
+        files.clear();
+        Ok(())
+    }
+
+    pub fn check_source(&self, id: u32) -> Result<()> {
+        self.get(id)?.check_source()
+    }
+
     fn get(&self, id: u32) -> Result<Arc<Document>> {
         self.docs
             .lock()
@@ -268,7 +312,19 @@ impl Workspace {
     }
     pub fn save(&self, id: u32, path: &Path, options: SaveOptions) -> Result<u64> {
         self.validate_destination(path)?;
-        self.get(id)?.save_with(path, options)
+        let doc = self.get(id)?;
+        let status = doc.status();
+        let complete = options.columns.is_none() && (!options.filtered || status.count == status.total);
+        let count = doc.save_with(path, options)?;
+        if complete {
+            let files = self.snapshots.lock().unwrap();
+            if let Some(file) = files.get(&id) {
+                if doc.status().revision == status.revision {
+                    crate::engine::recovery::remove(file)?;
+                }
+            }
+        }
+        Ok(count)
     }
     fn report(&self, number: u32) -> Result<(u32, Arc<DiffArchive>)> {
         self.report
@@ -458,7 +514,69 @@ impl Workspace {
         Ok(response)
     }
     pub fn dispatch(&self, request: Action) -> Result<Value> {
+        let edited = match &request {
+            Action::Edit { id, .. } | Action::EditRow { id, .. } | Action::Structure { id, .. }
+            | Action::History { id, .. } | Action::Replace { id, .. } | Action::Duplicates { id, .. }
+            | Action::TransformColumn { id, .. } | Action::Formula { id, .. }
+            | Action::AdvancedTransform { id, .. } | Action::RunRecipe { id, .. } => {
+                let doc = self.get(*id)?;
+                Some((*id, doc.status().revision, doc))
+            }
+            _ => None,
+        };
+        let mut result = self.execute(request)?;
+        if let Some((id, revision, doc)) = edited {
+            let files = self.snapshots.lock().unwrap();
+            if let Some(file) = files.get(&id) {
+                if doc.status().revision != revision {
+                    if let Err(e) = doc.checkpoint(file) {
+                        // The edit succeeded in memory. Do not report a failed edit or roll it back.
+                        result["recoveryWarning"] = json!(format!("Cambio aplicado sin copia de recuperación: {e}"));
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    fn execute(&self, request: Action) -> Result<Value> {
         Ok(match request {
+            Action::CheckSource { id } => {
+                self.check_source(id)?;
+                Value::Null
+            }
+            Action::DiscardRecovery { token } => {
+                let file = self.snapshot_path(&token)?;
+                let files = self.snapshots.lock().unwrap();
+                if files.values().any(|f| f == &file) {
+                    return Err("El archivo de recuperación sigue en uso.".into());
+                }
+                crate::engine::recovery::remove(&file)?;
+                Value::Null
+            }
+            Action::Recovery { id, token, restore } => {
+                let doc = self.get(id)?;
+                if let Some(token) = token {
+                    let file = self.snapshot_path(&token)?;
+                    if restore {
+                        doc.restore_checkpoint(&file).map_err(|e| format!(
+                            "{e} Copia conservada en {}", file.display()
+                        ))?;
+                    }
+                    let mut files = self.snapshots.lock().unwrap();
+                    self.get(id)?;
+                    if files.iter().any(|(other, path)| *other != id && path == &file) {
+                        return Err("La copia ya está en uso.".into());
+                    }
+                    if !restore && doc.status().changes > 0 {
+                        doc.checkpoint(&file)?;
+                    }
+                    files.insert(id, file);
+                } else {
+                    self.forget(id)?;
+                }
+                json!(doc.info())
+            }
             Action::Open {
                 path,
                 format,
@@ -503,6 +621,7 @@ impl Workspace {
                 drop(docs);
                 if let (Some(prev), Some(old)) = (replace, old) {
                     old.close();
+                    let _ = self.forget(prev);
                     self.report.lock().unwrap().take_if(|r| r.owner == prev || r.other == prev);
                 }
                 json!({"id":id,"info":info})
@@ -519,6 +638,7 @@ impl Workspace {
                 Value::Null
             }
             Action::Close { id } => {
+                self.forget(id)?;
                 if let Some(d) = self.docs.lock().unwrap().remove(&id) {
                     d.close();
                 }

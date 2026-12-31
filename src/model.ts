@@ -708,6 +708,7 @@ export type QueryTiming = {
   execution: Execution | null
 }
 export type Doc = {
+  recoveryToken?: string
   id: number
   info: Info
   query: Query
@@ -913,7 +914,11 @@ export const ops: Record<string, string> = {
   regex: 'coincide con regex',
 }
 export const request = <T>(action: string, params: object = {}) =>
-  invoke<T>('dispatch', { request: { action, ...params } })
+  invoke<T>('dispatch', { request: { action, ...params } }).then((result) => {
+    const warning = (result as { recoveryWarning?: string } | null)?.recoveryWarning
+    if (warning) window.dispatchEvent(new CustomEvent('folio-recovery-warning', { detail: warning }))
+    return result
+  })
 export const formatNum = new Intl.NumberFormat('es-ES', { useGrouping: true })
 export const n = (v: number) => formatNum.format(v)
 export const sizeText = (bytes: number) => {

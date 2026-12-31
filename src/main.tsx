@@ -157,6 +157,8 @@ function App() {
     status = info?.status
   const [prefs, setPrefs] = useState(() => persisted('prefs', initPrefs))
   const [recovery, setRecovery] = useState(() => (prefs.recovery === false ? [] : readSession()))
+  // Keep the link to an offline original until the user can reconnect it or discard it.
+  const unresolved = useRef(recovery)
   const [recent, setRecent] = useState<RecentFile[]>(() => persisted('recent', []))
   const [collapsed, setCollapsed] = useState(() => persisted('collapsed', false))
   const saveRecent = (next: RecentFile[]) => {
@@ -258,6 +260,7 @@ function App() {
     format: Format = defaultFormat,
     replaces?: number,
     activate = true,
+    recoverToken?: string,
   ) {
     const found = latest.current.find((d) => d.info.path === path)
     if (found && !replaces) {
@@ -269,7 +272,7 @@ function App() {
     loading.current.add(key)
     isOpening((v) => v + 1)
     try {
-      const { id, info } = await request<{ id: number; info: Info }>('open', {
+      const { id, info: initialInfo } = await request<{ id: number; info: Info }>('open', {
         path,
         format,
         replace: replaces ?? null,
@@ -279,9 +282,30 @@ function App() {
         if (activate) switchTo(existing)
         return existing
       }
+      let info = initialInfo
+      let recoveryToken: string | undefined
+      if (initialInfo.path && !initialInfo.status.error && persisted('prefs', initPrefs).recovery !== false) {
+        recoveryToken = recoverToken ?? crypto.randomUUID().replaceAll('-', '')
+        try {
+          const restored = await request<Info>('recovery', { id, token: recoveryToken, restore: !!recoverToken })
+          // Registration alone must preserve the initial reader status and diagnostics.
+          if (recoverToken) info = restored
+        } catch (e) {
+          error(e)
+          // A conflicting snapshot is retained under its old name, never overwritten.
+          recoveryToken = crypto.randomUUID().replaceAll('-', '')
+          try {
+            await request('recovery', { id, token: recoveryToken })
+          } catch (failure) {
+            recoveryToken = undefined
+            error('No se pudo activar la recuperación: ' + String(failure))
+          }
+        }
+      }
       const views = persisted<View[]>(keyFor(info), info.path ? [] : demoViews)
       const d: Doc = {
         id,
+        recoveryToken,
         info,
         query: clean(),
         sort: null,
@@ -345,26 +369,71 @@ function App() {
   }
   async function finishQuit() {
     quitting.current = true
-    persist('session-v1', [])
+    persist('session-v1', unresolved.current)
     try {
       await invoke('quit')
     } catch (e) {
       quitting.current = false
       if (persisted('prefs', initPrefs).recovery !== false)
-        persist('session-v1', sessionTabs(latest.current, activeRef.current))
+        persist('session-v1', [...unresolved.current, ...sessionTabs(latest.current, activeRef.current)])
       error(e)
     }
   }
+  async function discardSession() {
+    try {
+      for (const tab of recovery) {
+        if (tab.recoveryToken) await request('discard_recovery', { token: tab.recoveryToken })
+      }
+      unresolved.current = []
+      persist('session-v1', [])
+      setRecovery([])
+    } catch (e) {
+      error(e)
+    }
+  }
+  async function changePreferences(next: Prefs) {
+    setPrefs(next)
+    if (next.recovery !== prefs.recovery) {
+      try {
+        if (next.recovery === false) {
+          for (const tab of unresolved.current) {
+            if (tab.recoveryToken) await request('discard_recovery', { token: tab.recoveryToken })
+          }
+          unresolved.current = []
+        }
+        for (const d of latest.current) {
+          if (!d.info.path) continue
+          const token = next.recovery === false ? undefined : crypto.randomUUID().replaceAll('-', '')
+          await request('recovery', { id: d.id, token: token ?? null })
+          patch(d.id, { recoveryToken: token })
+        }
+      } catch (e) {
+        setPrefs(prefs)
+        error(e)
+      }
+    }
+  }
+  useEffect(() => {
+    const warn = (event: Event) => error((event as CustomEvent<string>).detail)
+    window.addEventListener('folio-recovery-warning', warn)
+    return () => window.removeEventListener('folio-recovery-warning', warn)
+  }, [])
   async function restoreSession() {
     setRestoring(true)
     let selected: Doc | undefined
+    const missing: SessionTab[] = []
     for (const tab of recovery) {
       const current = latest.current.find((d) => d.info.path === tab.path)
-      const d = current ?? (await open(tab.path, tab.format))
-      if (!d) continue
+      const d = current ?? (await open(tab.path, tab.format, undefined, true, tab.recoveryToken))
+      if (!d) {
+        missing.push(tab)
+        continue
+      }
       if (!current) pendingViews.current.set(d.id, tab)
       if (tab.active || !selected) selected = d
     }
+    unresolved.current = missing
+    if (missing.length) error('No se pudieron abrir todos los originales. Se conservaron las copias para el próximo inicio.')
     if (selected) switchTo(selected)
     setRecovery([])
     setRestoring(false)
@@ -388,7 +457,7 @@ function App() {
       }
     }
     // Never save cell contents or edits. Leave the prior snapshot intact during indexing.
-    if (!pendingViews.current.size) persist('session-v1', sessionTabs(docs, active))
+    if (!pendingViews.current.size) persist('session-v1', [...unresolved.current, ...sessionTabs(docs, active)])
   }, [docs, active, recovery, restoring, prefs.recovery])
   function quitNow() {
     if (latest.current.some((d) => d.info.status.changes && d.saved !== d.info.status.revision))
@@ -409,7 +478,9 @@ function App() {
       const paths = await invoke<string[]>('pending')
       if (stopped) return
       if (!paths.length && initial && !recovery.length && prefs.sample) await open(null)
-      for (const path of paths) await open(path)
+      for (const path of paths) {
+        if (!initial || !recovery.some((tab) => tab.path === path)) await open(path)
+      }
     }
     if (native) {
       const w = getCurrentWindow()
@@ -715,6 +786,7 @@ function App() {
     const { filtered, bom, onlyVisible, format } = options
     const ticket = startTask(id, 'Guardando', filtered ? info.status.count : info.status.total)
     try {
+      await request('check_source', { id })
       const ext =
         format === 'xlsx'
           ? '.xlsx'
@@ -780,7 +852,7 @@ function App() {
   }
   const keyHandler = useRef<(e: KeyboardEvent) => void>(() => {})
   keyHandler.current = (e: KeyboardEvent) => {
-    if (confirm || modal || structure || previewPath || columnStats) return
+    if (recovery.length || restoring || confirm || modal || structure || previewPath || columnStats) return
     if (e.key === 'Escape') {
       setMenu(null)
       return
@@ -1866,13 +1938,14 @@ function App() {
           )}
         </>
       )}
-      {modal === 'settings' && <Preferences close={close} prefs={prefs} set={setPrefs} />}
+      {modal === 'settings' && <Preferences close={close} prefs={prefs} set={changePreferences} />}
       {modal === 'shortcuts' && <Shortcuts close={close} />}
       {recovery.length > 0 && !restoring && (
-        <Dialog title="¿Recuperar la sesión anterior?" icon={<Clock />} close={() => setRecovery([])}>
+        <Dialog title="¿Recuperar la sesión anterior?" icon={<Clock />} close={() => {}}>
           <div className="modalcontent">
-            Folio se cerró sin terminar. Puedes reabrir los archivos desde disco con sus filtros y su orden si
-            las columnas coinciden. Las ediciones sin guardar no se recuperan.
+            Folio se cerró sin terminar. Se recuperarán las ediciones guardadas localmente si el original
+            sigue intacto. Los filtros y el orden se aplicarán si coinciden las columnas. Descartar la
+            sesión elimina las copias temporales.
             <ul style={{ maxHeight: '30vh', overflow: 'auto', overflowWrap: 'anywhere' }}>
               {recovery.map((tab) => (
                 <li key={tab.path} title={tab.path}>
@@ -1882,7 +1955,7 @@ function App() {
             </ul>
           </div>
           <footer>
-            <button className="btn" onClick={() => setRecovery([])}>
+            <button className="btn" onClick={() => void discardSession()}>
               Descartar sesión
             </button>
             <button className="btn primary" data-initial onClick={() => void restoreSession()}>
