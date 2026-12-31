@@ -69,7 +69,7 @@ impl Document {
             return Ok(p);
         }
         let latin = encoding.is_latin();
-        let delimiter = Delimiter::resolve(bytes, &format, encoding)?;
+        let delimiter = Delimiter::resolve(bytes, &format, encoding, more)?;
         let mut csv = DataReader::new(bytes, &delimiter, 32 * 1024);
         let mut row = ByteRecord::new();
         let mut preview = Preview {

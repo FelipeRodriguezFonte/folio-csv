@@ -466,3 +466,328 @@ fn io4_utf16_preserves_literal_feff_after_bom() {
         }
     }
 }
+
+#[test]
+fn detect_multiline_codex_reproducers_and_sizes() {
+    use folio_csv::engine::DiffRequest;
+
+    // A. Codex audit219 exact reproducers: notas0/1, precio0/1, multi0/1.
+    let mut notas0 = String::from("ID;Notas;Precio\n");
+    let mut notas1 = String::from("ID;Notas;Precio\n");
+    for j in 1..=10 {
+        let note = "Entrega pendiente\nCliente avisado\nRevisar mañana";
+        notas0.push_str(&format!("{j};\"{note}\";{}\n", if j == 1 { 25 } else { 10 }));
+        notas1.push_str(&format!("{j};\"{note}\";{}\n", if j == 1 { 26 } else { 10 }));
+    }
+    let fn0 = file(notas0.as_bytes());
+    let fn1 = file(notas1.as_bytes());
+    let pn = Document::preview(Some(fn0.path().into()), Format::default()).unwrap();
+    assert_eq!(pn.format.separator.as_deref(), Some(";"));
+    assert_eq!(pn.columns, ["ID", "Notas", "Precio"]);
+    let dn0 = load(&fn0, Format::default());
+    let dn1 = load(&fn1, Format::default());
+    assert_eq!(dn0.info().format.separator.as_deref(), Some(";"));
+    assert_eq!(dn0.status().total, 10);
+    assert_eq!(dn1.status().total, 10);
+    assert_eq!(dn0.detect_diff_key(&dn1).unwrap(), Some(0));
+    let req_id = DiffRequest {
+        key_column: Some("ID".into()),
+        case_sensitive: true,
+    };
+    let qn = dn0.diff(&dn1, req_id.clone()).unwrap();
+    let on = dn0.diff_offline(&dn1, req_id.clone()).unwrap();
+    assert_eq!((qn.added, qn.removed, qn.modified, qn.unchanged), (0, 0, 1, 9));
+    assert_eq!(
+        (on.summary.added, on.summary.removed, on.summary.modified, on.summary.unchanged),
+        (0, 0, 1, 9)
+    );
+    assert_eq!(dn0.row_values(0).unwrap()[1], "Entrega pendiente\nCliente avisado\nRevisar mañana");
+
+    let p0 = "ID;\"Precio\nsin IVA\";\"Precio\ncon IVA\";\"Total\ncon IVA\"\nP1;10;12;24\n";
+    let p1 = "ID;\"Precio\nsin IVA\";\"Precio\ncon IVA\";\"Total\ncon IVA\"\nP1;10;12;25\n";
+    let fp0 = file(p0.as_bytes());
+    let fp1 = file(p1.as_bytes());
+    let dp0 = load(&fp0, Format::default());
+    let dp1 = load(&fp1, Format::default());
+    assert_eq!(dp0.info().format.separator.as_deref(), Some(";"));
+    assert_eq!(dp0.status().total, 1);
+    assert_eq!(dp1.status().total, 1);
+    assert_eq!(dp0.detect_diff_key(&dp1).unwrap(), Some(0));
+    let qp = dp0.diff(&dp1, req_id.clone()).unwrap();
+    assert_eq!((qp.added, qp.removed, qp.modified, qp.unchanged), (0, 0, 1, 0));
+
+    let m0 = "ID;\"A\nB\";\"A\nB → A\nB (columna 2)\";\"A\nB (columna 2) → A\nB (columna 2)\"\nP1;0;1;2\n";
+    let m1 = "ID;\"A\nB\";\"A\nB\";\"A\nB → A\nB (columna 2)\";\"A\nB (columna 2) → A\nB (columna 2)\"\nP1;100;999;101;102\n";
+    let fm0 = file(m0.as_bytes());
+    let fm1 = file(m1.as_bytes());
+    let dm0 = load(&fm0, Format::default());
+    let dm1 = load(&fm1, Format::default());
+    assert_eq!(dm0.info().format.separator.as_deref(), Some(";"));
+    assert_eq!(dm1.info().format.separator.as_deref(), Some(";"));
+    assert_eq!(dm0.status().total, 1);
+    assert_eq!(dm1.status().total, 1);
+    assert_eq!(dm0.detect_diff_key(&dm1).unwrap(), Some(0));
+    let qm = dm0.diff(&dm1, req_id.clone()).unwrap();
+    let om = dm0.diff_offline(&dm1, req_id).unwrap();
+    assert_eq!((qm.added, qm.removed, qm.modified, qm.unchanged), (0, 0, 1, 0));
+    assert_eq!(
+        (om.summary.added, om.summary.removed, om.summary.modified, om.summary.unchanged),
+        (0, 0, 1, 0)
+    );
+    let mcols: Vec<&str> = qm.samples[0].changes.iter().map(|c| c.column.as_str()).collect();
+    let muniq: std::collections::HashSet<&str> = mcols.iter().copied().collect();
+    assert_eq!(mcols.len(), 3);
+    assert_eq!(muniq.len(), 3);
+
+    // B. Sizes 1, 2, 10, 31, 32, 33, 100, 1000, 10000 with multiline quoted spaces.
+    for n in [1usize, 2, 10, 31, 32, 33, 100, 1_000, 10_000] {
+        let mut buf = String::from("ID;Notas;Precio\n");
+        for i in 1..=n {
+            buf.push_str(&format!("{i};\"linea uno con espacios\nlinea dos\nlinea tres\";10\n"));
+        }
+        let f = file(buf.as_bytes());
+        let d = load(&f, Format::default());
+        assert_eq!(d.info().format.separator.as_deref(), Some(";"), "n={n}");
+        assert_eq!(d.status().total, n as u64, "n={n}");
+        assert_eq!(d.status().width, 3, "n={n}");
+    }
+}
+
+#[test]
+fn detect_edge_cases_quotes_newlines_encodings_spaces_and_single_column() {
+    // C, D, E, F, G: multiline headers, escaped quotes, embedded separators, LF/CRLF/CR.
+    for eol in ["\n", "\r\n", "\r"] {
+        for sep in [",", ";", "\t", "|"] {
+            let text = format!(
+                "\"ID{eol}num\"{sep}\"Nota{eol}detallada\"{sep}Importe{eol}1{sep}\"dice \"\"hola{sep}mundo\"\"{eol}y adiós\"{sep}\"12,50\"{eol}2{sep}\"a{sep}b{eol}c\"{sep}20{eol}"
+            );
+            let f = file(text.as_bytes());
+            let d = load(&f, Format::default());
+            assert_eq!(d.info().format.separator.as_deref(), Some(sep), "eol={eol:?} sep={sep:?}");
+            assert_eq!(d.status().total, 2);
+            assert_eq!(d.status().width, 3);
+            assert!(d.row_values(0).unwrap()[1].contains(&format!("\"hola{sep}mundo\"")));
+        }
+    }
+
+    // J, K: legitimate space-delimited file even when values carry commas/colons.
+    let space_legit = file(b"id hora importe ciudad\n1 12:30 10,50 Madrid\n2 14:45 20,75 Vigo\n3 16:00 30,00 Lugo\n");
+    let ds = load(&space_legit, Format::default());
+    assert_eq!(ds.info().format.separator.as_deref(), Some(" "));
+    assert_eq!(ds.status().total, 3);
+    assert_eq!(ds.status().width, 4);
+    assert_eq!(ds.row_values(0).unwrap(), ["1", "12:30", "10,50", "Madrid"]);
+
+    // K: prose with many spaces inside semicolon/comma CSV.
+    let prose = file(b"id;descripcion;estado\n1;\"Esto es un texto libre muy largo con muchos espacios entre palabras\";OK\n2;\"Otro texto extenso con varias palabras y comas, puntos y mas\";OK\n");
+    let dp = load(&prose, Format::default());
+    assert_eq!(dp.info().format.separator.as_deref(), Some(";"));
+    assert_eq!(dp.status().width, 3);
+
+    // L: single-column files (including spaces inside names).
+    let single = file("Ciudad\nSan Sebastián\nA Coruña\n".as_bytes());
+    let d1 = load(&single, Format::default());
+    assert_eq!(d1.status().width, 1);
+    assert_eq!(d1.status().total, 2);
+    assert_eq!(d1.row_values(0).unwrap(), ["San Sebastián"]);
+
+    // M: headerless multiline CSV with spaces in every physical line.
+    let mut no_hdr = String::new();
+    for i in 1..=10 {
+        no_hdr.push_str(&format!("{i};\"Entrega pendiente\nCliente avisado\nRevisar mañana\";10\n"));
+    }
+    let fnh = file(no_hdr.as_bytes());
+    let dnh = load(
+        &fnh,
+        Format {
+            no_header: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(dnh.info().format.separator.as_deref(), Some(";"));
+    assert_eq!(dnh.status().total, 10);
+    assert_eq!(dnh.status().width, 3);
+
+    // N: empty fields, trailing empty column, blank lines.
+    let empties = file(b"\n\nID;Texto;Extra;\n1;\"uno\ndos\";;\n\n2;;;\"fin\"\n\n");
+    let de = load(&empties, Format::default());
+    assert_eq!(de.info().format.separator.as_deref(), Some(";"));
+    assert_eq!(de.status().total, 2);
+    assert_eq!(de.status().width, 4);
+    assert_eq!(de.row_values(0).unwrap(), ["1", "uno\ndos", "", ""]);
+    assert_eq!(de.row_values(1).unwrap(), ["2", "", "", "fin"]);
+
+    // O: UTF-8 BOM, Windows-1252, UTF-16LE, Unicode.
+    let bom = file("\u{FEFF}\"ID\";\"Notas\"\n1;\"Ma\u{00F1}ana\nCaf\u{00E9}\"\n".as_bytes());
+    let dbom = load(&bom, Format::default());
+    assert_eq!(dbom.info().format.separator.as_deref(), Some(";"));
+    assert_eq!(dbom.info().columns[0].name, "ID");
+    assert_eq!(dbom.row_values(0).unwrap()[1], "Mañana\nCafé");
+
+    let win1252 = file(b"ID;Notas;Ciudad\r\n1;\"Entrega ma\xf1ana\r\nCliente avisado\";C\xe1diz\r\n");
+    let dw = load(&win1252, Format::default());
+    assert_eq!(dw.info().format.encoding.as_deref(), Some("Windows-1252"));
+    assert_eq!(dw.info().format.separator.as_deref(), Some(";"));
+    assert_eq!(dw.row_values(0).unwrap()[2], "Cádiz");
+
+    let u16 = file(&encode_utf16("ID;Notas\r\n1;\"Hola\r\nMundo 🚀\"\r\n", false, true));
+    let du16 = load(&u16, Format::default());
+    assert_eq!(du16.info().format.encoding.as_deref(), Some("UTF-16LE"));
+    assert_eq!(du16.info().format.separator.as_deref(), Some(";"));
+    assert_eq!(du16.row_values(0).unwrap()[1], "Hola\r\nMundo 🚀");
+}
+
+#[test]
+fn detect_handles_sample_truncation_inside_quotes_and_explicit_override() {
+    // P, Q: sample truncated mid-quote right across 128 KiB SAMPLE_BYTES boundary.
+    let mut big = String::from("ID;Notas;Precio\n");
+    big.push_str("1;\"linea uno\nlinea dos\nlinea tres\";25\n");
+    big.push_str(&format!("2;\"{} ", "texto con espacios".repeat(8000)));
+    big.push_str("\ncontinuacion\nfinal\";30\n");
+    assert!(big.len() > 128 * 1024);
+    let f = file(big.as_bytes());
+    let p = Document::preview(Some(f.path().into()), Format::default()).unwrap();
+    assert_eq!(p.format.separator.as_deref(), Some(";"));
+    assert!(p.incomplete);
+    assert_eq!(p.rows.len(), 1);
+    let d = load(&f, Format::default());
+    assert_eq!(d.info().format.separator.as_deref(), Some(";"));
+    assert_eq!(d.status().total, 2);
+    assert_eq!(d.row_values(1).unwrap()[2], "30");
+
+    // First record itself exceeds 128 KiB and is truncated inside quotes.
+    let huge_first = format!("ID;Notas;Precio\n1;\"{}\nfin\";99\n", "palabra ".repeat(20_000));
+    let fh = file(huge_first.as_bytes());
+    let dh = load(&fh, Format::default());
+    assert_eq!(dh.info().format.separator.as_deref(), Some(";"));
+    assert_eq!(dh.status().total, 1);
+    assert_eq!(dh.row_values(0).unwrap()[2], "99");
+
+    // R: explicit separator always overrides auto-detection.
+    let amb = file(b"a,b;c\n1,2;3\n4,5;6\n");
+    assert_eq!(load(&amb, Format::default()).info().format.separator.as_deref(), Some(","));
+    let forced = load(&amb, explicit(";"));
+    assert_eq!(forced.info().format.separator.as_deref(), Some(";"));
+    assert_eq!(forced.status().width, 2);
+    assert_eq!(forced.row_values(0).unwrap(), ["1,2", "3"]);
+
+    // S: compare heterogeneous delimiters (A=';', B=',') and (A='\t', B='||').
+    use folio_csv::engine::DiffRequest;
+    let fa = file("ID;Notas;Precio\n1;\"a b\nc d\";10\n2;\"x y\nz w\";20\n".as_bytes());
+    let fb = file("ID,Notas,Precio\n1,\"a b\nc d\",11\n2,\"x y\nz w\",20\n".as_bytes());
+    let da = load(&fa, Format::default());
+    let db = load(&fb, Format::default());
+    assert_eq!(da.info().format.separator.as_deref(), Some(";"));
+    assert_eq!(db.info().format.separator.as_deref(), Some(","));
+    let req = DiffRequest {
+        key_column: Some("ID".into()),
+        case_sensitive: true,
+    };
+    let fast = da.diff(&db, req.clone()).unwrap();
+    let disk = da.diff_offline(&db, req.clone()).unwrap();
+    assert_eq!((fast.added, fast.removed, fast.modified, fast.unchanged), (0, 0, 1, 1));
+    assert_eq!(
+        (disk.summary.added, disk.summary.removed, disk.summary.modified, disk.summary.unchanged),
+        (0, 0, 1, 1)
+    );
+    let fc = file("ID\tTexto\n1\t\"uno\ndos\"\n".as_bytes());
+    let fd = file("ID||Texto\n1||\"uno\ntres\"\n".as_bytes());
+    let dc = load(&fc, explicit("\t"));
+    let dd = load(&fd, explicit("||"));
+    let het = dc.diff_offline(&dd, req).unwrap();
+    assert_eq!(het.summary.modified, 1);
+    assert_eq!(het.page("all", 0).unwrap()[0].changes[0].after, "uno\ntres");
+}
+
+#[test]
+fn detect_randomized_differential_matches_independent_reader() {
+    // T: 100 deterministic random multiline CSVs verified cell-for-cell.
+    let mut seed = 0x2020_d37e_c700_u64;
+    let mut next = || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        seed
+    };
+    let quote_field = |s: &str, sep: char| -> String {
+        if s.contains(sep) || s.contains(['"', '\n', '\r']) {
+            format!("\"{}\"", s.replace('"', "\"\""))
+        } else {
+            s.to_owned()
+        }
+    };
+    let seps = [',', ';', '\t', '|', ' '];
+    for trial in 0..100usize {
+        let sep = seps[trial % seps.len()];
+        let cols = 2 + ((next() >> 32) % 6) as usize;
+        let rows = 1 + ((next() >> 32) % 45) as usize;
+        let eol = if (next() >> 32) % 2 == 0 { "\n" } else { "\r\n" };
+        let header: Vec<String> = (0..cols)
+            .map(|c| {
+                if c == 1 && (next() >> 32) % 3 == 0 {
+                    format!("Col {c}\nDetalle")
+                } else {
+                    format!("C{c}")
+                }
+            })
+            .collect();
+        let mut csv_text = String::new();
+        for (c, name) in header.iter().enumerate() {
+            if c > 0 {
+                csv_text.push(sep);
+            }
+            csv_text.push_str(&quote_field(name, sep));
+        }
+        csv_text.push_str(eol);
+        for r in 0..rows {
+            for c in 0..cols {
+                if c > 0 {
+                    csv_text.push(sep);
+                }
+                let val = if c == 0 {
+                    format!("R{r}")
+                } else if sep == ' ' {
+                    // Valid space-delimited cells must not be empty in literal mode
+                    // on every single row; keep clean tokens or quoted multi-word values.
+                    match (next() >> 32) % 4 {
+                        0 => format!("v{r}_{c}"),
+                        1 => format!("\"a b{eol}c d\""),
+                        2 => format!("12,3{c}"),
+                        _ => format!("10:2{c}"),
+                    }
+                } else {
+                    match (next() >> 32) % 5 {
+                        0 => format!("texto con varios espacios {r}"),
+                        1 => format!("linea uno{eol}linea dos{eol}linea tres"),
+                        2 => format!("con \"comillas\" y {sep} dentro"),
+                        3 => String::new(),
+                        _ => format!("{}", r * 10 + c),
+                    }
+                };
+                csv_text.push_str(&quote_field(&val, sep));
+            }
+            csv_text.push_str(eol);
+        }
+        let f = file(csv_text.as_bytes());
+        let doc = load(&f, Format::default());
+        let expected_sep = sep.to_string();
+        assert_eq!(
+            doc.info().format.separator.as_deref(),
+            Some(expected_sep.as_str()),
+            "trial={trial} sep={sep:?} cols={cols} rows={rows}\n{csv_text}"
+        );
+        // Compare cell-for-cell with independent csv::ReaderBuilder using known sep.
+        let mut rdr = csv::ReaderBuilder::new()
+            .delimiter(sep as u8)
+            .has_headers(true)
+            .from_reader(csv_text.as_bytes());
+        let exp_hdr: Vec<String> = rdr.headers().unwrap().iter().map(str::to_owned).collect();
+        let got_hdr: Vec<String> = doc.info().columns.iter().map(|c| c.name.clone()).collect();
+        assert_eq!(got_hdr, exp_hdr, "trial={trial} header mismatch");
+        assert_eq!(doc.status().total, rows as u64, "trial={trial} row count mismatch");
+        for (i, rec) in rdr.records().enumerate() {
+            let exp: Vec<String> = rec.unwrap().iter().map(str::to_owned).collect();
+            assert_eq!(doc.row_values(i as u64).unwrap(), exp, "trial={trial} row={i}");
+        }
+    }
+}

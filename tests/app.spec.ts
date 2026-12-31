@@ -2532,6 +2532,125 @@ test('colisión de etiquetas con flecha en emparejamiento automático (rápido, 
   }
 })
 
+test('autodetección correcta de separador en notas multilínea (apertura, comparación, portapapeles y CSV)', async ({
+  page,
+}) => {
+  const dir = await mkdtemp(join(tmpdir(), 'folio-notas-detect-'))
+  try {
+    const note = 'Entrega pendiente\nCliente avisado\nRevisar mañana'
+    let n0 = 'ID;Notas;Precio\n'
+    let n1 = 'ID;Notas;Precio\n'
+    for (let j = 1; j <= 10; j++) {
+      n0 += `${j};"${note}";${j === 1 ? 25 : 10}\n`
+      n1 += `${j};"${note}";${j === 1 ? 26 : 10}\n`
+    }
+    const notas1 = join(dir, 'notas1.csv')
+    await writeFile(notas1, n1, 'utf8')
+
+    const copied = await mockClipboard(page)
+    await openTable(page, n0)
+    await expect(page.locator('.resultcount')).toHaveText('10 filas')
+    await expect(page.locator('.separator-info')).toContainText('Punto y coma')
+    await expect(page.getByRole('button', { name: 'ID', exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Notas', exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Precio', exact: true })).toBeVisible()
+
+    await page.evaluate((path) => {
+      const host = (window as any).__TAURI_INTERNALS__
+      const invoke = host.invoke
+      ;(window as any).__exports = []
+      host.invoke = async (method: string, args: any) => {
+        if (method === 'pick') return [path]
+        if (method === 'export_diff') {
+          const res = await (window as any).engine({
+            action: 'diff_page',
+            report: args.report,
+            filter: args.filter,
+            start: 0,
+          })
+          ;(window as any).__exports.push({
+            csv: args.csv,
+            rows: Array.isArray(res) ? res : res.data,
+          })
+          return args.csv ? 'Informe.csv' : 'Informe.tsv'
+        }
+        return invoke(method, args)
+      }
+    }, notas1)
+
+    const d = await analysisDialog(page, 'Comparar con otro archivo…')
+    await d.getByRole('button', { name: 'Abrir otro archivo…' }).click()
+    await expect(d.getByLabel('Emparejar por', { exact: true })).toHaveValue('0')
+    await d.getByRole('button', { name: 'Comparar', exact: true }).click()
+    await expect(d.locator('.statcard b')).toHaveText(['0', '0', '1', '9'])
+    await d.getByRole('button', { name: 'Copiar TSV', exact: true }).click()
+    await expect.poll(async () => (await copied())[0]).toContain('Precio\t25\t26')
+    await d.getByRole('button', { name: 'Exportar todo a CSV', exact: true }).click()
+    await expect.poll(() => page.evaluate(() => (window as any).__exports.length)).toBe(1)
+    const exp = await page.evaluate(() => (window as any).__exports[0])
+    expect(exp.csv).toBe(true)
+    expect(exp.rows[0].changes[0].column).toBe('Precio')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('autodetección correcta de separador en cabeceras multilínea con flechas (disco y TSV)', async ({
+  page,
+}) => {
+  const dir = await mkdtemp(join(tmpdir(), 'folio-multi-detect-'))
+  try {
+    const m0 = 'ID;"A\nB";"A\nB → A\nB (columna 2)";"A\nB (columna 2) → A\nB (columna 2)"\nP1;0;1;2\n'
+    const m1 = 'ID;"A\nB";"A\nB";"A\nB → A\nB (columna 2)";"A\nB (columna 2) → A\nB (columna 2)"\nP1;100;999;101;102\n'
+    const multi1 = join(dir, 'multi1.csv')
+    await writeFile(multi1, m1, 'utf8')
+
+    await openTable(page, m0)
+    await expect(page.locator('.resultcount')).toHaveText('1 filas')
+    await expect(page.locator('.separator-info')).toContainText('Punto y coma')
+
+    await page.evaluate((path) => {
+      const host = (window as any).__TAURI_INTERNALS__
+      const invoke = host.invoke
+      ;(window as any).__exports = []
+      host.invoke = async (method: string, args: any) => {
+        if (method === 'pick') return [path]
+        if (method === 'export_diff') {
+          const res = await (window as any).engine({
+            action: 'diff_page',
+            report: args.report,
+            filter: args.filter,
+            start: 0,
+          })
+          ;(window as any).__exports.push({
+            csv: args.csv,
+            rows: Array.isArray(res) ? res : res.data,
+          })
+          return args.csv ? 'Informe.csv' : 'Informe.tsv'
+        }
+        return invoke(method, args)
+      }
+    }, multi1)
+
+    const dm = await analysisDialog(page, 'Comparar con otro archivo…')
+    await dm.getByRole('button', { name: 'Abrir otro archivo…' }).click()
+    await expect(dm.getByLabel('Emparejar por', { exact: true })).toHaveValue('0')
+    await dm.getByLabel('Modo de comparación').selectOption('disk')
+    await dm.getByRole('button', { name: 'Comparar', exact: true }).click()
+    await expect(dm.locator('.statcard b')).toHaveText(['0', '0', '1', '0'])
+    await dm.getByRole('button', { name: 'Exportar todo a TSV', exact: true }).click()
+    await expect.poll(() => page.evaluate(() => (window as any).__exports.length)).toBe(1)
+    const multiExport = await page.evaluate(() => (window as any).__exports[0])
+    expect(multiExport.csv).toBe(false)
+    const cols = multiExport.rows[0].changes.map((c: any) => c.column)
+    expect(cols).toHaveLength(3)
+    expect(new Set(cols).size).toBe(3)
+    expect(cols[0]).toContain('\n')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 test('colisión de etiquetas con flecha en emparejamiento manual (rápido, disco, portapapeles, CSV y TSV)', async ({
   page,
 }) => {
@@ -2613,4 +2732,20 @@ test('colisión de etiquetas con flecha en emparejamiento manual (rápido, disco
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('vista previa permite sobrescribir manualmente el separador autodetectado', async ({ page }) => {
+  writeFileSync(delimited, 'a,b;c\n1,2;3\n4,5;6\n')
+  await page.getByRole('button', { name: 'Abrir con vista previa' }).click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog.locator('.previewsummary')).toContainText('Coma')
+  await expect(dialog.locator('.widthtag')).toHaveText('2 columnas')
+  const sep = dialog.getByLabel('Separador', { exact: true })
+  await sep.selectOption(';')
+  await expect(dialog.locator('.widthtag')).toHaveText('2 columnas')
+  await expect(dialog.getByRole('columnheader', { name: 'a,b' })).toBeVisible()
+  await dialog.getByRole('button', { name: 'Abrir archivo', exact: true }).click()
+  await expect(page.locator('.resultcount')).toHaveText('2 filas')
+  await expect(page.locator('.separator-info')).toContainText('Punto y coma')
+  await expect(page.getByText('1,2', { exact: true })).toBeVisible()
 })

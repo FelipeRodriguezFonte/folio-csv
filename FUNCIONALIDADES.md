@@ -1,4 +1,4 @@
-# Funcionalidades implementadas — Folio CSV 2.0.4
+# Funcionalidades implementadas — Folio CSV 2.0.20
 
 ## 1. Motor de lectura, formatos y codificaciones
 
@@ -44,7 +44,7 @@
 - **Tablas dinámicas y gráficos** ofrece tablas dinámicas 1D/2D con promedio ponderado exacto (`recuento`, `no vacíos`, `suma`, `promedio`, `mínimo`, `máximo`), agrupación explícita de excedentes en «Otros», drill-down con clic, copia TSV y exportación atómica CSV/TSV. Incluye gráficos SVG nativos (**barras**, **líneas**, **sectores**, **histograma** y **dispersión** con correlación `r` de Pearson) y exportación SVG validada.
 - **Ayuda SQL** con filtros, ordenación y recuentos sobre las columnas de tus archivos, vista previa de la consulta y sugerencias para corregir filtros escritos directamente tras `FROM`. Si el archivo activo supera el límite SQL de 500.000 filas, se puede aplicar una coincidencia exacta en la tabla.
 - **Motor SQL integrado** de solo lectura sobre una o varias pestañas abiertas (`SELECT [DISTINCT]`, `INNER`/`LEFT`/`RIGHT`/`FULL JOIN` con hash join automático, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`/`OFFSET`, `CASE WHEN`, `LIKE`/`ILIKE` iterativo `O(n·m)`, agregados y funciones escalares). Rechaza escritura/DDL, múltiples sentencias y anidamiento > 64; muestra hasta 5.000 filas con aviso explícito, incluye historial local y exporta el 100% de forma atómica en CSV, TSV, JSON o JSON Lines.
-- **CLI `folio-cli`** sin dependencias extra con subcomandos `info`, `sql`, `diff`, `audit`, `recipe`, `convert` y `split`, salida estructurada `--json` y validación segura de destinos (rechaza enlaces simbólicos y sobrescritura de archivos de entrada).
+- **CLI `folio-cli`** sin dependencias extra con subcomandos `info`, `sql`, `diff` (con `--separator`, `--separator-a` y `--separator-b`, exportación CSV real para `.csv` y TSV para `.tsv`), `audit`, `recipe`, `convert` y `split`, salida estructurada `--json` y validación segura de destinos (rechaza enlaces simbólicos y sobrescritura de archivos de entrada).
 - Historial completo de **Deshacer y Rehacer** (incluye ediciones, reemplazos, transformaciones, eliminaciones masivas y cambios de estructura) sin modificar nunca el archivo original.
 
 ## 4. Exportación, portapapeles y utilidades de escritorio

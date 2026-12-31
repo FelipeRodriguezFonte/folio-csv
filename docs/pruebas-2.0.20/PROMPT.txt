@@ -1,0 +1,10 @@
+Actúa como auditor sénior independiente de Folio CSV 2.0.20 en macOS.
+
+Ejecuta los 75 casos descritos en `LEEME.md`, empezando por los casos 65 a 75 (hallazgo de prioridad ALTA de tu auditoría de 2.0.19 sobre autodetección de separadores en CSV multilínea y mejoras CLI):
+1. Autodetección en `notas0/1.csv`, `precio0/1.csv` y `multi0/1.csv` (apertura, vista previa, comparación, SQL y CLI) verificando separador `;`, recuentos exactos `10/10`, `1/1` y `1/1`, `0/0/1/9` y `0/0/1/0`.
+2. Tamaños `1, 2, 10, 31, 32, 33, 100, 1.000, 10.000`, cabeceras multilínea, comillas escapadas, CRLF/LF/CR, archivos sin cabecera, una columna, espacios legítimos y muestras truncadas > 128 KiB.
+3. Nuevas opciones de `folio-cli diff`: `--separator`, `--separator-a` y `--separator-b` (incluyendo `\t`, `||`, archivos heterogéneos, conflictos con exit 2 y exportación CSV real / TSV real).
+4. Rendimiento y memoria en 5 GB (`S1`–`S8`), incluyendo el coste explícito de autodetección del separador y apertura/indexación, contraste alternado frente a `2.0.19`, `10` ciclos CS + `10` ciclos CI y cancelación concurrente.
+5. Regresión completa de los casos 01 a 64 (incluyendo `cabeceras.py`, `validar_parche.py`, `validar_parche_2017.py`, `validar_parche_2018.py`, `validar_parche_2019.py`, `validar_parche_2020.py`, `validar_sumas.py`, `validar_exportacion.py` y `cotejar_pagina.py`).
+
+No modifiques el código, la instalación ni los datos originales.

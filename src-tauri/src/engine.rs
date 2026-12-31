@@ -577,7 +577,8 @@ impl Document {
                     let mut probe = vec![0; utf8_size.min(SAMPLE_BYTES as u64) as usize];
                     let mut reopened = tmp.reopen().map_err(err)?;
                     reopened.read_exact(&mut probe).map_err(err)?;
-                    let delimiter = Delimiter::resolve(&probe, &format, encoding)?;
+                    let probe_more = utf8_size > probe.len() as u64;
+                    let delimiter = Delimiter::resolve(&probe, &format, encoding, probe_more)?;
                     (
                         Some(Arc::new(tmp)),
                         utf8_size,
@@ -592,7 +593,7 @@ impl Document {
                         compressed,
                     )
                 } else {
-                    let delimiter = Delimiter::resolve(&logical_bytes, &format, encoding)?;
+                    let delimiter = Delimiter::resolve(&logical_bytes, &format, encoding, more)?;
                     (
                         gz_tmp.map(Arc::new),
                         logical_size,

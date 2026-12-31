@@ -1046,3 +1046,144 @@ fn cli_diff_disambiguates_arrow_labels_and_respects_csv_tsv() {
         assert_eq!(fs::read_to_string(&target).unwrap(), "NO_TOCAR\n");
     }
 }
+
+#[test]
+fn cli_diff_autodetects_multiline_and_supports_explicit_separators() {
+    let dir = tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_folio-cli");
+
+    // 1. Codex audit219 notas0/1 and multi0/1 with auto-detection, --key ID, CSV and TSV outputs.
+    let n0 = dir.path().join("notas0.csv");
+    let n1 = dir.path().join("notas1.csv");
+    let mut s0 = String::from("ID;Notas;Precio\n");
+    let mut s1 = String::from("ID;Notas;Precio\n");
+    for j in 1..=10 {
+        let note = "Entrega pendiente\nCliente avisado\nRevisar mañana";
+        s0.push_str(&format!("{j};\"{note}\";{}\n", if j == 1 { 25 } else { 10 }));
+        s1.push_str(&format!("{j};\"{note}\";{}\n", if j == 1 { 26 } else { 10 }));
+    }
+    fs::write(&n0, &s0).unwrap();
+    fs::write(&n1, &s1).unwrap();
+    let out_json = Command::new(bin)
+        .args(["diff", n0.to_str().unwrap(), n1.to_str().unwrap(), "--key", "ID", "--json"])
+        .output()
+        .unwrap();
+    assert!(out_json.status.success(), "{}", String::from_utf8_lossy(&out_json.stderr));
+    let val: serde_json::Value = serde_json::from_slice(&out_json.stdout).unwrap();
+    assert_eq!(val["rowsA"], 10);
+    assert_eq!(val["rowsB"], 10);
+    assert_eq!(val["modified"], 1);
+    assert_eq!(val["unchanged"], 9);
+
+    let m0 = dir.path().join("multi0.csv");
+    let m1 = dir.path().join("multi1.csv");
+    fs::write(
+        &m0,
+        "ID;\"A\nB\";\"A\nB → A\nB (columna 2)\";\"A\nB (columna 2) → A\nB (columna 2)\"\nP1;0;1;2\n",
+    )
+    .unwrap();
+    fs::write(
+        &m1,
+        "ID;\"A\nB\";\"A\nB\";\"A\nB → A\nB (columna 2)\";\"A\nB (columna 2) → A\nB (columna 2)\"\nP1;100;999;101;102\n",
+    )
+    .unwrap();
+    let m_csv = dir.path().join("multi.csv");
+    let m_tsv = dir.path().join("multi.tsv");
+    for (out, delim) in [(&m_csv, b','), (&m_tsv, b'\t')] {
+        let run = Command::new(bin)
+            .args([
+                "diff",
+                m0.to_str().unwrap(),
+                m1.to_str().unwrap(),
+                "--key",
+                "ID",
+                "--json",
+                "-o",
+                out.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        let mv: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+        assert_eq!((mv["rowsA"].as_u64(), mv["rowsB"].as_u64(), mv["added"].as_u64(), mv["modified"].as_u64()), (Some(1), Some(1), Some(0), Some(1)));
+        let mut rdr = csv::ReaderBuilder::new().delimiter(delim).from_path(out).unwrap();
+        let rows: Vec<_> = rdr.records().map(|r| r.unwrap()).collect();
+        assert_eq!(rows.len(), 3);
+        assert!(rows[0][2].contains('\n'), "expected multiline header preserved: {:?}", &rows[0]);
+        let uniq: std::collections::HashSet<&str> = rows.iter().map(|r| &r[2]).collect();
+        assert_eq!(uniq.len(), 3);
+    }
+
+    // 2. Explicit --separator, --separator-a / --separator-b (heterogeneous, \t, ||).
+    let ha = dir.path().join("het_a.csv");
+    let hb = dir.path().join("het_b.csv");
+    fs::write(&ha, "ID;Valor;Nota\n1;10;\"a\nb\"\n2;20;ok\n").unwrap();
+    fs::write(&hb, "ID,Valor,Nota\n1,11,\"a\nb\"\n2,20,ok\n").unwrap();
+    let run_het = Command::new(bin)
+        .args([
+            "diff",
+            ha.to_str().unwrap(),
+            hb.to_str().unwrap(),
+            "--key",
+            "ID",
+            "--separator-a",
+            ";",
+            "--separator-b",
+            ",",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(run_het.status.success(), "{}", String::from_utf8_lossy(&run_het.stderr));
+    let hv: serde_json::Value = serde_json::from_slice(&run_het.stdout).unwrap();
+    assert_eq!((hv["modified"].as_u64(), hv["unchanged"].as_u64()), (Some(1), Some(1)));
+
+    let ta = dir.path().join("tab_a.tsv");
+    let tb = dir.path().join("pipe_b.dat");
+    fs::write(&ta, "ID\tValor\n1\t10\n").unwrap();
+    fs::write(&tb, "ID||Valor\n1||11\n").unwrap();
+    let run_tab = Command::new(bin)
+        .args([
+            "diff",
+            ta.to_str().unwrap(),
+            tb.to_str().unwrap(),
+            "--key",
+            "ID",
+            "--separator-a",
+            "\\t",
+            "--separator-b",
+            "||",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(run_tab.status.success(), "{}", String::from_utf8_lossy(&run_tab.stderr));
+    let tv: serde_json::Value = serde_json::from_slice(&run_tab.stdout).unwrap();
+    assert_eq!(tv["modified"], 1);
+
+    // Same separator flag (--separator).
+    let run_same = Command::new(bin)
+        .args(["diff", n0.to_str().unwrap(), n1.to_str().unwrap(), "--separator", ";", "--key", "ID", "--json"])
+        .output()
+        .unwrap();
+    assert!(run_same.status.success());
+
+    // 3. Conflicts, duplicates, invalid separators (must exit 2) and overwrite protection.
+    for bad_args in [
+        vec!["diff", n0.to_str().unwrap(), n1.to_str().unwrap(), "--separator", ";", "--separator-a", ";"],
+        vec!["diff", n0.to_str().unwrap(), n1.to_str().unwrap(), "--separator", ";", "--separator-b", ";"],
+        vec!["diff", n0.to_str().unwrap(), n1.to_str().unwrap(), "--separator", ";", "--separator", ","],
+        vec!["diff", n0.to_str().unwrap(), n1.to_str().unwrap(), "--separator", ""],
+        vec!["diff", n0.to_str().unwrap(), n1.to_str().unwrap(), "--separator", "\""],
+        vec!["diff", n0.to_str().unwrap(), n1.to_str().unwrap(), "--separator", "a\nb"],
+    ] {
+        let r = Command::new(bin).args(&bad_args).output().unwrap();
+        assert_eq!(r.status.code(), Some(2), "expected exit 2 for {bad_args:?}: {}", String::from_utf8_lossy(&r.stderr));
+    }
+    let overwrite = Command::new(bin)
+        .args(["diff", n0.to_str().unwrap(), n1.to_str().unwrap(), "-o", n0.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!overwrite.status.success());
+    assert_eq!(fs::read_to_string(&n0).unwrap(), s0);
+}

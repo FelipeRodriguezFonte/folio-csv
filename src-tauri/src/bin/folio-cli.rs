@@ -42,8 +42,10 @@ SUBCOMANDOS:
   sql --query \"<SQL>\" -i <archivo> [--as <alias>] [-i ...] [-o <salida>] [--format csv|tsv|json|jsonl]
       Ejecuta una consulta SQL de solo lectura sobre uno o varios archivos.
 
-  diff <archivoA> <archivoB> [--key <col>] [--case-sensitive] [--json] [-o <salida>] [--filter all|added|removed|modified]
-      Compara dos archivos en modo offline (sin límite fijo de filas).
+  diff <archivoA> <archivoB> [--key <col>] [--case-sensitive] [--separator <sep> | --separator-a <sep> --separator-b <sep>] [--json] [-o <salida>] [--filter all|added|removed|modified]
+      Compara dos archivos en modo offline (sin límite fijo de filas). Permite
+      fijar separadores explícitos (usa \t para tabulador). Con -o *.csv genera
+      CSV separado por comas y con -o *.tsv genera TSV con tabulador.
 
   audit <archivo> [--json] [-o <salida>] [--format csv|tsv|json]
       Ejecuta la auditoría de calidad de datos.
@@ -97,17 +99,32 @@ fn wait_ready(doc: &Arc<Document>) -> Result<()> {
     }
 }
 
-fn open_ready(path: &Path, sheet: Option<String>) -> Result<Arc<Document>> {
+fn open_ready(
+    path: &Path,
+    sheet: Option<String>,
+    separator: Option<String>,
+) -> Result<Arc<Document>> {
     if !path.is_file() {
         return Err(format!("No se encontró el archivo '{}'.", path.display()));
     }
     let fmt = Format {
         sheet,
+        separator,
         ..Default::default()
     };
     let doc = Document::open(Some(path.to_path_buf()), fmt)?;
     wait_ready(&doc)?;
     Ok(doc)
+}
+
+fn parse_cli_separator(raw: &str, flag: &str) -> std::result::Result<String, ExitErr> {
+    let sep = if raw == "\\t" { "\t" } else { raw };
+    if sep.is_empty() || sep.contains(['"', '\r', '\n', '\0']) {
+        return Err(ExitErr::Usage(format!(
+            "Separador no válido para {flag}. No puede estar vacío ni contener comillas dobles, saltos de línea o bytes nulos."
+        )));
+    }
+    Ok(sep.to_owned())
 }
 
 fn validate_cli_dest(dest: &Path, inputs: &[PathBuf]) -> Result<()> {
@@ -183,7 +200,7 @@ fn cmd_info(args: &[String]) -> std::result::Result<(), ExitErr> {
     let Some(path) = path else {
         return Err(ExitErr::Usage("Uso: folio-cli info <archivo> [--json]".into()));
     };
-    let doc = open_ready(&path, None)?;
+    let doc = open_ready(&path, None, None)?;
     let info = doc.info();
     if as_json {
         println!(
@@ -251,7 +268,7 @@ fn cmd_sql(args: &[String]) -> std::result::Result<(), ExitErr> {
 
     let mut sources = Vec::with_capacity(inputs.len());
     for (idx, (p, alias)) in inputs.into_iter().enumerate() {
-        let doc = open_ready(&p, None)?;
+        let doc = open_ready(&p, None, None)?;
         let name = alias.unwrap_or_else(|| doc.info().name);
         sources.push(SqlSource {
             id: (idx + 1) as u32,
@@ -277,6 +294,9 @@ fn cmd_diff(args: &[String]) -> std::result::Result<(), ExitErr> {
     let mut as_json = false;
     let mut output: Option<PathBuf> = None;
     let mut filter = "all".to_owned();
+    let mut sep_both: Option<String> = None;
+    let mut sep_a: Option<String> = None;
+    let mut sep_b: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -286,6 +306,33 @@ fn cmd_diff(args: &[String]) -> std::result::Result<(), ExitErr> {
             }
             "--key" => key = Some(next_arg(args, &mut i, "--key")?),
             "--case-sensitive" => case_sensitive = true,
+            "--separator" | "--sep" => {
+                if sep_both.is_some() {
+                    return Err(ExitErr::Usage(
+                        "--separator solo puede especificarse una vez.".into(),
+                    ));
+                }
+                let raw = next_arg(args, &mut i, "--separator")?;
+                sep_both = Some(parse_cli_separator(&raw, "--separator")?);
+            }
+            "--separator-a" | "--sep-a" => {
+                if sep_a.is_some() {
+                    return Err(ExitErr::Usage(
+                        "--separator-a solo puede especificarse una vez.".into(),
+                    ));
+                }
+                let raw = next_arg(args, &mut i, "--separator-a")?;
+                sep_a = Some(parse_cli_separator(&raw, "--separator-a")?);
+            }
+            "--separator-b" | "--sep-b" => {
+                if sep_b.is_some() {
+                    return Err(ExitErr::Usage(
+                        "--separator-b solo puede especificarse una vez.".into(),
+                    ));
+                }
+                let raw = next_arg(args, &mut i, "--separator-b")?;
+                sep_b = Some(parse_cli_separator(&raw, "--separator-b")?);
+            }
             "--json" => as_json = true,
             "-o" | "--output" => output = Some(PathBuf::from(next_arg(args, &mut i, "-o")?)),
             "--filter" => filter = next_arg(args, &mut i, "--filter")?.to_ascii_lowercase(),
@@ -296,9 +343,14 @@ fn cmd_diff(args: &[String]) -> std::result::Result<(), ExitErr> {
         }
         i += 1;
     }
+    if sep_both.is_some() && (sep_a.is_some() || sep_b.is_some()) {
+        return Err(ExitErr::Usage(
+            "No combines --separator con --separator-a ni --separator-b.".into(),
+        ));
+    }
     if positional.len() != 2 {
         return Err(ExitErr::Usage(
-            "Uso: folio-cli diff <archivoA> <archivoB> [--key <col>] [--case-sensitive] [--json] [-o <salida>]".into(),
+            "Uso: folio-cli diff <archivoA> <archivoB> [--key <col>] [--case-sensitive] [--separator <sep> | --separator-a <sep> --separator-b <sep>] [--json] [-o <salida>]".into(),
         ));
     }
     if !matches!(filter.as_str(), "all" | "added" | "removed" | "modified") {
@@ -310,8 +362,10 @@ fn cmd_diff(args: &[String]) -> std::result::Result<(), ExitErr> {
     if let Some(ref out) = out_norm {
         validate_cli_dest(out, &positional)?;
     }
-    let a = open_ready(&positional[0], None)?;
-    let b = open_ready(&positional[1], None)?;
+    let chosen_a = sep_both.clone().or(sep_a);
+    let chosen_b = sep_both.or(sep_b);
+    let a = open_ready(&positional[0], None, chosen_a)?;
+    let b = open_ready(&positional[1], None, chosen_b)?;
     let req = DiffRequest {
         key_column: key,
         case_sensitive,
@@ -389,7 +443,7 @@ fn cmd_audit(args: &[String]) -> std::result::Result<(), ExitErr> {
     if let Some(ref out) = out_norm {
         validate_cli_dest(out, std::slice::from_ref(&path))?;
     }
-    let doc = open_ready(&path, None)?;
+    let doc = open_ready(&path, None, None)?;
     let req = AuditRequest { filtered: false };
     let report = audit_document(&doc, &req)?;
     if let Some(out) = out_norm {
@@ -448,7 +502,7 @@ fn cmd_recipe(args: &[String]) -> std::result::Result<(), ExitErr> {
     )?;
     validate_cli_dest(&out, &positional)?;
     let recipe = load_recipe(&positional[0])?;
-    let doc = open_ready(&positional[1], None)?;
+    let doc = open_ready(&positional[1], None, None)?;
     let res = doc.run_recipe(recipe)?;
     doc.convert_with(
         &out,
@@ -516,7 +570,7 @@ fn cmd_convert(args: &[String]) -> std::result::Result<(), ExitErr> {
         "csv",
     )?;
     validate_cli_dest(&out, std::slice::from_ref(&input))?;
-    let doc = open_ready(&input, sheet)?;
+    let doc = open_ready(&input, sheet, None)?;
     let rows = doc.convert_with(
         &out,
         SaveOptions {
@@ -601,7 +655,7 @@ fn cmd_split(args: &[String]) -> std::result::Result<(), ExitErr> {
     let fmt = resolve_format(None, format.as_deref(), &["csv", "tsv"], "csv")?;
     let dir_clean = strip_trailing_seps(&dir_raw);
     folio_csv::engine::validate_output_dir(&dir_clean)?;
-    let doc = open_ready(&input, None)?;
+    let doc = open_ready(&input, None, None)?;
     let (mode, col_idx) = if rows.is_some() {
         ("by_rows".to_owned(), None)
     } else if parts.is_some() {

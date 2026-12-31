@@ -188,9 +188,10 @@ impl Delimiter {
         bytes: &[u8],
         format: &Format,
         encoding: Encoding,
+        more: bool,
     ) -> Result<Self> {
         let (text, spaces) = match format.separator.as_deref() {
-            None => detect(bytes),
+            None => detect(bytes, more),
             Some(s) => (s.to_string(), format.collapse_spaces),
         };
         if text.is_empty() || text.contains(['"', '\r', '\n', '\0']) {
@@ -226,102 +227,381 @@ impl Delimiter {
     }
 }
 
-// Compare parsed field counts rather than raw occurrences. Prefer a matching
-// header and conventional CSV separators over punctuation in dates or prose.
-fn detect(bytes: &[u8]) -> (String, bool) {
-    let mut best = (0, ",".to_string(), false);
+const DETECT_MAX_RECORDS: usize = 64;
+
+#[derive(Debug, Default)]
+struct CandidateStats {
+    records: usize,
+    first_width: usize,
+    widths: HashMap<usize, usize>,
+    quote_bad_records: usize,
+    valid_quoted_fields: usize,
+    quoted_multiline_records: usize,
+    doubled: bool,
+    all_empty_gaps: bool,
+}
+
+// Single-pass bounded structural scan for delimiter detection. Tracks logical
+// records (preserving quoted newlines), header consistency, RFC-4180 quote
+// validity, empty fields and doubled delimiters (||, ::) without allocating
+// cell buffers or reading beyond the supplied sample prefix.
+fn analyze_candidate(bytes: &[u8], sep: u8, collapse_spaces: bool, more: bool) -> CandidateStats {
+    let mut stats = CandidateStats {
+        doubled: matches!(sep, b'|' | b':'),
+        all_empty_gaps: sep == b' ' && !collapse_spaces,
+        ..Default::default()
+    };
+    let mut pos = if bytes.starts_with(b"\xef\xbb\xbf") {
+        3
+    } else {
+        0
+    };
+    let len = bytes.len();
+
+    while pos < len && stats.records < DETECT_MAX_RECORDS {
+        // Skip blank physical lines outside quotes (and space-only lines when collapsing spaces).
+        loop {
+            if pos >= len {
+                return stats;
+            }
+            if matches!(bytes[pos], b'\r' | b'\n') {
+                pos += 1;
+                continue;
+            }
+            if collapse_spaces && bytes[pos] == b' ' {
+                let mut probe = pos;
+                while probe < len && bytes[probe] == b' ' {
+                    probe += 1;
+                }
+                if probe >= len {
+                    return stats;
+                }
+                if matches!(bytes[probe], b'\r' | b'\n') {
+                    pos = probe + 1;
+                    continue;
+                }
+                pos = probe;
+            }
+            break;
+        }
+
+        let mut width = 0usize;
+        let mut record_bad_quote = false;
+        let mut record_valid_quoted = 0usize;
+        let mut record_multiline = false;
+        let mut record_has_empty = false;
+        let mut record_doubled_ok = stats.doubled;
+        let mut hit_eof_truncated = false;
+
+        loop {
+            let field_idx = width;
+            width += 1;
+
+            if pos < len && bytes[pos] == b'"' {
+                pos += 1;
+                let start = pos;
+                let mut closed = false;
+                let mut field_multiline = false;
+                let mut field_empty = false;
+                while pos < len {
+                    match memchr::memchr3(b'"', b'\r', b'\n', &bytes[pos..]) {
+                        Some(rel) => {
+                            let at = pos + rel;
+                            match bytes[at] {
+                                b'"' => {
+                                    if at + 1 < len && bytes[at + 1] == b'"' {
+                                        pos = at + 2;
+                                    } else {
+                                        field_empty = at == start;
+                                        pos = at + 1;
+                                        closed = true;
+                                        break;
+                                    }
+                                }
+                                _ => {
+                                    field_multiline = true;
+                                    pos = at + 1;
+                                }
+                            }
+                        }
+                        None => {
+                            pos = len;
+                            break;
+                        }
+                    }
+                }
+                if !closed {
+                    hit_eof_truncated = true;
+                    if !more {
+                        record_bad_quote = true;
+                    }
+                    if field_empty {
+                        record_has_empty = true;
+                    }
+                    if record_doubled_ok && field_idx % 2 == 1 {
+                        record_doubled_ok = false;
+                    }
+                    break;
+                }
+                if field_empty {
+                    record_has_empty = true;
+                }
+                if record_doubled_ok && field_idx % 2 == 1 && !field_empty {
+                    record_doubled_ok = false;
+                }
+                if pos >= len {
+                    record_valid_quoted += 1;
+                    record_multiline |= field_multiline;
+                    break;
+                }
+                if bytes[pos] == sep {
+                    record_valid_quoted += 1;
+                    record_multiline |= field_multiline;
+                    pos += 1;
+                    if collapse_spaces {
+                        while pos < len && bytes[pos] == b' ' {
+                            pos += 1;
+                        }
+                        if pos >= len {
+                            break;
+                        }
+                        if bytes[pos] == b'\r' {
+                            pos += 1;
+                            if pos < len && bytes[pos] == b'\n' {
+                                pos += 1;
+                            }
+                            break;
+                        }
+                        if bytes[pos] == b'\n' {
+                            pos += 1;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if bytes[pos] == b'\r' {
+                    record_valid_quoted += 1;
+                    record_multiline |= field_multiline;
+                    pos += 1;
+                    if pos < len && bytes[pos] == b'\n' {
+                        pos += 1;
+                    }
+                    break;
+                }
+                if bytes[pos] == b'\n' {
+                    record_valid_quoted += 1;
+                    record_multiline |= field_multiline;
+                    pos += 1;
+                    break;
+                }
+                // Trailing characters right after a closing quote (e.g. "1"; or "a"b).
+                record_bad_quote = true;
+                while pos < len && bytes[pos] != sep && !matches!(bytes[pos], b'\r' | b'\n') {
+                    pos += 1;
+                }
+                if pos >= len {
+                    break;
+                }
+                if bytes[pos] == sep {
+                    pos += 1;
+                    if collapse_spaces {
+                        while pos < len && bytes[pos] == b' ' {
+                            pos += 1;
+                        }
+                        if pos >= len {
+                            break;
+                        }
+                        if bytes[pos] == b'\r' {
+                            pos += 1;
+                            if pos < len && bytes[pos] == b'\n' {
+                                pos += 1;
+                            }
+                            break;
+                        }
+                        if bytes[pos] == b'\n' {
+                            pos += 1;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if bytes[pos] == b'\r' {
+                    pos += 1;
+                    if pos < len && bytes[pos] == b'\n' {
+                        pos += 1;
+                    }
+                    break;
+                }
+                pos += 1;
+                break;
+            }
+
+            // Unquoted field: any embedded '"' signals a broken quote boundary
+            // (for example, choosing space on a semicolon-delimited multiline CSV).
+            let start = pos;
+            let mut end = len;
+            let mut term = 0u8;
+            while pos < len {
+                let Some(rel) = memchr::memchr3(sep, b'\r', b'\n', &bytes[pos..]) else {
+                    if memchr(b'"', &bytes[pos..]).is_some() {
+                        record_bad_quote = true;
+                    }
+                    pos = len;
+                    break;
+                };
+                let at = pos + rel;
+                if memchr(b'"', &bytes[pos..at]).is_some() {
+                    record_bad_quote = true;
+                }
+                end = at;
+                term = bytes[at];
+                pos = at + 1;
+                break;
+            }
+            let field_empty = end == start;
+            if field_empty {
+                record_has_empty = true;
+            }
+            if record_doubled_ok && field_idx % 2 == 1 && !field_empty {
+                record_doubled_ok = false;
+            }
+            if term == sep {
+                if collapse_spaces {
+                    while pos < len && bytes[pos] == b' ' {
+                        pos += 1;
+                    }
+                    if pos >= len {
+                        break;
+                    }
+                    if bytes[pos] == b'\r' {
+                        pos += 1;
+                        if pos < len && bytes[pos] == b'\n' {
+                            pos += 1;
+                        }
+                        break;
+                    }
+                    if bytes[pos] == b'\n' {
+                        pos += 1;
+                        break;
+                    }
+                }
+                continue;
+            }
+            if term == b'\r' && pos < len && bytes[pos] == b'\n' {
+                pos += 1;
+            }
+            break;
+        }
+
+        // Ignore a final record truncated mid-quote by the sample boundary when more bytes remain.
+        if more && hit_eof_truncated && stats.records > 0 {
+            break;
+        }
+
+        if stats.records == 0 {
+            stats.first_width = width;
+        }
+        stats.records += 1;
+        if stats.all_empty_gaps {
+            stats.all_empty_gaps &= record_has_empty;
+        }
+        if record_bad_quote {
+            stats.quote_bad_records += 1;
+        }
+        stats.valid_quoted_fields += record_valid_quoted;
+        if record_multiline && !record_bad_quote {
+            stats.quoted_multiline_records += 1;
+        }
+        if width > 1 {
+            if stats.doubled && (width.is_multiple_of(2) || !record_doubled_ok) {
+                stats.doubled = false;
+            }
+            *stats.widths.entry(width).or_insert(0) += 1;
+        }
+    }
+
+    stats
+}
+
+fn score_candidate(sep: u8, collapse_spaces: bool, stats: &CandidateStats) -> Option<i64> {
+    if stats.records == 0 || (sep == b' ' && !collapse_spaces && stats.all_empty_gaps) {
+        return None;
+    }
+    let bad_ratio = ((stats.quote_bad_records * 1000) / stats.records) as i64;
+    let priority: i64 = match (sep, collapse_spaces) {
+        (b',' | b';' | b'\t' | b'|', false) => 220,
+        (b':' | b'#' | b'~', false) => 110,
+        (b' ', false) => 20,
+        (b' ', true) => 10,
+        _ => 100,
+    };
+    let clean_quote_bonus: i64 = if stats.quote_bad_records == 0 {
+        (if stats.valid_quoted_fields > 0 { 250 } else { 0 })
+            + (if stats.quoted_multiline_records > 0 { 250 } else { 0 })
+    } else {
+        0
+    };
+
+    stats
+        .widths
+        .iter()
+        .filter_map(|(&width, &count)| {
+            let effective = if stats.doubled {
+                width.div_ceil(2)
+            } else {
+                width
+            };
+            if width <= 1 || effective <= 1 {
+                return None;
+            }
+            // Reject accidental splits that fail to hold across at least half the sample.
+            if stats.records >= 2 && count * 2 < stats.records {
+                return None;
+            }
+            // Protect single-column prose lists (e.g. city names with spaces) unless
+            // almost the entire sample strongly agrees on a multi-column space layout.
+            if sep == b' ' && stats.first_width == 1 && (stats.records < 4 || count * 4 < stats.records * 3) {
+                return None;
+            }
+            let ratio_score = (((count * 1000) / stats.records) as i64) * 2;
+            let header_score = if width == stats.first_width { 700 } else { 0 };
+            let quote_penalty = bad_ratio * 2;
+            let confirm_bonus = (count.min(16) as i64) * 2;
+            let width_bonus = effective.min(50) as i64;
+            Some(
+                ratio_score + header_score - quote_penalty + clean_quote_bonus + priority
+                    + confirm_bonus
+                    + width_bonus,
+            )
+        })
+        .max()
+}
+
+// Compare proportional consistency, header alignment and RFC-4180 quote validity
+// across logical records so splitting quoted newlines can never inflate a wrong
+// candidate's score. Exact ties break deterministically in conventional order:
+// ',' > ';' > '\t' > '|' > ':' > '#' > '~' > literal space > collapsed spaces.
+fn detect(bytes: &[u8], more: bool) -> (String, bool) {
+    let mut best = (i64::MIN, ",".to_string(), false);
     for &sep in b",;\t|:#~ " {
         if !bytes.contains(&sep) {
             continue;
         }
-        let mut reader = ReaderBuilder::new()
-            .has_headers(false)
-            .flexible(true)
-            .delimiter(sep)
-            .from_reader(bytes);
-        let mut freq = HashMap::new();
-        let mut first = 0;
-        let mut doubled = matches!(sep, b'|' | b':');
-        let mut all_empty_gaps = sep == b' ';
-        let mut rows_seen = 0usize;
-        let mut row = ByteRecord::new();
-        for i in 0..32 {
-            if !matches!(reader.read_byte_record(&mut row), Ok(true)) {
-                break;
-            }
-            rows_seen += 1;
-            let width = row.len();
-            if sep == b' ' {
-                all_empty_gaps &= row.iter().any(|v| v.is_empty());
-            }
-            if i == 0 {
-                first = width;
-            }
-            if width > 1 {
-                if doubled
-                    && (width.is_multiple_of(2)
-                        || row.iter().skip(1).step_by(2).any(|s| !s.is_empty()))
-                {
-                    doubled = false;
-                }
-                *freq.entry(width).or_insert(0usize) += 1;
-            }
-        }
-        if !(sep == b' ' && rows_seen > 0 && all_empty_gaps) {
-            let score = freq
-                .into_iter()
-                .map(|(width, count)| {
-                    let priority = match sep {
-                        b',' | b';' | b'\t' | b'|' => 200,
-                        b' ' => 1,
-                        _ => 100,
-                    };
-                    let effective = if doubled { width.div_ceil(2) } else { width };
-                    count * 1000
-                        + usize::from(width == first) * 500
-                        + priority
-                        + effective.min(99)
-                })
-                .max()
-                .unwrap_or(0);
+        let stats = analyze_candidate(bytes, sep, false, more);
+        if let Some(score) = score_candidate(sep, false, &stats) {
             if score > best.0 {
-                best = (
-                    score,
-                    (sep as char)
-                        .to_string()
-                        .repeat(if doubled { 2 } else { 1 }),
-                    false,
-                );
+                let text = (sep as char)
+                    .to_string()
+                    .repeat(if stats.doubled { 2 } else { 1 });
+                best = (score, text, false);
             }
         }
         if sep == b' ' {
-            // Evaluate collapsed space runs using the real sequence reader so
-            // quoted empty fields ("") are counted and padding is ignored.
-            let space_runs = Delimiter::from_raw(" ".into(), vec![b' '], true);
-            let mut reader = DataReader::new(bytes, &space_runs, 16 * 1024);
-            let mut freq = HashMap::new();
-            let mut first = 0;
-            for i in 0..32 {
-                if !matches!(reader.read_byte_record(&mut row), Ok(true)) {
-                    break;
+            let space_stats = analyze_candidate(bytes, b' ', true, more);
+            if let Some(score) = score_candidate(b' ', true, &space_stats) {
+                if score > best.0 {
+                    best = (score, " ".into(), true);
                 }
-                let width = row.len();
-                if i == 0 {
-                    first = width;
-                }
-                if width > 1 {
-                    *freq.entry(width).or_insert(0usize) += 1;
-                }
-            }
-            let score = freq
-                .into_iter()
-                .map(|(width, count)| {
-                    count * 1000 + usize::from(width == first) * 500 + width.min(99)
-                })
-                .max()
-                .unwrap_or(0);
-            if score > best.0 {
-                best = (score, " ".into(), true);
             }
         }
     }

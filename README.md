@@ -113,6 +113,8 @@ Desde 2.0.18, la omisión rápida `eq_ignore_ascii_case` se desactiva cuando el 
 
 Desde 2.0.19, `resolve_cell_labels` garantiza la unicidad del conjunto final de etiquetas de comparación **después** de componer el formato `A → B` (incluyendo emparejamientos automáticos, manuales y colisiones encadenadas con flecha), preservando intactas las cabeceras literales. Además, `folio-cli diff -o <salida>` exporta CSV real separado por comas cuando la extensión es `.csv` y TSV cuando es `.tsv` u otra. En `aligned/permutation.rs`, la clasificación de mayúsculas/minúsculas usa una tabla sin ramas calculada solo en el primer archivo y separa la ruta caliente con distinción de mayúsculas de la ruta con plegado ASCII.
 
+Desde 2.0.20, la autodetección de separadores evalúa hasta 64 registros lógicos completos usando consistencia proporcional, alineación con la primera fila y validez RFC-4180 de comillas, evitando que un separador erróneo gane al fragmentar campos o cabeceras multilínea. Los empates exactos se resuelven de forma determinista por prioridad convencional (`, > ; > \t > | > : > # > ~ > espacio literal > espacios agrupados`), y las muestras truncadas al límite de 128 KiB no penalizan el último registro incompleto. El separador explícito prevalece siempre sobre la autodetección, y `folio-cli diff` incorpora `--separator`, `--separator-a` y `--separator-b` (con `\t` para tabulador) para comparar archivos con separadores distintos.
+
 Al cerrar cualquiera de los documentos o iniciar una nueva detección que comparte uno de ellos se descarta la correspondencia anterior. El motor conserva una sola pareja y limita a 1,5 GiB la ventana de datos del primer archivo. La memoria residente del proceso puede superar ese tamaño. **Copiar página TSV** y **Copiar TSV** utilizan las mismas cinco columnas que la exportación, con una línea lógica por celda distinta.
 
 ### Opciones avanzadas y comparación visual (1.2.0)
@@ -202,7 +204,7 @@ folio-cli info datos.csv --json
 folio-cli sql -i ventas.csv --as v -i clientes.csv --as c \
   --query "SELECT v.id, c.nombre, v.total FROM v INNER JOIN c ON v.cliente = c.id" \
   -o cruce.csv
-folio-cli diff anterior.csv actual.csv --key Pedido --json -o diferencias.tsv
+folio-cli diff anterior.csv actual.csv --key Pedido --separator-a ";" --separator-b "," --json -o diferencias.tsv
 folio-cli audit datos.csv --json -o auditoria.json
 folio-cli recipe limpieza.json datos.csv -o limpio.xlsx
 folio-cli convert datos.parquet -o datos.csv
