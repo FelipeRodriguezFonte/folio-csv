@@ -215,7 +215,7 @@ async fn export_audit(
     };
     let dest = rfd::AsyncFileDialog::new()
         .set_title("Exportar informe de calidad")
-        .set_file_name(format!("Auditoria_Calidad.{ext}"))
+        .set_file_name(if format == "structure-csv" { "Incidencias_Estructura.csv".into() } else { format!("Auditoria_Calidad.{ext}") })
         .add_filter(ext.to_uppercase(), &[ext])
         .save_file()
         .await;

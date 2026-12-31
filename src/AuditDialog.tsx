@@ -191,7 +191,7 @@ export function AuditDialog({
     }
   }
 
-  async function exportAuditReport(format: 'csv' | 'json') {
+  async function exportAuditReport(format: 'csv' | 'json' | 'structure-csv') {
     if (busy) return
     setError('')
     setSaved('')
@@ -202,7 +202,9 @@ export function AuditDialog({
         options: { filtered: hasView && filtered },
         format,
       })
-      if (res) setSaved(`Informe de calidad guardado en ${res.path} (${n(res.count)} columnas).`)
+      if (res) setSaved(format === 'structure-csv'
+        ? `Registros afectados exportados a ${res.path} · ${n(res.count)}`
+        : `Informe de calidad guardado en ${res.path} (${n(res.count)} columnas).`)
     } catch (e) {
       setError(String(e))
     } finally {
@@ -341,6 +343,12 @@ export function AuditDialog({
                   >
                     Exportar JSON
                   </button>
+                  {!!report.structure?.affectedRecords && !(hasView && filtered) && (
+                    <button type="button" className="btn" disabled={!!busy}
+                      onClick={() => void exportAuditReport('structure-csv')}>
+                      Exportar incidencias de estructura (CSV)
+                    </button>
+                  )}
                 </>
               )}
             </div>

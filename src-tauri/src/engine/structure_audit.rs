@@ -41,9 +41,15 @@ struct Record {
 }
 
 impl Record {
-    fn finish(&mut self, report: &mut StructureReport, header: &mut bool, spaces: bool) {
+    fn finish(
+        &mut self,
+        report: &mut StructureReport,
+        header: &mut bool,
+        spaces: bool,
+        emit: &mut impl FnMut(&StructureIssue, usize) -> Result<()>,
+    ) -> Result<()> {
         if self.fields == 0 {
-            return;
+            return Ok(());
         }
         if spaces && self.field == Field::Start {
             self.fields -= 1;
@@ -62,21 +68,28 @@ impl Record {
         report.malformed_quotes += u64::from(self.quote.is_some());
         if self.fields != report.expected_fields || self.quote.is_some() {
             report.affected_records += 1;
+            let issue = StructureIssue {
+                line: self.line,
+                fields: self.fields,
+                quote: self.quote,
+                header: *header,
+            };
+            emit(&issue, report.expected_fields)?;
             if report.samples.len() < 12 {
-                report.samples.push(StructureIssue {
-                    line: self.line,
-                    fields: self.fields,
-                    quote: self.quote,
-                    header: *header,
-                });
+                report.samples.push(issue);
             }
         }
         *header = false;
         *self = Self::default();
+        Ok(())
     }
 }
 
-pub(super) fn scan(doc: &Document, token: u64) -> Result<Option<StructureReport>> {
+pub(super) fn scan(
+    doc: &Document,
+    token: u64,
+    mut emit: impl FnMut(&StructureIssue, usize) -> Result<()>,
+) -> Result<Option<StructureReport>> {
     if doc.json_kind.is_some() || matches!(doc.source_kind.as_deref(), Some("xlsx" | "parquet")) {
         return Ok(None);
     }
@@ -118,7 +131,7 @@ pub(super) fn scan(doc: &Document, token: u64) -> Result<Option<StructureReport>
             cr = b == b'\r';
             if matches!(b, b'\r' | b'\n') {
                 if row.field != Field::Quoted {
-                    row.finish(&mut report, &mut header, spaces);
+                    row.finish(&mut report, &mut header, spaces, &mut emit)?;
                 }
                 line += 1;
                 continue;
@@ -161,7 +174,68 @@ pub(super) fn scan(doc: &Document, token: u64) -> Result<Option<StructureReport>
         buf.copy_within(i..end, 0);
         retained = end - i;
     }
-    row.finish(&mut report, &mut header, spaces);
+    row.finish(&mut report, &mut header, spaces, &mut emit)?;
     doc.check_source()?;
     Ok(Some(report))
+}
+
+pub(super) fn export_csv(doc: &Document, path: &Path, token: u64) -> Result<u64> {
+    doc.check_source()?;
+    let mut tmp = tempfile::NamedTempFile::new_in(output_parent(path)?).map_err(err)?;
+    let mut writer = csv::Writer::from_writer(tmp.as_file_mut());
+    writer
+        .write_record([
+            "Línea inicial",
+            "Cabecera",
+            "Campos esperados",
+            "Campos encontrados",
+            "Diferencia",
+            "Comillas",
+        ])
+        .map_err(err)?;
+    let report = scan(doc, token, |issue, expected| {
+        let quote = match issue.quote {
+            Some("unclosed") => "Sin cerrar",
+            Some("unexpected") => "Dentro de campo sin entrecomillar",
+            Some("afterClosing") => "Texto después del cierre",
+            _ => "",
+        };
+        writer
+            .serialize((
+                issue.line,
+                if issue.header { "Sí" } else { "No" },
+                expected,
+                issue.fields,
+                issue.fields as i64 - expected as i64,
+                quote,
+            ))
+            .map_err(err)
+    })?
+    .ok_or("La exportación de estructura requiere un archivo delimitado.")?;
+    writer.flush().map_err(err)?;
+    drop(writer);
+    tmp.as_file().sync_all().map_err(err)?;
+    doc.active(token)?;
+    doc.check_source()?;
+    tmp.persist(path).map_err(err)?;
+    Ok(report.affected_records)
+}
+
+#[test]
+fn cancelled_export_preserves_destination_and_removes_temporary_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("input.csv");
+    std::fs::write(&source, "a,b\n1,2\n3\n").unwrap();
+    let doc = Document::open(Some(source), Format::default()).unwrap();
+    let target_dir = tempfile::tempdir().unwrap();
+    let dest = target_dir.path().join("issues.csv");
+    std::fs::write(&dest, "previous").unwrap();
+    let token = doc.start();
+    doc.cancel();
+    assert_eq!(
+        export_csv(&doc, &dest, token).unwrap_err(),
+        "Operación cancelada."
+    );
+    assert_eq!(std::fs::read_to_string(dest).unwrap(), "previous");
+    assert_eq!(std::fs::read_dir(target_dir.path()).unwrap().count(), 1);
 }

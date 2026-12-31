@@ -49,6 +49,8 @@ SUBCOMANDOS:
 
   audit <archivo> [--json] [-o <salida>] [--format csv|tsv|json]
       Ejecuta la auditoría de calidad de datos.
+  audit <archivo> --structure -o <incidencias.csv>
+      Exporta todos los registros con anomalías de estructura.
 
   recipe <receta.json> <archivo> -o <salida> [--format csv|tsv|json|jsonl|xlsx] [--bom]
       Aplica una receta portable y guarda el resultado. CSV usa coma y TSV usa tabulador.
@@ -405,6 +407,7 @@ fn cmd_diff(args: &[String]) -> std::result::Result<(), ExitErr> {
 fn cmd_audit(args: &[String]) -> std::result::Result<(), ExitErr> {
     let mut path: Option<PathBuf> = None;
     let mut as_json = false;
+    let mut structure = false;
     let mut output: Option<PathBuf> = None;
     let mut format: Option<String> = None;
     let mut i = 0;
@@ -415,6 +418,7 @@ fn cmd_audit(args: &[String]) -> std::result::Result<(), ExitErr> {
                 return Ok(());
             }
             "--json" => as_json = true,
+            "--structure" => structure = true,
             "-o" | "--output" => output = Some(PathBuf::from(next_arg(args, &mut i, "-o")?)),
             "--format" | "-f" => format = Some(next_arg(args, &mut i, "--format")?),
             a if a.starts_with('-') => {
@@ -450,6 +454,15 @@ fn cmd_audit(args: &[String]) -> std::result::Result<(), ExitErr> {
     }
     let doc = open_ready(&path, None, None)?;
     let req = AuditRequest { filtered: false };
+    if structure {
+        let out = out_norm.ok_or_else(|| ExitErr::Usage("--structure requiere -o <incidencias.csv>.".into()))?;
+        if as_json || fmt.as_deref() != Some("csv") {
+            return Err(ExitErr::Usage("--structure solo admite salida CSV.".into()));
+        }
+        let count = folio_csv::engine::export_audit(&doc, &req, "structure-csv", &out)?;
+        println!("Registros afectados exportados: {count}");
+        return Ok(());
+    }
     let report = audit_document(&doc, &req)?;
     if let Some(out) = out_norm {
         export_audit_report(&report, fmt.as_deref().unwrap_or("csv"), &out)?;

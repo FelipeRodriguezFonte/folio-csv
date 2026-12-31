@@ -492,3 +492,65 @@ fn structural_audit_handles_split_separator_without_header() {
         );
     }
 }
+
+#[test]
+fn structure_export_writes_every_issue_and_protects_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::default();
+    let data = format!(
+        "id,note\n1,\"a\nb\"\n{}3,\"private\"x,extra\n",
+        "2\n".repeat(25)
+    );
+    let id = open_doc(&ws, dir.path(), "broken.csv", &data);
+    let path = dir.path().join("issues.csv");
+    let export = |path: &Path| ws.export_audit(id, AuditRequest::default(), "structure-csv", path);
+    assert_eq!(export(&path).unwrap(), 26);
+    let rows = csv::Reader::from_path(&path)
+        .unwrap()
+        .records()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(rows.len(), 26);
+    assert_eq!(
+        rows[0].iter().collect::<Vec<_>>(),
+        ["4", "No", "2", "1", "-1", ""]
+    );
+    assert_eq!(
+        rows[25].iter().collect::<Vec<_>>(),
+        ["29", "No", "2", "3", "1", "Texto después del cierre"]
+    );
+    let input = dir.path().join("broken.csv");
+    assert!(export(&input).is_err());
+    assert_eq!(std::fs::read_to_string(&input).unwrap(), data);
+    let saved = std::fs::read(&path).unwrap();
+    assert!(ws
+        .export_audit(id, AuditRequest { filtered: true }, "structure-csv", &path)
+        .is_err());
+    std::fs::write(&input, "changed").unwrap();
+    assert!(export(&path).is_err());
+    assert_eq!(std::fs::read(path).unwrap(), saved);
+}
+
+#[test]
+fn cli_structure_csv_handles_clean_and_unsupported_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("report.csv");
+    let run = |source: &str, data: &str| {
+        let path = dir.path().join(source);
+        std::fs::write(&path, data).unwrap();
+        std::process::Command::new(env!("CARGO_BIN_EXE_folio-cli"))
+            .arg("audit")
+            .arg(path)
+            .args(["--structure", "-o"])
+            .arg(&out)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(run("clean.csv", "id,note\n1,test\n2,ok\n"));
+    let saved = std::fs::read_to_string(&out).unwrap();
+    assert_eq!(saved.lines().count(), 1);
+    assert!(!run("source.json", r#"[{"id":1}]"#));
+    assert_eq!(std::fs::read_to_string(out).unwrap(), saved);
+}

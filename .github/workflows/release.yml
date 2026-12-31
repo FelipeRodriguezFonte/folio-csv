@@ -14,8 +14,8 @@ jobs:
     name: Build macOS universal
     runs-on: macos-15-intel
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
@@ -27,7 +27,7 @@ jobs:
           workspaces: src-tauri
       - run: npm ci
       - run: ./scripts/release-mac.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: macos-bundle
           path: release/Folio-CSV-macOS-universal.zip
@@ -36,8 +36,8 @@ jobs:
     name: Build Windows x64 portable
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
@@ -61,7 +61,7 @@ jobs:
           Copy-Item $loader.FullName "$dest/WebView2Loader.dll"
           Copy-Item "scripts/Windows.txt" "$dest/LEEME.txt"
           Compress-Archive -Path $dest -DestinationPath "release/Folio-CSV-Windows-x64.zip"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: windows-bundle
           path: release/Folio-CSV-Windows-x64.zip
@@ -72,7 +72,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           path: artifacts
           merge-multiple: true

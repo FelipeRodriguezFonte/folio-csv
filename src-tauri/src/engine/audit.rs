@@ -507,7 +507,7 @@ pub fn audit_document(doc: &Arc<Document>, req: &AuditRequest) -> Result<AuditRe
     };
     doc.check_source()?;
     let filtered = ids.is_some();
-    let structure = if filtered { None } else { structure_audit::scan(doc, token)? };
+    let structure = if filtered { None } else { structure_audit::scan(doc, token, |_, _| Ok(()))? };
     if width == 0 {
         return Ok(AuditReport {
             structure,
@@ -1259,6 +1259,12 @@ pub fn export_audit(
     format: &str,
     path: &Path,
 ) -> Result<u64> {
+    if format == "structure-csv" {
+        if req.filtered {
+            return Err("Selecciona el archivo completo para exportar la estructura.".into());
+        }
+        return structure_audit::export_csv(doc, path, doc.start());
+    }
     let _ = check_report_format(format)?;
     let report = audit_document(doc, req)?;
     export_audit_report(&report, format, path)

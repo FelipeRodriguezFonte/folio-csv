@@ -2845,4 +2845,9 @@ test('la auditoría distingue líneas físicas y campos de más o de menos', asy
   await details.locator('summary').click()
   await expect(details.getByRole('listitem').first()).toHaveText('Línea 5 · 1 campo')
   await expect(details.getByRole('listitem').last()).toHaveText('Línea 6 · 3 campos')
+  await dialog.getByRole('button', { name: 'Exportar incidencias de estructura (CSV)' }).click()
+  await expect(dialog).toContainText('Registros afectados exportados')
+  expect(await page.evaluate(() => (window as any).__auditSave)).toMatchObject({
+    format: 'structure-csv', options: { filtered: false },
+  })
 })

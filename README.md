@@ -159,6 +159,8 @@ Desde el menú **Analizar** puedes combinar y dividir archivos abiertos sin sali
 
 Desde la versión 2.0.24, al analizar un archivo delimitado completo, Folio realiza una lectura adicional del original sin aplicar las ediciones pendientes. Usa la cabecera o, si no hay cabecera, el primer registro como referencia para contar campos. Indica cuántos registros tienen campos de más, campos de menos o comillas incorrectas. Una comilla sin cerrar puede reunir varias líneas en un solo registro.
 
+En la versión 2.0.25, **Exportar incidencias de estructura (CSV)** vuelve a leer el original completo y guarda una fila por registro afectado, sin límite de ejemplos. Incluye la línea física inicial, si es cabecera, los campos esperados y encontrados, la diferencia (encontrados menos esperados) y el tipo de error de comillas. No copia los valores de las celdas. La CLI permite obtener este CSV sin calcular el perfil de columnas. Si no hay anomalías, solo escribe la cabecera.
+
 Los primeros 12 ejemplos indican la línea física inicial sin mostrar el contenido de las celdas. El informe JSON conserva los ejemplos y las exportaciones CSV y TSV incluyen los recuentos generales. Esta comprobación es independiente de la puntuación de calidad y se omite al analizar una vista filtrada.
 
 Desde **Analizar → Auditoría y calidad…** puedes perfilar la salud del archivo completo o de la vista filtrada actual y validar reglas declarativas:
@@ -224,6 +226,7 @@ folio-cli sql -i ventas.csv --as v -i clientes.csv --as c \
   -o cruce.csv
 folio-cli diff anterior.csv actual.csv --key Pedido --separator-a ";" --separator-b "," --json -o diferencias.tsv
 folio-cli audit datos.csv --json -o auditoria.json
+folio-cli audit datos.csv --structure -o incidencias.csv
 folio-cli recipe limpieza.json datos.csv -o limpio.xlsx
 folio-cli convert datos.parquet -o datos.csv
 folio-cli split datos.csv -d salida --rows 10000
