@@ -791,3 +791,22 @@ fn detect_randomized_differential_matches_independent_reader() {
         }
     }
 }
+
+#[test]
+fn preview_reports_conflicting_delimiters_only_in_automatic_mode() {
+    let f = file(b"a,b;c\n1,2;3\n4,5;6\n");
+    let preview = Document::preview(Some(f.path().into()), Format::default()).unwrap();
+    let report = preview.detection.unwrap();
+    assert_eq!(report.confidence, "low");
+    assert_eq!(report.alternative.as_deref(), Some(";"));
+    assert_eq!(report.records, 3);
+    let manual = Document::preview(Some(f.path().into()), explicit(";")).unwrap();
+    assert!(manual.detection.is_none());
+    let f = file(b"ID;Valor\n1;a\n2;b\n3;c\n");
+    let report = Document::preview(Some(f.path().into()), Format::default())
+        .unwrap()
+        .detection
+        .unwrap();
+    assert_eq!(report.confidence, "high");
+    assert!(report.alternative.is_none());
+}

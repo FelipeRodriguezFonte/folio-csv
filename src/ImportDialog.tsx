@@ -10,6 +10,7 @@ type Preview = {
   width: number
   uneven: boolean
   incomplete: boolean
+  detection?: { confidence: 'low' | 'medium' | 'high'; alternative: string | null; records: number } | null
   sheets?: string[]
 }
 
@@ -316,6 +317,19 @@ export function ImportDialog({
               </div>
             )}
           </section>
+          {preview?.detection && (
+            <p className={preview.detection.confidence === 'low' ? 'readwarning' : 'hint'} role="status">
+              Confianza {{ low: 'baja', medium: 'media', high: 'alta' }[preview.detection.confidence]}
+              {preview.detection.records > 0 &&
+                ' · ' +
+                  preview.detection.records +
+                  (preview.detection.records === 1 ? ' registro analizado' : ' registros analizados')}
+              {preview.detection.alternative &&
+                ' · También encaja ' +
+                  separatorLabel({ ...f, separator: preview.detection.alternative, collapseSpaces: false }) +
+                  '. Comprueba las columnas antes de abrir.'}
+            </p>
+          )}
           {preview &&
             [
               emptySheet && 'Esta hoja está vacía. Selecciona otra hoja para abrir el libro.',

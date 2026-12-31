@@ -258,6 +258,7 @@ pub(super) fn preview_excel(path: &Path, format: &Format) -> Result<Preview> {
         rows,
         width,
         uneven,
+        detection: None,
         incomplete: false,
         sheets,
     })
@@ -523,6 +524,7 @@ pub(super) fn preview_parquet(path: &Path) -> Result<Preview> {
         rows,
         width,
         uneven: false,
+        detection: None,
         incomplete: false,
         sheets: Vec::new(),
     })

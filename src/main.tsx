@@ -1,3 +1,4 @@
+import { readSession, sessionTabs, type SessionTab } from './recovery'
 import { CompareDialog } from './CompareDialog'
 import { ConcatDialog, JoinDialog, SplitDialog } from './CombineDialogs'
 import { AuditDialog } from './AuditDialog'
@@ -146,12 +147,16 @@ const viewColors = ['#da953e', '#5486cf', '#9a72c5', '#22a78c', '#e07186']
 const initPrefs: Prefs = { density: 'normal', sample: true, theme: 'light' }
 const native = isTauri()
 function App() {
+  const [restoring, setRestoring] = useState(false)
+  const pendingViews = useRef(new Map<number, SessionTab>())
+  const quitting = useRef(false)
   const [docs, setDocs] = useState<Doc[]>([])
   const [active, setActive] = useState<number>()
   const doc = docs.find((d) => d.id === active)
   const info = doc?.info,
     status = info?.status
   const [prefs, setPrefs] = useState(() => persisted('prefs', initPrefs))
+  const [recovery, setRecovery] = useState(() => (prefs.recovery === false ? [] : readSession()))
   const [recent, setRecent] = useState<RecentFile[]>(() => persisted('recent', []))
   const [collapsed, setCollapsed] = useState(() => persisted('collapsed', false))
   const saveRecent = (next: RecentFile[]) => {
@@ -338,6 +343,53 @@ function App() {
       error(e)
     }
   }
+  async function finishQuit() {
+    quitting.current = true
+    persist('session-v1', [])
+    try {
+      await invoke('quit')
+    } catch (e) {
+      quitting.current = false
+      if (persisted('prefs', initPrefs).recovery !== false)
+        persist('session-v1', sessionTabs(latest.current, activeRef.current))
+      error(e)
+    }
+  }
+  async function restoreSession() {
+    setRestoring(true)
+    let selected: Doc | undefined
+    for (const tab of recovery) {
+      const current = latest.current.find((d) => d.info.path === tab.path)
+      const d = current ?? (await open(tab.path, tab.format))
+      if (!d) continue
+      if (!current) pendingViews.current.set(d.id, tab)
+      if (tab.active || !selected) selected = d
+    }
+    if (selected) switchTo(selected)
+    setRecovery([])
+    setRestoring(false)
+  }
+  useEffect(() => {
+    if (prefs.recovery === false) {
+      persist('session-v1', [])
+      return
+    }
+    if (recovery.length || restoring || quitting.current) return
+    for (const [id, tab] of pendingViews.current) {
+      const d = docs.find((doc) => doc.id === id)
+      if (d && !d.info.status.ready && !d.info.status.error) continue
+      pendingViews.current.delete(id)
+      if (!d || d.info.status.error || keyFor(d.info) !== tab.schema) continue
+      const { order, hidden, frozen, widths, query, sorts } = tab
+      patch(id, { order, hidden, frozen, widths })
+      if (hasFilters(query) || sorts.length) {
+        if (id === active) setSearch(query.search)
+        void run(d, query, sorts)
+      }
+    }
+    // Never save cell contents or edits. Leave the prior snapshot intact during indexing.
+    if (!pendingViews.current.size) persist('session-v1', sessionTabs(docs, active))
+  }, [docs, active, recovery, restoring, prefs.recovery])
   function quitNow() {
     if (latest.current.some((d) => d.info.status.changes && d.saved !== d.info.status.revision))
       ask({
@@ -345,10 +397,10 @@ function App() {
         body: 'Algunos archivos tienen cambios sin guardar. Si sales, esas ediciones se perderán.',
         action: 'Salir sin guardar',
         accept: () => {
-          void invoke('quit')
+          void finishQuit()
         },
       })
-    else void invoke('quit')
+    else void finishQuit()
   }
   useEffect(() => {
     let stopped = false
@@ -356,7 +408,7 @@ function App() {
     async function load(initial = false) {
       const paths = await invoke<string[]>('pending')
       if (stopped) return
-      if (!paths.length && initial && prefs.sample) await open(null)
+      if (!paths.length && initial && !recovery.length && prefs.sample) await open(null)
       for (const path of paths) await open(path)
     }
     if (native) {
@@ -377,7 +429,7 @@ function App() {
       void load(true)
         .catch(error)
         .finally(() => w.show())
-    } else if (prefs.sample && '__TAURI_INTERNALS__' in window) void open(null)
+    } else if (!recovery.length && prefs.sample && '__TAURI_INTERNALS__' in window) void open(null)
     return () => {
       stopped = true
       off.forEach((p) => p.then((f) => f()))
@@ -1816,6 +1868,29 @@ function App() {
       )}
       {modal === 'settings' && <Preferences close={close} prefs={prefs} set={setPrefs} />}
       {modal === 'shortcuts' && <Shortcuts close={close} />}
+      {recovery.length > 0 && !restoring && (
+        <Dialog title="¿Recuperar la sesión anterior?" icon={<Clock />} close={() => setRecovery([])}>
+          <div className="modalcontent">
+            Folio se cerró sin terminar. Puedes reabrir los archivos desde disco con sus filtros y su orden si
+            las columnas coinciden. Las ediciones sin guardar no se recuperan.
+            <ul style={{ maxHeight: '30vh', overflow: 'auto', overflowWrap: 'anywhere' }}>
+              {recovery.map((tab) => (
+                <li key={tab.path} title={tab.path}>
+                  {tab.path.split(/[\\/]/).at(-1)}
+                </li>
+              ))}
+            </ul>
+          </div>
+          <footer>
+            <button className="btn" onClick={() => setRecovery([])}>
+              Descartar sesión
+            </button>
+            <button className="btn primary" data-initial onClick={() => void restoreSession()}>
+              Recuperar sesión
+            </button>
+          </footer>
+        </Dialog>
+      )}
       {confirm && (
         <Dialog title={confirm.title} icon={<AlertTriangle />} close={() => ask(null)}>
           <div className="modalcontent">{confirm.body}</div>

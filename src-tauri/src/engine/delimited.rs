@@ -191,7 +191,7 @@ impl Delimiter {
         more: bool,
     ) -> Result<Self> {
         let (text, spaces) = match format.separator.as_deref() {
-            None => detect(bytes, more),
+            None => detect(bytes, more).0,
             Some(s) => (s.to_string(), format.collapse_spaces),
         };
         if text.is_empty() || text.contains(['"', '\r', '\n', '\0']) {
@@ -589,31 +589,52 @@ fn score_candidate(sep: u8, collapse_spaces: bool, stats: &CandidateStats) -> Op
 // across logical records so splitting quoted newlines can never inflate a wrong
 // candidate's score. Exact ties break deterministically in conventional order:
 // ',' > ';' > '\t' > '|' > ':' > '#' > '~' > literal space > collapsed spaces.
-fn detect(bytes: &[u8], more: bool) -> (String, bool) {
-    let mut best = (i64::MIN, ",".to_string(), false);
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Detection {
+    pub confidence: &'static str,
+    pub alternative: Option<String>,
+    pub records: usize,
+}
+
+pub(super) fn detect(bytes: &[u8], more: bool) -> ((String, bool), Detection) {
+    let mut candidates = Vec::with_capacity(9);
     for &sep in b",;\t|:#~ " {
         if !bytes.contains(&sep) {
             continue;
         }
         let stats = analyze_candidate(bytes, sep, false, more);
-        if let Some(score) = score_candidate(sep, false, &stats) {
-            if score > best.0 {
-                let text = (sep as char)
-                    .to_string()
-                    .repeat(if stats.doubled { 2 } else { 1 });
-                best = (score, text, false);
+        let mut candidate = score_candidate(sep, false, &stats).map(|score| (score, false, stats));
+        // Literal and collapsed spaces are two modes of the same separator.
+        if sep == b' ' {
+            let spaces = analyze_candidate(bytes, sep, true, more);
+            if let Some(score) = score_candidate(sep, true, &spaces)
+                .filter(|score| candidate.as_ref().is_none_or(|c| *score > c.0))
+            {
+                candidate = Some((score, true, spaces));
             }
         }
-        if sep == b' ' {
-            let space_stats = analyze_candidate(bytes, b' ', true, more);
-            if let Some(score) = score_candidate(b' ', true, &space_stats) {
-                if score > best.0 {
-                    best = (score, " ".into(), true);
-                }
-            }
+        if let Some((score, collapse, stats)) = candidate {
+            let text = (sep as char).to_string().repeat(if stats.doubled { 2 } else { 1 });
+            candidates.push((score, text, collapse, stats));
         }
     }
-    (best.1, best.2)
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
+    let mut ranked = candidates.into_iter();
+    let Some((score, text, collapse, stats)) = ranked.next() else {
+        return ((",".into(), false), Detection { confidence: "low", alternative: None, records: 0 });
+    };
+    // A competing layout within one quote bonus merits manual inspection.
+    // These are structural indicators, not calibrated probabilities.
+    let alternative = ranked.next().filter(|c| score - c.0 <= 250).map(|c| c.1);
+    let confidence = if alternative.is_some() || stats.records < 2 || stats.quote_bad_records > 0 {
+        "low"
+    } else if stats.records < 4 || stats.widths.get(&stats.first_width) != Some(&stats.records) {
+        "medium"
+    } else {
+        "high"
+    };
+    ((text, collapse), Detection { confidence, alternative, records: stats.records })
 }
 
 pub(super) enum DataReader<R: Read> {

@@ -32,6 +32,10 @@ jobs:
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
       - run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml
       - run: cargo clippy --locked --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings
+      - name: Validar importación CSV, SQL y exportación con 2000 archivos
+        run: |
+          cargo build --locked --release --manifest-path src-tauri/Cargo.toml --example bridge --bin folio-cli
+          python3 docs/pruebas-2.0.20/validar_parche_2020.py --extended
       - run: npx playwright install chromium
       - run: npm test
 

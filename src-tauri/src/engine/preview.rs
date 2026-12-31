@@ -12,6 +12,7 @@ pub struct Preview {
     pub rows: Vec<Vec<String>>,
     pub width: usize,
     pub uneven: bool,
+    pub detection: Option<delimited::Detection>,
     pub incomplete: bool,
     pub sheets: Vec<String>,
 }
@@ -69,7 +70,16 @@ impl Document {
             return Ok(p);
         }
         let latin = encoding.is_latin();
-        let delimiter = Delimiter::resolve(bytes, &format, encoding, more)?;
+        let mut detected_format = format.clone();
+        let detection = if format.separator.is_none() {
+            let ((text, spaces), report) = delimited::detect(bytes, more);
+            detected_format.separator = Some(text);
+            detected_format.collapse_spaces = spaces;
+            Some(report)
+        } else {
+            None
+        };
+        let delimiter = Delimiter::resolve(bytes, &detected_format, encoding, more)?;
         let mut csv = DataReader::new(bytes, &delimiter, 32 * 1024);
         let mut row = ByteRecord::new();
         let mut preview = Preview {
@@ -82,6 +92,7 @@ impl Document {
             rows: vec![],
             width: 0,
             uneven: false,
+            detection,
             incomplete: false,
             sheets: vec![],
         };

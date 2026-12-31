@@ -23,7 +23,15 @@ Folio se ejecuta desde una carpeta del usuario sin instalar servicios ni solicit
 6. **Guardar como** permite guardar el archivo completo en el orden original o la vista en el orden actual, con todas las columnas o solo las visibles. Elige **CSV** para conservar el separador, **TSV** para usar tabuladores, **Excel (.xlsx)**, **JSON** o **JSON Lines**. CSV y TSV admiten BOM UTF-8 opcional. La copia deja intacto el original.
 7. Si la barra lateral está oculta, usa el icono del panel en la parte superior para acceder a los **archivos recientes** (hasta 10 en la barra lateral y 5 en la pantalla de inicio, con borrado individual o global desde la barra lateral), a las vistas, a los **16 temas visuales** (claro, papel, glaciar, alto contraste, oscuro, noche nórdica, grafito cálido, medianoche y, con la barra lateral en color, amanecer, latte, berenjena, dracula, nord, tokyo night, gruvbox y neón, además de automático) y a los atajos.
 
+## Recuperación de sesión
+
+Tras un cierre inesperado, Folio ofrece reabrir los archivos desde disco. Si las cabeceras coinciden, recupera búsquedas, filtros, ordenación, posición y anchura de las columnas, columnas ocultas y fijadas. Si han cambiado, abre el archivo sin aplicar la vista antigua. Las ediciones sin guardar y el historial de deshacer se pierden.
+
+La recuperación está activada de forma predeterminada. Guarda localmente rutas, formato, cabeceras y criterios de la vista, que pueden incluir texto sensible. Al salir normalmente o desactivar la recuperación en **Preferencias**, Folio borra la sesión temporal. Los archivos recientes y las vistas guardadas se gestionan por separado.
+
 ## Separadores y vista previa
+
+En modo automático, la vista previa indica la confianza del separador según la regularidad de los registros y las comillas. Si hay otra interpretación con puntuación cercana, muestra el separador alternativo. Comprueba las columnas y elige el separador manualmente si hace falta. La confianza es orientativa y solo refleja la muestra analizada.
 
 Pulsa el icono de la lupa junto a **Abrir archivo** o usa **⌘ Mayús O** en Mac y **Ctrl Mayús O** en Windows para revisar un archivo antes de indexarlo. También puedes pulsar el separador de la barra inferior de una tabla abierta. La apertura normal y el arrastre de archivos siguen usando la detección automática.
 

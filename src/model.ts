@@ -841,6 +841,7 @@ export type Prefs = {
   density: 'compact' | 'normal' | 'wide'
   theme: ThemeId
   sample: boolean
+  recovery?: boolean
 }
 export const clean = (): Query => ({ search: '', caseSensitive: false, mode: 'all', groups: [] })
 export const newRule = (column = 0, op = 'contains', value = ''): Rule => ({ column, op, value, value2: '' })

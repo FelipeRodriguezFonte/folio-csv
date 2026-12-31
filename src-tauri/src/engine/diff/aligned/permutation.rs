@@ -300,7 +300,8 @@ pub(in crate::engine::diff) fn compare(
     // sorted correspondence ensures each pair is checked in exactly one pass.
     let available = budget()
         .saturating_sub(total * 8 + (64 << 20))
-        .min(1536 << 20);
+        // Keep four passes for typical 5 GB inputs while limiting the resident window.
+        .min(1280 << 20);
     if available < BATCH * 260 {
         return Ok(None);
     }

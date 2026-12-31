@@ -769,6 +769,14 @@ export function Preferences({
           />
           Mostrar el ejemplo al iniciar Folio
         </label>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={prefs.recovery !== false}
+            onChange={(e) => set({ ...prefs, recovery: e.target.checked })}
+          />
+          Recordar rutas, filtros y vista para recuperar la sesión tras un cierre inesperado
+        </label>
       </div>
       <footer>
         <button className="btn primary" onClick={close}>

@@ -489,7 +489,11 @@ fn main() {
         RunEvent::Exit => ws.shutdown(),
         RunEvent::ExitRequested {
             code: None, api, ..
-        } if ws.dirty() && app.get_webview_window("main").is_some() => {
+        } if app.get_webview_window("main").is_some_and(|window| {
+            // Cmd+Q also needs the frontend to clear its recovery snapshot.
+            // Before the window is shown the quit listener may not exist yet.
+            ws.dirty() || window.is_visible().unwrap_or(false)
+        }) => {
             api.prevent_exit();
             let _ = app.emit("confirm-quit", ());
         }

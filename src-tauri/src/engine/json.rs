@@ -848,6 +848,7 @@ pub(super) fn preview_json(
         rows,
         width,
         uneven: false,
+        detection: None,
         incomplete,
         sheets: Vec::new(),
     })

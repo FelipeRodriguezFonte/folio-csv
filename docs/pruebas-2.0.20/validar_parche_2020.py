@@ -1,4 +1,5 @@
 """Casos 65 a 75 (Folio CSV 2.0.20). Verifica autodetección de separadores multilínea, CLI heterogéneo y pruebas diferenciales aleatorias."""
+import argparse
 import csv
 import json
 from pathlib import Path
@@ -7,9 +8,18 @@ import subprocess
 import tempfile
 import time
 
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--extended", action="store_true", help="Comprueba 2000 CSV y exige la CLI compilada")
+extended = parser.parse_args().extended
+trials = 2000 if extended else 50
+
 casos = Path(__file__).resolve().parent / "casos"
 BRIDGE = Path("src-tauri/target/release/examples/bridge")
 CLI = Path("src-tauri/target/release/folio-cli")
+
+
+if extended and not CLI.is_file():
+    parser.error(f"Falta el ejecutable {CLI}")
 
 
 def call(engine, action, **args):
@@ -138,9 +148,9 @@ with tempfile.TemporaryDirectory() as tmp:
         call(engine, "close", id=doc)
         print("71 OK · Muestra truncada dentro de comillas (>128 KiB)")
 
-        # 73 · Prueba diferencial aleatoria de autodetección (50 casos)
+        # 73 · Prueba diferencial aleatoria de autodetección
         rng = random.Random(2020064)
-        for trial in range(50):
+        for trial in range(trials):
             sep = [",", ";", "\t", "|", " "][trial % 5]
             cols = rng.randint(2, 6)
             nrows = rng.randint(1, 40)
@@ -164,10 +174,15 @@ with tempfile.TemporaryDirectory() as tmp:
             check(info["format"]["separator"], sep, f"73 trial={trial} sep")
             check(st["total"], nrows, f"73 trial={trial} rows")
             check([c["name"] for c in info["columns"]], hdr, f"73 trial={trial} header")
-            for idx in (0, nrows - 1):
-                check(call(engine, "row_values", id=doc, row=idx), data[idx], f"73 trial={trial} row={idx}")
+            with p.open(encoding="utf-8", newline="") as f:
+                reader = csv.reader(f, delimiter=sep, strict=True)
+                check(next(reader), hdr, f"73 trial={trial} cabecera de referencia")
+                reference = list(reader)
+            check(len(reference), nrows, f"73 trial={trial} filas de referencia")
+            for idx, expected in enumerate(reference):
+                check(call(engine, "row_values", id=doc, row=idx), expected, f"73 trial={trial} row={idx}")
             call(engine, "close", id=doc)
-        print("73 OK · 50 datasets aleatorios multilínea coincidentes celda a celda")
+        print(f"73 OK · {trials} datasets aleatorios multilínea coincidentes celda a celda")
 
     # 72 · Separadores explícitos en CLI y archivos heterogéneos
     if CLI.exists():
