@@ -118,6 +118,11 @@ fn open_ready(
 }
 
 fn parse_cli_separator(raw: &str, flag: &str) -> std::result::Result<String, ExitErr> {
+    if matches!(raw, "-h" | "--help" | "--key" | "--case-sensitive" | "--separator"
+        | "--sep" | "--separator-a" | "--sep-a" | "--separator-b" | "--sep-b"
+        | "--json" | "-o" | "--output" | "--filter") {
+        return Err(ExitErr::Usage(format!("Falta el valor de {flag}.")));
+    }
     let sep = if raw == "\\t" { "\t" } else { raw };
     if sep.is_empty() || sep.contains(['"', '\r', '\n', '\0']) {
         return Err(ExitErr::Usage(format!(

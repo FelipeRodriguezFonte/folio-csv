@@ -237,6 +237,7 @@ struct CandidateStats {
     quote_bad_records: usize,
     valid_quoted_fields: usize,
     quoted_multiline_records: usize,
+    partial_multiline: bool,
     doubled: bool,
     all_empty_gaps: bool,
 }
@@ -291,7 +292,7 @@ fn analyze_candidate(bytes: &[u8], sep: u8, collapse_spaces: bool, more: bool) -
         let mut record_multiline = false;
         let mut record_has_empty = false;
         let mut record_doubled_ok = stats.doubled;
-        let mut hit_eof_truncated = false;
+        let mut open_quote = false;
 
         loop {
             let field_idx = width;
@@ -331,7 +332,11 @@ fn analyze_candidate(bytes: &[u8], sep: u8, collapse_spaces: bool, more: bool) -
                     }
                 }
                 if !closed {
-                    hit_eof_truncated = true;
+                    open_quote = true;
+                    // A quote opening directly after this separator is useful evidence
+                    // even when the record extends beyond the sample. Never count its width.
+                    stats.partial_multiline = more && field_idx > 0 && field_multiline
+                        && !record_bad_quote && width <= stats.first_width;
                     if !more {
                         record_bad_quote = true;
                     }
@@ -346,7 +351,8 @@ fn analyze_candidate(bytes: &[u8], sep: u8, collapse_spaces: bool, more: bool) -
                 if field_empty {
                     record_has_empty = true;
                 }
-                if record_doubled_ok && field_idx % 2 == 1 && !field_empty {
+                // A quoted empty field still separates two non-adjacent delimiters.
+                if record_doubled_ok && field_idx % 2 == 1 {
                     record_doubled_ok = false;
                 }
                 if pos >= len {
@@ -493,8 +499,11 @@ fn analyze_candidate(bytes: &[u8], sep: u8, collapse_spaces: bool, more: bool) -
             break;
         }
 
-        // Ignore a final record truncated mid-quote by the sample boundary when more bytes remain.
-        if more && hit_eof_truncated && stats.records > 0 {
+        // A prefix ending inside any record cannot establish its final width.
+        // Keep the first record as a fallback for samples without a complete header.
+        if more && pos == len && stats.records > 0
+            && (open_quote || !matches!(bytes[len - 1], b'\r' | b'\n'))
+        {
             break;
         }
 
@@ -537,7 +546,7 @@ fn score_candidate(sep: u8, collapse_spaces: bool, stats: &CandidateStats) -> Op
     };
     let clean_quote_bonus: i64 = if stats.quote_bad_records == 0 {
         (if stats.valid_quoted_fields > 0 { 250 } else { 0 })
-            + (if stats.quoted_multiline_records > 0 { 250 } else { 0 })
+            + (if stats.quoted_multiline_records > 0 || stats.partial_multiline { 250 } else { 0 })
     } else {
         0
     };
