@@ -167,7 +167,7 @@ fn resolve_format(
             return Ok(low);
         }
         return Err(ExitErr::Usage(format!(
-            "Extensión de salida no soportada '.{ext}'. Usa --format con uno de: {}.",
+            "Extensión de salida no soportada '.{ext}'. Extensiones válidas: {}.",
             allowed.join(", ")
         )));
     }
@@ -368,6 +368,7 @@ fn cmd_diff(args: &[String]) -> std::result::Result<(), ExitErr> {
     let out_norm = output.as_deref().map(normalize_dest_path).transpose()?;
     if let Some(ref out) = out_norm {
         validate_cli_dest(out, &positional)?;
+        resolve_format(Some(out), None, &["csv", "tsv"], "tsv")?;
     }
     let chosen_a = sep_both.clone().or(sep_a);
     let chosen_b = sep_both.or(sep_b);

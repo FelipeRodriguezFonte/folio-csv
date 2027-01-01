@@ -16,38 +16,17 @@ fn is_integer(s: &str) -> bool {
     !unsigned.is_empty()
         && !(unsigned.len() > 1 && unsigned.starts_with('0'))
         && unsigned.bytes().all(|b| b.is_ascii_digit())
+        && filter::decimal(s).is_some()
 }
 
 fn parse_decimal(s: &str) -> Option<f64> {
     let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
-    let (whole, frac) = match unsigned.split_once([',', '.']) {
-        Some((_, "")) => return None,
-        Some(parts) => parts,
-        None => (unsigned, ""),
-    };
-    if whole.is_empty()
-        || (whole.len() > 1 && whole.starts_with('0'))
-        || !whole
-            .bytes()
-            .chain(frac.bytes())
-            .all(|b| b.is_ascii_digit())
+    if s.ends_with(['.', ','])
+        || (unsigned.starts_with('0') && unsigned.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
     {
         return None;
     }
-    if let Some(idx) = s.find(',') {
-        if s.len() <= 64 {
-            let mut buf = [0u8; 64];
-            buf[..s.len()].copy_from_slice(s.as_bytes());
-            buf[idx] = b'.';
-            return std::str::from_utf8(&buf[..s.len()])
-                .ok()?
-                .parse::<f64>()
-                .ok()
-                .filter(|n| n.is_finite());
-        }
-        return s.replace(',', ".").parse::<f64>().ok().filter(|n| n.is_finite());
-    }
-    s.parse::<f64>().ok().filter(|n| n.is_finite())
+    filter::decimal(s)
 }
 
 fn is_number(s: &str) -> bool {
@@ -394,10 +373,11 @@ impl ColAcc {
                 self.num_m2 += delta * delta2;
             }
         }
-        if !self.capped && !self.unique_values.contains(value) {
+        let trimmed = value.trim();
+        if !self.capped && !self.unique_values.contains(trimmed) {
             if self.unique_values.len() < cap {
-                self.unique_values.insert(value.to_owned());
-                let folded = value.trim().to_lowercase();
+                self.unique_values.insert(trimmed.to_owned());
+                let folded = trimmed.to_lowercase();
                 self.case_groups
                     .entry(folded)
                     .and_modify(|state| {
@@ -1046,7 +1026,7 @@ impl ActiveRule {
                 if *case_sensitive {
                     values.contains(value)
                 } else {
-                    values.contains(&value.to_lowercase())
+                    values.contains(&value.trim().to_lowercase())
                 }
             }
         }
@@ -1187,6 +1167,14 @@ fn check_report_format(format: &str) -> Result<&str> {
 }
 
 pub fn export_audit_report(report: &AuditReport, format: &str, path: &Path) -> Result<u64> {
+    write_report(report, format, path, recovery::export_stamp(path, [])?)
+}
+fn write_report(
+    report: &AuditReport,
+    format: &str,
+    path: &Path,
+    destination: Option<recovery::Stamp>,
+) -> Result<u64> {
     let fmt = check_report_format(format)?;
     let parent = output_parent(path)?;
     let mut tmp = NamedTempFile::new_in(parent).map_err(err)?;
@@ -1249,7 +1237,7 @@ pub fn export_audit_report(report: &AuditReport, format: &str, path: &Path) -> R
         w.flush().map_err(err)?;
     }
     tmp.as_file().sync_all().map_err(err)?;
-    tmp.persist(path).map_err(err)?;
+    crate::engine::recovery::publish(tmp, path, destination)?;
     Ok(report.columns.len() as u64)
 }
 
@@ -1260,14 +1248,15 @@ pub fn export_audit(
     path: &Path,
 ) -> Result<u64> {
     if format == "structure-csv" {
-        if req.filtered {
+        if req.filtered && doc.view.read().unwrap().visible_ids().is_some() {
             return Err("Selecciona el archivo completo para exportar la estructura.".into());
         }
         return structure_audit::export_csv(doc, path, doc.start());
     }
     let _ = check_report_format(format)?;
+    let destination = recovery::export_stamp(path, doc.path())?;
     let report = audit_document(doc, req)?;
-    export_audit_report(&report, format, path)
+    write_report(&report, format, path, destination)
 }
 
 pub fn export_validation(
@@ -1276,6 +1265,7 @@ pub fn export_validation(
     format: &str,
     path: &Path,
 ) -> Result<u64> {
+    let destination = crate::engine::recovery::export_stamp(path, doc.path())?;
     let fmt = check_report_format(format)?;
     let parent = output_parent(path)?;
     let mut tmp = NamedTempFile::new_in(parent).map_err(err)?;
@@ -1317,6 +1307,6 @@ pub fn export_validation(
     };
     tmp.as_file().sync_all().map_err(err)?;
     doc.check_source()?;
-    tmp.persist(path).map_err(err)?;
+    crate::engine::recovery::publish(tmp, path, destination)?;
     Ok(count)
 }

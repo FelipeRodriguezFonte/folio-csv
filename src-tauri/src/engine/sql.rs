@@ -214,14 +214,13 @@ impl Val {
         }
     }
 
-    // Mixed-type equality is not transitive: "01" and "1" both equal
-    // numeric 1, but are distinct text IDs. Hash candidates broadly and
+    // Hash candidates broadly and
     // verify the ON predicate before marking either row as matched.
     fn frame_join_candidate(&self, out: &mut String) {
         let number = match self {
             Self::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
-            Self::Text(s) if s == "true" => Some(1.0),
-            Self::Text(s) if s == "false" => Some(0.0),
+            Self::Text(s) if s.eq_ignore_ascii_case("true") => Some(1.0),
+            Self::Text(s) if s.eq_ignore_ascii_case("false") => Some(0.0),
             Self::Text(s) => parse_sql_number(s),
             _ => None,
         };
@@ -232,10 +231,12 @@ impl Val {
         }
     }
 
-    fn key(&self) -> String {
-        let mut out = String::new();
-        self.frame_into(&mut out);
-        out
+    fn frame_distinct(&self, out: &mut String) {
+        if let Val::Text(s) = self {
+            let _ = write!(out, "S{}:{s};", s.len());
+        } else {
+            self.frame_into(out);
+        }
     }
 }
 
@@ -298,8 +299,23 @@ fn parse_canonical_number_for_key(raw: &str) -> Option<String> {
     Some(format_num(n))
 }
 
+fn comparable_number(raw: &str) -> Option<f64> {
+    let t = raw.trim().trim_start_matches(['+', '-']);
+    if t.starts_with('0') && t.as_bytes().get(1).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    let n = parse_sql_number(raw)?;
+    if t.len() > 15 && t.bytes().all(|b| b.is_ascii_digit())
+        && filter::canonical_decimal(raw.trim()) != filter::canonical_decimal(&n.to_string())
+    {
+        return None;
+    }
+    Some(n)
+}
+
 /// Strict total ordering key (prevents non-transitive cycles in `slice::sort_by`).
 enum OrderKey<'a> {
+    Integer(i128),
     Bool(bool),
     Num(f64),
     Date(i128),
@@ -317,10 +333,14 @@ impl<'a> OrderKey<'a> {
                 if let Some(d) = filter::parse_date(s.trim()) {
                     return Some(Self::Date(d));
                 }
-                if parse_canonical_number_for_key(s).is_some() {
-                    if let Some(n) = parse_sql_number(s) {
-                        return Some(Self::Num(if n == 0.0 { 0.0 } else { n }));
+                let t = s.trim();
+                if let Ok(i) = t.parse::<i128>() {
+                    if i.to_string() == t {
+                        return Some(Self::Integer(i));
                     }
+                }
+                if let Some(n) = comparable_number(t) {
+                    return Some(Self::Num(if n == 0.0 { 0.0 } else { n }));
                 }
                 Some(Self::Text(s.as_str()))
             }
@@ -330,20 +350,25 @@ impl<'a> OrderKey<'a> {
     fn rank(&self) -> u8 {
         match self {
             Self::Bool(_) => 0,
-            Self::Num(_) => 1,
+            Self::Num(_) | Self::Integer(_) => 1,
             Self::Date(_) => 2,
             Self::Text(_) => 3,
         }
     }
 
     fn cmp_total(&self, other: &Self) -> Ordering {
-        self.rank().cmp(&other.rank()).then_with(|| match (self, other) {
-            (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
-            (Self::Num(a), Self::Num(b)) => a.total_cmp(b),
-            (Self::Date(a), Self::Date(b)) => a.cmp(b),
-            (Self::Text(a), Self::Text(b)) => a.cmp(b),
-            _ => Ordering::Equal,
-        })
+        self.rank()
+            .cmp(&other.rank())
+            .then_with(|| match (self, other) {
+                (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
+                (Self::Integer(a), Self::Integer(b)) => a.cmp(b),
+                (Self::Integer(a), Self::Num(b)) => filter::cmp_int_float(*a, *b),
+                (Self::Num(a), Self::Integer(b)) => filter::cmp_int_float(*b, *a).reverse(),
+                (Self::Num(a), Self::Num(b)) => a.total_cmp(b),
+                (Self::Date(a), Self::Date(b)) => a.cmp(b),
+                (Self::Text(a), Self::Text(b)) => a.cmp(b),
+                _ => Ordering::Equal,
+            })
     }
 }
 
@@ -352,27 +377,17 @@ fn cmp_vals(a: &Val, b: &Val) -> Option<Ordering> {
     match (a, b) {
         (Val::Null, _) | (_, Val::Null) => None,
         (Val::Num(x), Val::Num(y)) => x.partial_cmp(y),
-        // Numeric text is coerced. Other text sorts after numbers, as in ORDER BY.
-        (Val::Num(x), Val::Text(s)) => match parse_sql_number(s) {
-            Some(y) => x.partial_cmp(&y),
-            None => Some(Ordering::Less),
-        },
-        (Val::Text(_), Val::Num(_)) => cmp_vals(b, a).map(Ordering::reverse),
+        (Val::Num(_), Val::Text(_)) | (Val::Text(_), Val::Num(_)) => {
+            Some(cmp_vals_order(a, b, false))
+        }
         (Val::Num(x), Val::Bool(y)) => x.partial_cmp(&if *y { 1.0 } else { 0.0 }),
         (Val::Bool(x), Val::Num(y)) => (if *x { 1.0 } else { 0.0 }).partial_cmp(y),
         (Val::Bool(x), Val::Bool(y)) => Some(x.cmp(y)),
-        (Val::Text(x), Val::Text(y)) => {
-            if let (Some(dx), Some(dy)) = (filter::parse_date(x.trim()), filter::parse_date(y.trim())) {
-                return Some(dx.cmp(&dy));
-            }
-            if parse_canonical_number_for_key(x).is_some()
-                && parse_canonical_number_for_key(y).is_some()
-            {
-                if let (Some(nx), Some(ny)) = (parse_sql_number(x), parse_sql_number(y)) {
-                    return nx.partial_cmp(&ny);
-                }
-            }
-            Some(x.cmp(y))
+        (Val::Text(_), Val::Text(_)) => Some(cmp_vals_order(a, b, false)),
+        (Val::Text(s), Val::Bool(b)) | (Val::Bool(b), Val::Text(s))
+            if s.eq_ignore_ascii_case(if *b { "true" } else { "false" }) =>
+        {
+            Some(Ordering::Equal)
         }
         _ => Some(a.as_text().cmp(&b.as_text())),
     }
@@ -478,22 +493,9 @@ impl CompiledLike {
 }
 
 fn extract_date_parts(s: &str) -> Option<(i32, i32, i32)> {
-    let t = s.trim();
-    filter::parse_date(t)?;
-    let b = t.as_bytes();
-    if b.len() >= 10 && b[4] == b'-' && b[7] == b'-' {
-        let y = std::str::from_utf8(&b[0..4]).ok()?.parse().ok()?;
-        let m = std::str::from_utf8(&b[5..7]).ok()?.parse().ok()?;
-        let d = std::str::from_utf8(&b[8..10]).ok()?.parse().ok()?;
-        return Some((y, m, d));
-    }
-    if b.len() == 10 && b[2] == b'/' && b[5] == b'/' {
-        let d = std::str::from_utf8(&b[0..2]).ok()?.parse().ok()?;
-        let m = std::str::from_utf8(&b[3..5]).ok()?.parse().ok()?;
-        let y = std::str::from_utf8(&b[6..10]).ok()?.parse().ok()?;
-        return Some((y, m, d));
-    }
-    None
+    let days = filter::parse_date(s.trim())?.div_euclid(86_400_000_000_000);
+    let (year, month, day) = super::formula::days_to_ymd(days);
+    Some((year as i32, month as i32, day as i32))
 }
 
 // ---------- Lexer ----------
@@ -865,6 +867,7 @@ enum Expr {
     Bool(bool),
     Num(f64),
     Str(String),
+    ExactInt(String),
     Col { table: Option<String>, name: String },
     ResolvedCol(usize),
     Star,
@@ -1388,9 +1391,16 @@ impl Parser {
             self.add_node()?;
             let res = self.parse_unary();
             self.leave();
+            let inner = res?;
+            if let Expr::ExactInt(s) = inner {
+                return Ok(Expr::ExactInt(match s.strip_prefix('-') {
+                    Some(unsigned) => unsigned.to_owned(),
+                    None => format!("-{s}"),
+                }));
+            }
             return Ok(Expr::Unary {
                 neg: true,
-                expr: Box::new(res?),
+                expr: Box::new(inner),
             });
         }
         if self.eat_tok(&Tok::Plus) {
@@ -1398,9 +1408,13 @@ impl Parser {
             self.add_node()?;
             let res = self.parse_unary();
             self.leave();
+            let inner = res?;
+            if matches!(inner, Expr::ExactInt(_)) {
+                return Ok(inner);
+            }
             return Ok(Expr::Unary {
                 neg: false,
-                expr: Box::new(res?),
+                expr: Box::new(inner),
             });
         }
         self.parse_primary()
@@ -1420,6 +1434,9 @@ impl Parser {
                     .map_err(|_| format!("Número no válido: {s}."))?;
                 if !n.is_finite() {
                     return Err(format!("Número fuera de rango: {s}."));
+                }
+                if s.len() > 15 && s.bytes().all(|b| b.is_ascii_digit()) {
+                    return Ok(Expr::ExactInt(s));
                 }
                 Ok(Expr::Num(n))
             }
@@ -1620,7 +1637,7 @@ fn bind_expr(
     aliases: Option<&Aliases>,
 ) -> Result<Expr> {
     match expr {
-        Expr::Null | Expr::Bool(_) | Expr::Num(_) | Expr::Str(_) | Expr::ResolvedCol(_) => {
+        Expr::Null | Expr::Bool(_) | Expr::Num(_) | Expr::ExactInt(_) | Expr::Str(_) | Expr::ResolvedCol(_) => {
             Ok(expr.clone())
         }
         Expr::Star => Err("'*' solo se puede usar en SELECT o COUNT(*).".into()),
@@ -1953,7 +1970,7 @@ fn eval_expr(expr: &Expr, row: &[Val], group: Option<&[&[Val]]>) -> Result<Val> 
         Expr::Null => Ok(Val::Null),
         Expr::Bool(b) => Ok(Val::Bool(*b)),
         Expr::Num(n) => Ok(Val::Num(*n)),
-        Expr::Str(s) => Ok(Val::Text(s.clone())),
+        Expr::ExactInt(s) | Expr::Str(s) => Ok(Val::Text(s.clone())),
         Expr::Star => Err("'*' solo se puede usar en SELECT o COUNT(*).".into()),
         Expr::ResolvedCol(idx) => Ok(row.get(*idx).cloned().unwrap_or(Val::Null)),
         Expr::Col { name, .. } => Err(format!("Columna sin enlazar: '{name}'.")),
@@ -2202,7 +2219,9 @@ fn eval_agg(name: &str, distinct: bool, args: &[Expr], rows: &[&[Val]]) -> Resul
                 continue;
             }
             if distinct {
-                if seen.insert(v.key()) {
+                let mut key = String::new();
+                v.frame_distinct(&mut key);
+                if seen.insert(key) {
                     count += 1;
                 }
             } else {
@@ -2317,7 +2336,7 @@ fn eval_scalar(name: &str, args: &[Expr], row: &[Val], group: Option<&[&[Val]]>)
                 let Some(dn) = dv.as_num() else {
                     return Ok(Val::Null);
                 };
-                dn.clamp(0.0, 12.0) as i32
+                dn.clamp(-12.0, 12.0) as i32
             } else {
                 0
             };
@@ -2433,7 +2452,7 @@ fn expr_label(expr: &Expr) -> String {
             format!("{}({d}{})", name.to_lowercase(), a.join(", "))
         }
         Expr::Num(n) => format_num(*n),
-        Expr::Str(s) => s.clone(),
+        Expr::ExactInt(s) | Expr::Str(s) => s.clone(),
         _ => "expr".into(),
     }
 }
@@ -2476,13 +2495,8 @@ fn run_join(
             if v.is_null() {
                 return Ok(None);
             }
-            // Source columns are text or NULL. Keep exact ID keys in the
-            // common column-to-column case to avoid unnecessary collisions.
-            if matches!((left, right), (Expr::ResolvedCol(_), Expr::ResolvedCol(_))) {
-                v.frame_into(&mut key);
-            } else {
-                v.frame_join_candidate(&mut key);
-            }
+            // The final ON predicate resolves collisions such as 001 vs 1.
+            v.frame_join_candidate(&mut key);
         }
         Ok(Some(key))
     };
@@ -2914,7 +2928,7 @@ fn execute_raw(sources: &[SqlSource], sql: &str) -> Result<(Vec<String>, Vec<Vec
         out_rows.retain(|(proj, _)| {
             let mut key = String::new();
             for v in proj {
-                v.frame_into(&mut key);
+                v.frame_distinct(&mut key);
             }
             seen.insert(key)
         });
@@ -3068,6 +3082,8 @@ fn write_sql_result<W: Write>(
 }
 
 pub fn export_sql(sources: &[SqlSource], sql: &str, format: &str, path: &Path) -> Result<u64> {
+    let destination =
+        crate::engine::recovery::export_stamp(path, sources.iter().filter_map(|s| s.doc.path()))?;
     if !matches!(format, "csv" | "tsv" | "json" | "jsonl") {
         return Err("Formato de exportación SQL no válido (usa csv, tsv, json o jsonl).".into());
     }
@@ -3086,11 +3102,7 @@ pub fn export_sql(sources: &[SqlSource], sql: &str, format: &str, path: &Path) -
         bw.flush().map_err(err)?;
     }
     tmp.as_file().sync_all().map_err(err)?;
-    #[cfg(windows)]
-    if path.exists() {
-        let _ = std::fs::remove_file(path);
-    }
-    tmp.persist(path).map_err(|e| err(e.error))?;
+    recovery::publish(tmp, path, destination)?;
     Ok(rows.len() as u64)
 }
 

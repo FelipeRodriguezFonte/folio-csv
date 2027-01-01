@@ -567,6 +567,28 @@ impl Scan<'_> {
         })
     }
 
+    fn merge_batch(&self, batch: &[Run], mut emit: impl FnMut(Key) -> Result<()>) -> Result<()> {
+        let mut readers = batch.iter().map(Run::open).collect::<Result<Vec<_>>>()?;
+        let mut heap = BinaryHeap::new();
+        for (i, run) in readers.iter_mut().enumerate() {
+            if let Some(key) = run.read()? {
+                heap.push(std::cmp::Reverse((key, i)));
+            }
+        }
+        let mut processed = 0usize;
+        while let Some(std::cmp::Reverse((key, i))) = heap.pop() {
+            if processed.is_multiple_of(8192) {
+                self.doc.active(self.token)?;
+            }
+            emit(key)?;
+            processed += 1;
+            if let Some(key) = readers[i].read()? {
+                heap.push(std::cmp::Reverse((key, i)));
+            }
+        }
+        Ok(())
+    }
+
     fn merge_sorted(&self, outputs: &mut [Output]) -> Result<Matches> {
         let mut ids = Vec::new();
         if outputs.iter().all(|o| o.runs.is_empty()) {
@@ -585,21 +607,34 @@ impl Scan<'_> {
                 }
                 out.keys = Vec::new();
             }
-            let mut heap = BinaryHeap::new();
-            for (i, run) in runs.iter_mut().enumerate() {
-                if let Some(key) = run.read()? {
-                    heap.push(std::cmp::Reverse((key, i)));
+            const FAN_IN: usize = 12;
+            while runs.len() > FAN_IN {
+                let mut next = Vec::new();
+                while !runs.is_empty() {
+                    let take = FAN_IN.min(runs.len());
+                    if take == 1 {
+                        next.push(runs.remove(0));
+                        break;
+                    }
+                    let batch: Vec<_> = runs.drain(..take).collect();
+                    let mut tmp = tempfile::NamedTempFile::new().map_err(err)?;
+                    {
+                        let mut out = BufWriter::with_capacity(128 * 1024, tmp.as_file_mut());
+                        self.merge_batch(&batch, |key| write_key(&mut out, key))?;
+                        out.flush().map_err(err)?;
+                    }
+                    next.push(Run {
+                        path: tmp.into_temp_path(),
+                        descs: batch[0].descs.clone(),
+                        remain: batch.iter().map(|run| run.remain).sum(),
+                    });
                 }
+                runs = next;
             }
-            while let Some(std::cmp::Reverse((key, i))) = heap.pop() {
-                if ids.len().is_multiple_of(8192) {
-                    self.doc.active(self.token)?;
-                }
+            self.merge_batch(&runs, |key| {
                 ids.push(key.id);
-                if let Some(next) = runs[i].read()? {
-                    heap.push(std::cmp::Reverse((next, i)));
-                }
-            }
+                Ok(())
+            })?;
         }
         Ok(Matches {
             ids: Arc::new(ids),
@@ -631,6 +666,9 @@ impl Document {
             }
         }
         let sorts = dedup_sorts;
+        if sorts.iter().any(|s| layout.is_numeric(s.column, &self.columns)) {
+            self.ensure_grouping(|| self.active(token))?;
+        }
         let empty = filter.is_empty() && sorts.is_empty();
         let (rows, execution) = if empty {
             (None, None)
@@ -782,4 +820,42 @@ impl Index {
         }
         Some(offset)
     }
+}
+
+#[test]
+fn merge_many_runs_with_duplicate_sort_values() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), "id,n\n1,2\n").unwrap();
+    let doc = Document::open(Some(tmp.path().to_owned()), Format::default()).unwrap();
+    let filter = filter::compile(&Query::default(), 2).unwrap();
+    let scan = Scan {
+        doc: &doc,
+        filter: &filter,
+        prefix: None,
+        sorts: &[],
+        edits: &Default::default(),
+        layout: &Layout::default(),
+        edited_rows: vec![],
+        candidates: None,
+        token: doc.start(),
+        total: 150,
+        len: 150,
+        workers: 1,
+        chunk: 1,
+        cursor: AtomicU64::default(),
+        completed: AtomicU64::default(),
+        offset_budget: AtomicUsize::default(),
+    };
+    let mut out = Output::default();
+    for id in (0..150).rev() {
+        out.runs.push(
+            spill(&mut vec![Key {
+                id,
+                parts: vec![KeyPart::new("x", false, false)],
+            }])
+            .unwrap(),
+        );
+    }
+    let merged = scan.merge_sorted(&mut [out]).unwrap();
+    assert_eq!(*merged.ids, (0..150).collect::<Vec<_>>());
 }

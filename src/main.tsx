@@ -147,6 +147,8 @@ const viewColors = ['#da953e', '#5486cf', '#9a72c5', '#22a78c', '#e07186']
 const initPrefs: Prefs = { density: 'normal', sample: true, theme: 'light' }
 const native = isTauri()
 function App() {
+  const [discarding, setDiscarding] = useState(false)
+  const [recoveryError, setRecoveryError] = useState('')
   const [restoring, setRestoring] = useState(false)
   const pendingViews = useRef(new Map<number, SessionTab>())
   const quitting = useRef(false)
@@ -380,6 +382,9 @@ function App() {
     }
   }
   async function discardSession() {
+    if (discarding) return
+    setDiscarding(true)
+    setRecoveryError('')
     try {
       for (const tab of recovery) {
         if (tab.recoveryToken) await request('discard_recovery', { token: tab.recoveryToken })
@@ -388,7 +393,9 @@ function App() {
       persist('session-v1', [])
       setRecovery([])
     } catch (e) {
-      error(e)
+      setRecoveryError(String(e))
+    } finally {
+      setDiscarding(false)
     }
   }
   async function changePreferences(next: Prefs) {
@@ -812,7 +819,7 @@ function App() {
           : null
       const path = await invoke<string | null>('export', { id, name, filtered, bom, columns, format })
       if (path) {
-        if ((!filtered || info.status.total === info.status.count) && !columns)
+        if (!filtered && format === 'csv' && !columns)
           patch(id, { saved: info.status.revision })
         notify({ message: 'Copia guardada en ' + path })
       }
@@ -1941,8 +1948,9 @@ function App() {
       {modal === 'settings' && <Preferences close={close} prefs={prefs} set={changePreferences} />}
       {modal === 'shortcuts' && <Shortcuts close={close} />}
       {recovery.length > 0 && !restoring && (
-        <Dialog title="¿Recuperar la sesión anterior?" icon={<Clock />} close={() => {}}>
+        <Dialog title="¿Recuperar la sesión anterior?" icon={<Clock />} close={() => { if (!discarding) setRecovery([]) }}>
           <div className="modalcontent">
+            {recoveryError && <p role="alert">{recoveryError}</p>}
             Folio se cerró sin terminar. Se recuperarán las ediciones guardadas localmente si el original
             sigue intacto. Los filtros y el orden se aplicarán si coinciden las columnas. Descartar la
             sesión elimina las copias temporales.
@@ -1955,10 +1963,10 @@ function App() {
             </ul>
           </div>
           <footer>
-            <button className="btn" onClick={() => void discardSession()}>
+            <button className="btn" disabled={discarding} onClick={() => void discardSession()}>
               Descartar sesión
             </button>
-            <button className="btn primary" data-initial onClick={() => void restoreSession()}>
+            <button className="btn primary" data-initial disabled={discarding} onClick={() => void restoreSession()}>
               Recuperar sesión
             </button>
           </footer>

@@ -180,6 +180,7 @@ pub(super) fn scan(
 }
 
 pub(super) fn export_csv(doc: &Document, path: &Path, token: u64) -> Result<u64> {
+    let destination = crate::engine::recovery::export_stamp(path, doc.path())?;
     doc.check_source()?;
     let mut tmp = tempfile::NamedTempFile::new_in(output_parent(path)?).map_err(err)?;
     let mut writer = csv::Writer::from_writer(tmp.as_file_mut());
@@ -217,7 +218,7 @@ pub(super) fn export_csv(doc: &Document, path: &Path, token: u64) -> Result<u64>
     tmp.as_file().sync_all().map_err(err)?;
     doc.active(token)?;
     doc.check_source()?;
-    tmp.persist(path).map_err(err)?;
+    crate::engine::recovery::publish(tmp, path, destination)?;
     Ok(report.affected_records)
 }
 

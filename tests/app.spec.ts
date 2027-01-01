@@ -959,7 +959,7 @@ test('copiar fila como JSON, Markdown y SQL INSERT escapa correctamente', async 
   expect(copied).toHaveLength(3)
   const parsed = JSON.parse(copied[0])
   expect(parsed[0].Codigo).toBe('08001')
-  expect(parsed[0].Precio).toBe(12.5)
+  expect(parsed[0].Precio).toBe('12,50')
   expect(copied[1]).toContain("O'Brien \\| A")
   expect(copied[2]).toContain("'08001'")
   expect(copied[2]).toContain("'O''Brien | A'")
@@ -2850,4 +2850,82 @@ test('la auditoría distingue líneas físicas y campos de más o de menos', asy
   expect(await page.evaluate(() => (window as any).__auditSave)).toMatchObject({
     format: 'structure-csv', options: { filtered: false },
   })
+})
+
+test('un token de recuperación dañado permite descartar la sesión', async ({ page }) => {
+  await openTable(page, 'ID;Ciudad\n1;Madrid\n2;Vigo\n')
+  await releaseDocument(page)
+  await page.evaluate(() => {
+    const key = 'folio:session-v1'
+    const tabs = JSON.parse(localStorage.getItem(key)!)
+    tabs[0].recoveryToken = 'invalid/token'
+    localStorage.setItem(key, JSON.stringify(tabs))
+  })
+  await page.reload()
+  await page.getByRole('button', { name: 'Descartar sesión' }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('folio:session-v1'))).toBe('[]')
+})
+
+test('menú de análisis y foco del teclado en ventanas pequeñas', async ({ page }) => {
+  await openTable(page, 'ID;Ciudad\n1;Madrid\n2;Vigo\n')
+  await page.setViewportSize({ width: 800, height: 530 })
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  const menu = page.locator('.popup.analyzemenu')
+  await expect(menu).toBeVisible()
+  expect(await menu.evaluate((el) => el.getBoundingClientRect().bottom)).toBeLessThanOrEqual(530)
+  const last = menu.getByRole('button').last()
+  await last.scrollIntoViewIfNeeded()
+  await expect(last).toBeInViewport()
+  await page.keyboard.press('Escape')
+  await page.setViewportSize({ width: 695, height: 435 })
+  await expect
+    .poll(() => page.locator('.toolbar').evaluate((el) => el.scrollWidth <= el.clientWidth))
+    .toBe(true)
+  await page.getByText('Madrid', { exact: true }).click()
+  const grid = page.locator('.grid')
+  await expect(grid).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(grid).not.toBeFocused()
+})
+
+test('copiar como JSON conserva las comas decimales y separadores finales', async ({ page }) => {
+  const copied = await mockClipboard(page)
+  await openTable(page, 'a;b;c;d;e\n500,00;1,5;5.;5,;3.25\n')
+  await page.locator('.tr').first().locator('.rowactions').click()
+  await page.getByRole('button', { name: 'Copiar como JSON' }).click()
+  await expect.poll(async () => (await copied()).length).toBe(1)
+  expect(JSON.parse((await copied())[0])).toEqual([{ a: '500,00', b: '1,5', c: '5.', d: '5,', e: 3.25 }])
+})
+
+test('copiar como SQL INSERT distingue decimales con cero entero de posibles millares', async ({ page }) => {
+  const copied = await mockClipboard(page)
+  await openTable(page, 'a;b;c;d\n0,125;-0,125;0,12;1,234\n')
+  await page.locator('.tr').first().locator('.rowactions').click()
+  await page.getByRole('button', { name: 'Copiar como SQL INSERT' }).click()
+  await expect.poll(async () => (await copied()).length).toBe(1)
+  expect((await copied())[0]).toContain("VALUES (0.125, -0.125, 0.12, '1,234')")
+})
+
+test('la fila Total de los datos filtra por su valor original', async ({ page }) => {
+  await openTable(page, 'Grupo;Valor\nTotal;5\nA;10\n')
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page.getByRole('button', { name: 'Tablas dinámicas y gráficos…' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('button', { name: 'Calcular tabla' }).click()
+  await dialog.getByRole('button', { name: 'Total (dato)', exact: true }).click()
+  await expect(page.locator('.resultcount')).toContainText('1 de 2')
+  await expect(page.locator('.tr .td').first()).toHaveText('Total')
+})
+
+test('el gráfico circular avisa cuando todos los valores son negativos', async ({ page }) => {
+  await openTable(page, 'Grupo;Valor\nA;-10\nB;-5\n')
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page.getByRole('button', { name: 'Tablas dinámicas y gráficos…' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('tab', { name: 'Gráficos', exact: true }).click()
+  await dialog.locator('select').filter({ has: page.locator('option[value="pie"]') }).selectOption('pie')
+  await dialog.getByLabel('Agregación del gráfico').selectOption('sum')
+  await dialog.getByRole('button', { name: 'Generar gráfico', exact: true }).click()
+  await expect(dialog).toContainText('Los gráficos de sectores no admiten valores negativos.')
 })

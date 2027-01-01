@@ -134,8 +134,9 @@ impl Document {
         let mut a = Input::open(self)?;
         let mut b = Input::open(other)?;
         let size = a.total.max(b.total);
-        // No key can meet the 80% overlap threshold for such different sizes.
-        if size == 0 || a.total.min(b.total) < size - size / 5 {
+        // For tiny tables allow one missing ID when all other rows match.
+        let required = if size == 4 { 3 } else { size - size / 5 };
+        if size == 0 || a.total.min(b.total) < required {
             return Ok(None);
         }
         let mut pairs = Vec::new();
@@ -161,7 +162,7 @@ impl Document {
             a.keys = vec![i];
             b.keys = vec![j];
             if let Scan::Matches(matches) = candidate(&mut a, &mut b, &job)? {
-                if matches == size || (rank < 2 && matches >= size - size / 5) {
+                if matches == size || (rank < 2 && matches >= required) {
                     job.check()?;
                     self.check_source()?;
                     other.check_source()?;

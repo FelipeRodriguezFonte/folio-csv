@@ -575,6 +575,9 @@ export function CompareDialog({
                 </button>
               </div>
             )}
+            {result?.keyCapped && !result.repeatedKey && (
+              <p>La comprobación de claves repetidas en B fue parcial. Usa el modo en disco para comprobarlas todas.</p>
+            )}
             {result?.repeatedKey && (
               <div className="readwarning" role="alert">
                 <AlertTriangle />

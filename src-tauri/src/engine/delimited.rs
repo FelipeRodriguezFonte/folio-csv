@@ -626,7 +626,12 @@ pub(super) fn detect(bytes: &[u8], more: bool) -> ((String, bool), Detection) {
     };
     // A competing layout within one quote bonus merits manual inspection.
     // These are structural indicators, not calibrated probabilities.
-    let alternative = ranked.next().filter(|c| score - c.0 <= 250).map(|c| c.1);
+    // A doubled delimiter is indistinguishable from an always-empty column.
+    let alternative = if stats.doubled {
+        text.chars().next().map(|c| c.to_string())
+    } else {
+        ranked.next().filter(|c| score - c.0 <= 250).map(|c| c.1)
+    };
     let confidence = if alternative.is_some() || stats.records < 2 || stats.quote_bad_records > 0 {
         "low"
     } else if stats.records < 4 || stats.widths.get(&stats.first_width) != Some(&stats.records) {
@@ -689,6 +694,9 @@ impl<R: Read + Seek> DataReader<R> {
                 let start = offset.saturating_sub(1);
                 let mut pos = csv::Position::new();
                 pos.set_byte(start);
+                // Only seed headers for seeks. Sequential headerless reads would
+                // otherwise return the empty synthetic header as a data row.
+                r.set_byte_headers(ByteRecord::new());
                 r.seek_raw(SeekFrom::Start(start), pos).map_err(err)
             }
             Self::Sequence(r) => {

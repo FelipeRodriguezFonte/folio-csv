@@ -2114,7 +2114,9 @@ select.mode {
   top: 42px;
   right: 0;
 }
-.analyzemenu {
+.popup.analyzemenu {
+  max-height: min(60vh, calc(100dvh - 190px));
+  overflow-y: auto;
   top: 42px;
   left: 0;
   min-width: 210px;
@@ -3061,13 +3063,13 @@ select.mode {
   gap: 6px;
 }
 .healthcard.good b {
-  color: #087f69;
+  color: var(--green);
 }
 .healthcard.warn b {
-  color: #b45309;
+  color: var(--amber);
 }
 .healthcard.bad b {
-  color: #dc2626;
+  color: var(--red);
 }
 .pkbadge {
   display: inline-block;
@@ -3316,4 +3318,9 @@ select.mode {
 }
 .structureissues p {
   margin: 8px 0 0;
+}
+
+@media (max-width: 760px) {
+  .toolbar { flex-wrap: wrap; gap: 6px; }
+  .toolbar .searchbox { flex: 1 1 160px; min-width: 120px; }
 }

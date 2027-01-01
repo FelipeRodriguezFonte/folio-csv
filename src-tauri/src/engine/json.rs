@@ -238,15 +238,18 @@ fn value_to_cell(value: &Value) -> String {
 // Parse a table cell back into a typed JSON value when exporting to JSON/JSONL.
 // Preserves leading-zero codes (e.g. "08001") and non-RFC numbers as strings,
 // and restores valid JSON objects/arrays without double-encoding.
-pub(super) fn cell_to_json_value(raw: &str) -> Value {
+pub(super) fn cell_to_json_value(raw: &str, structured: bool) -> Value {
     if raw.is_empty() {
         return Value::Null;
     }
-    if raw == "true" {
+    if structured && raw == "true" {
         return Value::Bool(true);
     }
-    if raw == "false" {
+    if structured && raw == "false" {
         return Value::Bool(false);
+    }
+    if !structured && (raw == "-0" || (raw.contains(['E', 'e']) && is_rfc_json_number(raw))) {
+        return Value::String(raw.to_owned());
     }
     if is_rfc_json_number(raw) {
         if let Ok(n) = raw.parse::<i64>() {
@@ -259,13 +262,18 @@ pub(super) fn cell_to_json_value(raw: &str) -> Value {
             return Value::String(raw.to_owned());
         }
         if let Ok(f) = raw.parse::<f64>() {
+            if !(structured && raw.contains(['e', 'E']))
+                && filter::canonical_decimal(raw) != filter::canonical_decimal(&f.to_string()) {
+                return Value::String(raw.to_owned());
+            }
             if let Some(n) = serde_json::Number::from_f64(f) {
                 return Value::Number(n);
             }
         }
     }
-    if (raw.starts_with('{') && raw.ends_with('}'))
-        || (raw.starts_with('[') && raw.ends_with(']'))
+    if structured
+        && ((raw.starts_with('{') && raw.ends_with('}'))
+            || (raw.starts_with('[') && raw.ends_with(']')))
     {
         if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
             return parsed;
@@ -320,13 +328,16 @@ fn is_rfc_json_number(s: &str) -> bool {
 }
 
 // Streaming helpers for preview (bounded 128 KiB prefix) and full transcode.
-fn read_json_value_slice(slice: &[u8]) -> Result<(Value, usize)> {
+fn read_json_value_slice(slice: &[u8]) -> Result<Option<(Value, usize)>> {
     let mut stream = serde_json::Deserializer::from_slice(slice).into_iter::<Value>();
     let Some(res) = stream.next() else {
-        return Err("JSON vacío.".into());
+        return Ok(None);
     };
-    let val = res.map_err(|e| format!("JSON no válido: {e}"))?;
-    Ok((val, stream.byte_offset()))
+    match res {
+        Ok(val) => Ok(Some((val, stream.byte_offset()))),
+        Err(e) if e.is_eof() => Ok(None),
+        Err(e) => Err(format!("JSON no válido: {e}")),
+    }
 }
 
 fn stream_array_prefix(
@@ -357,7 +368,7 @@ fn stream_array_prefix(
                 return Ok(true);
             }
         }
-        let Ok((value, consumed)) = read_json_value_slice(slice) else {
+        let Some((value, consumed)) = read_json_value_slice(slice)? else {
             return Ok(true);
         };
         slice = &slice[consumed..];
@@ -400,7 +411,7 @@ fn stream_root_object_or_wrapper_prefix(
             slice = trim_ascii_start(&slice[1..]);
         }
         first_field = false;
-        let Ok((key_val, consumed)) = read_json_value_slice(slice) else {
+        let Some((key_val, consumed)) = read_json_value_slice(slice)? else {
             return Ok(true);
         };
         let Value::String(key) = key_val else {
@@ -443,7 +454,7 @@ fn stream_root_object_or_wrapper_prefix(
                         break;
                     }
                 }
-                let Ok((item, used)) = read_json_value_slice(arr_slice) else {
+                let Some((item, used)) = read_json_value_slice(arr_slice)? else {
                     incomplete = true;
                     break;
                 };
@@ -473,7 +484,7 @@ fn stream_root_object_or_wrapper_prefix(
             slice = arr_slice;
             root.insert(key, Value::Array(buffered));
         } else {
-            let Ok((value, consumed)) = read_json_value_slice(slice) else {
+            let Some((value, consumed)) = read_json_value_slice(slice)? else {
                 return Ok(true);
             };
             slice = &slice[consumed..];
@@ -970,6 +981,7 @@ pub(super) fn write_json_row<W: Write>(
     headers: &[String],
     row: &ByteRecord,
     cols: Option<&[usize]>,
+    structured: bool,
 ) -> Result<()> {
     let mut obj = Map::new();
     if let Some(indices) = cols {
@@ -978,7 +990,7 @@ pub(super) fn write_json_row<W: Write>(
                 .get(col)
                 .cloned()
                 .unwrap_or_else(|| format!("Columna {}", col + 1));
-            let val = cell_to_json_value(text(row, col));
+            let val = cell_to_json_value(text(row, col), structured);
             obj.insert(key, val);
         }
     } else {
@@ -988,7 +1000,7 @@ pub(super) fn write_json_row<W: Write>(
                 .get(col)
                 .cloned()
                 .unwrap_or_else(|| format!("Columna {}", col + 1));
-            let val = cell_to_json_value(text(row, col));
+            let val = cell_to_json_value(text(row, col), structured);
             obj.insert(key, val);
         }
     }

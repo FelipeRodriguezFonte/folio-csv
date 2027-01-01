@@ -467,3 +467,58 @@ fn pivot_retains_decimal_totals_across_groups() {
         assert_eq!(pivot["grandTotal"].as_f64(), Some(expected));
     }
 }
+
+#[test]
+fn complete_export_includes_all_six_hundred_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::default();
+    let rows = (0..600).map(|i| format!("g{i},1\n")).collect::<String>();
+    let id = open_doc(&ws, dir.path(), "groups.csv", &format!("key,value\n{rows}"));
+    let out = dir.path().join("pivot.csv");
+    let req = PivotRequest {
+        row_column: 0,
+        value_column: Some(1),
+        agg: "sum".into(),
+        top_rows: 500,
+        ..Default::default()
+    };
+    assert_eq!(ws.export_pivot(id, req, "csv", &out).unwrap(), 600);
+    let records = csv::Reader::from_path(out)
+        .unwrap()
+        .records()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(records.len(), 601);
+    assert_eq!(
+        records[..600]
+            .iter()
+            .map(|r| &r[0])
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        600
+    );
+    assert_eq!(&records[600][1], "600");
+}
+
+#[test]
+fn literal_total_is_distinct_from_sums_in_both_axes() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::default();
+    let id = open_doc(&ws, dir.path(), "p.csv", "g,c,v\nTotal,Total,5\nA,X,10\n");
+    let out = dir.path().join("matrix.csv");
+    ws.export_pivot(id, PivotRequest {
+        row_column: 0, col_column: Some(1), value_column: Some(2),
+        agg: "sum".into(), ..Default::default()
+    }, "csv", &out).unwrap();
+    let mut csv = csv::Reader::from_path(out).unwrap();
+    let header = csv.headers().unwrap().clone();
+    assert_eq!(header.iter().filter(|v| *v == "Total").count(), 1);
+    let literal = header.iter().position(|v| v == "Total (dato)").unwrap();
+    let records = csv.records().collect::<Result<Vec<_>, _>>().unwrap();
+    let data = records.iter().find(|r| &r[0] == "Total (dato)").unwrap();
+    assert_eq!(&data[literal], "5");
+    let totals = records.last().unwrap();
+    assert_eq!(&totals[0], "Total");
+    assert_eq!(&totals[literal], "5");
+    assert_eq!(&totals[header.len() - 1], "15");
+}

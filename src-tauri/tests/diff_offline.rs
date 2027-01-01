@@ -434,6 +434,51 @@ fn workspace_rejects_symlink_destinations_for_save_export_and_patch() {
 }
 
 #[test]
+fn diff_export_and_patch_refuse_to_overwrite_file_b() {
+    let (_fa, a_doc) = fixture("id,v\n1,old\n");
+    let (fb, b_doc) = fixture("id,v\n1,new\n");
+    let path_a = a_doc.path().unwrap().to_path_buf();
+    let path_b = fb.path().to_path_buf();
+
+    // Direct DiffArchive guard (independent of Workspace open-document checks).
+    let archive = a_doc.diff_offline(&b_doc, keyed()).unwrap();
+    drop(b_doc);
+    let err_csv = archive.export_csv(&path_b, "all", &a_doc).unwrap_err();
+    assert!(err_csv.contains("original"), "{err_csv}");
+    assert_eq!(std::fs::read_to_string(&path_b).unwrap(), "id,v\n1,new\n");
+
+    // Workspace patch export also refuses overwriting file B.
+    let ws = Workspace::default();
+    let open = |p: &std::path::Path| {
+        ws.dispatch(Action::Open {
+            path: Some(p.to_path_buf()),
+            format: Format::default(),
+            replace: None,
+        })
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap() as u32
+    };
+    let a = open(&path_a);
+    let b = open(&path_b);
+    let report = ws
+        .dispatch(Action::DiffOffline {
+            id: a,
+            other: b,
+            options: keyed(),
+        })
+        .unwrap()["report"]
+        .as_u64()
+        .unwrap() as u32;
+    let err_patch = ws.export_patch(report, &path_b).unwrap_err();
+    assert!(
+        err_patch.contains("abiertos") || err_patch.contains("original"),
+        "{err_patch}"
+    );
+    assert_eq!(std::fs::read_to_string(&path_b).unwrap(), "id,v\n1,new\n");
+}
+
+#[test]
 fn accuracy_diff_iso_keys_decimal_tolerance_and_exact_ids() {
     use folio_csv::engine::{DiffRules, Normalization};
     let (_fa, a) = fixture("id,v\n2024-03-01T00:00:00Z,0.30000000000000004\nb,.5\nc,1000000000000000001\nd,001\ne,2024-03-01T01:00:00+01:00\n");
@@ -1363,4 +1408,80 @@ fn arrow_label_collisions_are_disambiguated_in_auto_and_manual_modes() {
         assert_eq!(cols, expected_inv);
         assert_eq!(cols.iter().collect::<HashSet<_>>().len(), cols.len());
     }
+}
+
+#[test]
+fn literal_bom_and_late_duplicate_survive_disk_sort() {
+    let (_fa, a) = fixture("id,val\na,1\n\u{feff}b,2\n");
+    let (_fb, b) = fixture("id,val\n\u{feff}b,2\n");
+    for (x, y, added, removed) in [(&a, &b, 0, 1), (&b, &a, 1, 0)] {
+        let fast = x.diff(y, keyed()).unwrap();
+        let disk = x.diff_offline(y, keyed()).unwrap();
+        for r in [&fast, &disk.summary] {
+            assert_eq!(
+                (r.added, r.removed, r.unchanged, r.modified),
+                (added, removed, 1, 0)
+            );
+        }
+    }
+    let data = (0..510).map(|i| format!("{i},1\n")).collect::<String>();
+    let (_fc, c) = fixture(&format!("id,val\n{data}late,1\nlate,2\n"));
+    assert!(a.diff(&c, keyed()).unwrap().repeated_key);
+}
+
+#[test]
+fn canonical_unicode_scientific_dates_and_fine_tolerance() {
+    use folio_csv::engine::DiffRules;
+    let (_fa, a) =
+        fixture("id,v\na,café\nb,straße\nc,1e3\nd,2024-03-01 00:00:00\ne,1.00000000000000001\n");
+    let (_fb, b) = fixture(
+        "id,v\na,cafe\u{301}\nb,STRASSE\nc,1000\nd,2024-03-01T00:00:00Z\ne,1.00000000000000002\n",
+    );
+    let mut rules = DiffRules {
+        absolute: 1e-16,
+        ..Default::default()
+    };
+    rules.normalization.formats = true;
+    assert_eq!(
+        a.diff_with(&b, keyed(), rules.clone()).unwrap().unchanged,
+        5
+    );
+    assert_eq!(
+        a.diff_offline_with(&b, keyed(), rules)
+            .unwrap()
+            .summary
+            .unchanged,
+        5
+    );
+}
+
+#[test]
+fn exact_scientific_and_fractional_tolerance_in_both_modes() {
+    use folio_csv::engine::DiffRules;
+    let (_fa, a) = fixture("id,v\na,0e0\nb,10000000000000001e0\nc,1000000000000000.00\nd,1.0\ne,2024-01-01 12:00:00\n");
+    let (_fb, b) = fixture("id,v\na,0.001\nb,10000000000000002e0\nc,1000000000000000.29\nd,1.000000000000000000000000000000000000001\ne,2024-01-01T12:00:00\n");
+    let mut rules = DiffRules { absolute: 0.29, ..Default::default() };
+    rules.normalization.formats = true;
+    rules.normalization.ignore_spaces = true;
+    let fast = a.diff_with(&b, keyed(), rules.clone()).unwrap();
+    let disk = a.diff_offline_with(&b, keyed(), rules).unwrap();
+    for r in [&fast, &disk.summary] {
+        assert_eq!((r.unchanged, r.modified), (4,1));
+    }
+    assert_eq!(fast.samples[0].key, "b");
+    assert_eq!(disk.page("all", 0).unwrap()[0].key, "b");
+}
+
+#[test]
+fn capped_b_only_keys_still_match_late_a_rows() {
+    let (_fa, a) = fixture("id,v\na,1\n");
+    let mut right = String::from("id,v\n");
+    for i in 0..20000 {
+        right.push_str(&format!("b{i},2\n"));
+    }
+    right.push_str("a,1\nb600,3\n");
+    let (_fb, b) = fixture(&right);
+    let r = a.diff(&b, keyed()).unwrap();
+    assert_eq!((r.added, r.removed, r.unchanged), (20001, 0, 1));
+    assert!(r.samples_capped && r.key_capped && r.repeated_key);
 }

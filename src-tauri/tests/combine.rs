@@ -557,3 +557,29 @@ fn robust_unmatched_large_right_group_does_not_abort_join() {
         assert_eq!(res["outputRows"], 1);
     }
 }
+
+#[test]
+fn empty_join_keys_never_form_a_cartesian_product() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::default();
+    let a = open_doc(&ws, dir.path(), "a.csv", "id,a\n,one\n ,two\n3,three\n");
+    let b = open_doc(&ws, dir.path(), "b.csv", "id,b\n,one\n ,two\n3,three\n");
+    let r = ws
+        .dispatch(Action::JoinPreview {
+            id: a,
+            other: b,
+            options: JoinRequest {
+                kind: "inner".into(),
+                left_keys: vec![0],
+                right_keys: vec![0],
+                case_sensitive: false,
+                trim_keys: true,
+                right_columns: None,
+                suffix_b: "_B".into(),
+                format: "csv".into(),
+                bom: false,
+            },
+        })
+        .unwrap();
+    assert_eq!(r["matchedRows"], 1);
+}

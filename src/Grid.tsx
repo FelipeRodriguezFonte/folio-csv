@@ -764,6 +764,7 @@ export function Grid({
           case 'ArrowLeft':
           case 'ArrowRight':
           case 'Tab':
+            if (e.key === 'Tab' && (e.shiftKey ? j === 0 : j === cols.length - 1)) return
             j += e.key === 'ArrowLeft' || (e.key === 'Tab' && e.shiftKey) ? -1 : 1
             move(index, cols[Math.max(0, Math.min(cols.length - 1, j))].i, e.shiftKey && e.key !== 'Tab')
             break

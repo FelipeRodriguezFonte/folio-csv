@@ -26,7 +26,11 @@ export function readSession(): SessionTab[] {
       Number.isInteger(t.frozen) &&
       t.widths &&
       typeof t.widths === 'object',
-  )
+  ).map((tab) => ({
+    ...tab,
+    recoveryToken: typeof tab.recoveryToken === 'string' && /^[a-f0-9]{32}$/i.test(tab.recoveryToken)
+      ? tab.recoveryToken : undefined,
+  }))
 }
 
 export function sessionTabs(docs: Doc[], active?: number): SessionTab[] {
@@ -35,7 +39,7 @@ export function sessionTabs(docs: Doc[], active?: number): SessionTab[] {
     if (!path || d.info.status.error) return []
     return [
       {
-        recoveryToken: d.recoveryToken,
+        recoveryToken: d.info.status.changes && d.saved !== d.info.status.revision ? d.recoveryToken : undefined,
         path,
         format,
         active: d.id === active,

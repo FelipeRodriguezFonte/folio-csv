@@ -27,6 +27,7 @@ pub struct ColumnStats {
 struct Acc {
     non_empty: u64,
     empty: u64,
+    grouped: bool,
     numeric_count: u64,
     sum: AggregateSum,
     min: Option<f64>,
@@ -42,12 +43,12 @@ impl Acc {
             return;
         }
         self.non_empty += 1;
-        if let Some(n) = number(value) {
-            self.numeric_count += 1;
-            self.sum.add(n);
-            self.min = Some(self.min.map_or(n, |m| m.min(n)));
-            self.max = Some(self.max.map_or(n, |m| m.max(n)));
-        }
+        let n = if self.grouped {
+            filter::grouped_number(value).or_else(|| number(value))
+        } else {
+            number(value)
+        };
+        self.observe_number(n);
         if !self.capped {
             if let Some(c) = self.counts.get_mut(value) {
                 *c += 1;
@@ -58,6 +59,15 @@ impl Acc {
                 self.counts.clear();
                 self.counts.shrink_to_fit();
             }
+        }
+    }
+
+    fn observe_number(&mut self, n: Option<f64>) {
+        if let Some(n) = n {
+            self.numeric_count += 1;
+            self.sum.add(n);
+            self.min = Some(self.min.map_or(n, |m| m.min(n)));
+            self.max = Some(self.max.map_or(n, |m| m.max(n)));
         }
     }
 
@@ -155,6 +165,7 @@ impl Document {
             }
         }
 
+        self.ensure_grouping(|| self.active(token))?;
         let can_project = ids.is_none()
             && !self.latin
             && !self.delimiter.spaces
@@ -176,7 +187,7 @@ impl Document {
         let completed = AtomicU64::default();
 
         let run_worker = || -> Result<Acc> {
-            let mut acc = Acc::default();
+            let mut acc = Acc { grouped: self.grouped(key), ..Default::default() };
             let mut r = Reader::new(
                 source(&self.path, &self.sample, &self.backing)?,
                 &self.delimiter,
@@ -297,7 +308,7 @@ impl Document {
         if byte_start == 0 && buf.starts_with(b"\xef\xbb\xbf") {
             return Ok(false);
         }
-        let mut local = Acc::default();
+        let mut local = Acc { grouped: acc.grouped, ..Default::default() };
         let sep_len = self.delimiter.raw.len();
         let mut pos = 0usize;
         for &length in &lengths {

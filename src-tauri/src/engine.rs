@@ -168,6 +168,9 @@ pub struct Row {
 }
 #[derive(Default)]
 struct Index {
+    grouping: Grouping,
+    has_blocks: bool,
+    possible_groups: bool,
     offsets: Vec<u64>,
     // Optional one-byte lengths for skipping unused fields during parallel
     // filtering. Zero denotes a long record that needs the general CSV parser.
@@ -177,6 +180,40 @@ struct Index {
     bytes: u64,
     ready: bool,
     error: Option<String>,
+}
+
+// Evidence belongs to the source column, independent of filters or sort order.
+// Decimal commas take precedence over ambiguous three-digit groups.
+#[derive(Default)]
+struct Grouping(Vec<u8>);
+impl Grouping {
+    fn observe(&mut self, row: &ByteRecord) {
+        if memchr::memchr(b',', row.as_slice()).is_none() {
+            return;
+        }
+        self.0.resize(self.0.len().max(row.len()), 0);
+        for (flag, field) in self.0.iter_mut().zip(row.iter()) {
+            if *flag & 2 != 0 || !field.contains(&b',') {
+                continue;
+            }
+            if let Ok(v) = std::str::from_utf8(field) {
+                if filter::grouped_number(v).is_some() {
+                    if v.matches(',').count() > 1 {
+                        *flag |= 1;
+                    }
+                } else if number(v).is_some() {
+                    *flag |= 2;
+                }
+            }
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.0.resize(self.0.len().max(other.0.len()), 0);
+        for (flag, add) in self.0.iter_mut().zip(other.0) {
+            *flag |= add;
+        }
+    }
 }
 
 fn note_length(lengths: &mut Vec<u8>, row: &ByteRecord, csv: &Reader) {
@@ -261,6 +298,7 @@ pub struct Document {
     compressed: bool,
     header: Option<ByteRecord>,
     columns: Vec<Column>,
+    grouped_columns: std::sync::OnceLock<Vec<bool>>,
     index: Arc<RwLock<Index>>,
     history: Mutex<History>,
     view: RwLock<View>,
@@ -639,16 +677,24 @@ impl Document {
             if ix.total.is_multiple_of(STEP) {
                 ix.offsets.push(row.position().unwrap().byte());
             }
+            if row.as_slice().contains(&0) && source_kind.is_none() && json_kind.is_none() {
+                return Err("El archivo contiene bytes nulos.".into());
+            }
             note_length(&mut ix.lengths, &row, &csv);
             ix.total += 1;
             ix.width = ix.width.max(row.len());
             decode(&mut row, latin)?;
             cols.resize_with(cols.len().max(row.len()), Default::default);
+            ix.grouping.observe(&row);
             for (j, (t, w)) in cols.iter_mut().enumerate().take(row.len()) {
                 let v = text(&row, j);
                 *w = (*w).max(v.chars().take(42).count());
                 if !v.is_empty() {
-                    let k = kind(v);
+                    let k = if v.contains(',') && filter::grouped_number(v).is_some() {
+                        "number"
+                    } else {
+                        kind(v)
+                    };
                     if t.is_empty() {
                         *t = k.into()
                     } else if k != t {
@@ -661,11 +707,22 @@ impl Document {
             return Err("El archivo está vacío.".into());
         }
         ix.bytes = csv.position().byte();
+        let mut reserved: std::collections::HashSet<String> = header
+            .iter()
+            .flat_map(|h| (0..h.len()).map(|i| text(h, i).to_owned()))
+            .collect();
         let columns = (0..ix.width)
             .map(|i| {
                 let n = header.as_ref().map(|r| text(r, i)).unwrap_or_default();
                 let name = if n.trim().is_empty() {
-                    format!("Columna {}", i + 1)
+                    let base = format!("Columna {}", i + 1);
+                    let mut candidate = base.clone();
+                    let mut suffix = 2;
+                    while !reserved.insert(candidate.clone()) {
+                        candidate = format!("{base} ({suffix})");
+                        suffix += 1;
+                    }
+                    candidate
                 } else {
                     n.to_string()
                 };
@@ -700,6 +757,7 @@ impl Document {
             compressed,
             header,
             columns,
+            grouped_columns: Default::default(),
             index: Arc::new(RwLock::new(ix)),
             history: Mutex::default(),
             view: RwLock::default(),
@@ -728,6 +786,7 @@ impl Document {
         let mut n = self.index.read().unwrap().total;
         let mut previous = self.index.read().unwrap().bytes;
         let mut width = 0;
+        let mut grouping = Grouping::default();
         let mut offsets = Vec::with_capacity(256);
         let mut lengths = std::mem::take(&mut self.index.write().unwrap().lengths);
         loop {
@@ -743,6 +802,12 @@ impl Document {
                 previous = end;
                 n += 1;
                 width = width.max(row.len());
+                grouping.observe(&row);
+                if self.source_kind.is_none() && self.json_kind.is_none() && row.as_slice().contains(&0) {
+                    return Err(
+                        "El archivo parece binario. Usa CSV en UTF-8, UTF-16 o Windows-1252.".into(),
+                    );
+                }
                 if !self.latin && std::str::from_utf8(row.as_slice()).is_err() {
                     return Err(
                         "Hay texto que no es UTF-8. Reabre el archivo con Windows-1252.".into(),
@@ -760,6 +825,7 @@ impl Document {
                 ix.bytes = csv.position().byte();
                 ix.ready = !more;
                 if !more {
+                    ix.grouping.merge(grouping);
                     ix.lengths = lengths;
                     return Ok(());
                 }
@@ -1188,12 +1254,61 @@ impl Document {
         Ok(())
     }
 
+    // Sequential indexing already classified every row. Parallel blocks only
+    // flag possible groups, so most files never need a second pass. Cache a
+    // successful full-source classification independently of the visible view.
+    fn ensure_grouping(&self, check: impl Fn() -> Result<()>) -> Result<()> {
+        if self.grouped_columns.get().is_some() {
+            return Ok(());
+        }
+        let ix = self.index.read().unwrap();
+        let flags = if !ix.has_blocks {
+            ix.grouping.0.clone()
+        } else if !ix.possible_groups && !ix.grouping.0.contains(&1) {
+            Vec::new()
+        } else {
+            let total = ix.total;
+            drop(ix);
+            let mut reader = self.new_reader()?;
+            let mut row = ByteRecord::new();
+            if self.header.is_some() {
+                reader.read_byte_record(&mut row).map_err(err)?;
+            }
+            let mut grouping = Grouping::default();
+            for id in 0..total {
+                if id.is_multiple_of(4096) { check()?; }
+                if !reader.read_byte_record(&mut row).map_err(err)? {
+                    return Err("El archivo cambió durante la lectura.".into());
+                }
+                grouping.observe(&row);
+            }
+            self.check_source()?;
+            grouping.0
+        };
+        let _ = self.grouped_columns.set(flags.into_iter().map(|v| v == 1).collect());
+        Ok(())
+    }
+
+    fn grouped(&self, key: usize) -> bool {
+        self.grouped_columns.get().and_then(|v| v.get(key)).copied().unwrap_or(false)
+    }
+
     fn sort_key(&self, row: &ByteRecord, id: u64, sorts: &[Sort], layout: &Layout) -> Key {
         let parts = sorts
             .iter()
             .map(|sort| {
                 let numeric = layout.is_numeric(sort.column, &self.columns);
-                KeyPart::new(text(row, sort.column), numeric, sort.desc)
+                let s = text(row, sort.column);
+                if numeric && self.grouped(layout.key(sort.column)) {
+                    if let Some(n) = filter::grouped_number(s) {
+                        return KeyPart {
+                            numeric: Some(n),
+                            text: String::new(),
+                            desc: sort.desc,
+                        };
+                    }
+                }
+                KeyPart::new(s, numeric, sort.desc)
             })
             .collect();
         Key { id, parts }
@@ -1291,13 +1406,19 @@ impl Document {
                 None
             };
             (
-                self.start(),
+                self.cancel_epoch.load(Relaxed),
                 total,
                 width,
                 ids,
                 h.layout.clone(),
                 h.edits.clone(),
             )
+        };
+        let check_save = || -> Result<()> {
+            if self.closed.load(Relaxed) || self.cancel_epoch.load(Relaxed) != token {
+                return Err("Operación cancelada.".into());
+            }
+            Ok(())
         };
         if let Some(cols) = &options.columns {
             if cols.is_empty() || cols.iter().any(|&c| c >= width) {
@@ -1333,7 +1454,7 @@ impl Document {
                 let selected_cols = options.columns.as_deref();
                 let iter = (0..count).map(|pos| {
                     if pos.is_multiple_of(4096) {
-                        self.active(token)?;
+                        check_save()?;
                         self.work.store(pos, Relaxed);
                     }
                     let id = ids.as_ref().map_or(pos, |v| v[pos as usize]);
@@ -1345,7 +1466,11 @@ impl Document {
                     Ok(cells)
                 });
                 // Write Excel workbook directly into temp file path, then persist atomically.
-                formats::export_xlsx(tmp.path(), header_vec.as_deref(), iter)?;
+                self.ensure_grouping(check_save)?;
+                let grouping = (0..selected_cols.map_or(width, |v| v.len()))
+                    .map(|c| self.grouped(layout.key(selected_cols.map_or(c, |v| v[c]))))
+                    .collect::<Vec<_>>();
+                formats::export_xlsx(tmp.path(), header_vec.as_deref(), &grouping, iter)?;
             } else if export_format == "json" || export_format == "jsonl" {
                 let mut headers: Vec<String> = if layout.live() {
                     layout.metadata()
@@ -1366,7 +1491,7 @@ impl Document {
                 let mut row = ByteRecord::new();
                 for pos in 0..count {
                     if pos.is_multiple_of(4096) {
-                        self.active(token)?;
+                        check_save()?;
                         self.work.store(pos, Relaxed);
                     }
                     if is_array && pos > 0 {
@@ -1374,7 +1499,13 @@ impl Document {
                     }
                     let id = ids.as_ref().map_or(pos, |v| v[pos as usize]);
                     self.read_logical(&mut r, &mut next, id, &mut row, &layout, &edits)?;
-                    json::write_json_row(&mut w, &headers, &row, options.columns.as_deref())?;
+                    json::write_json_row(
+                        &mut w,
+                        &headers,
+                        &row,
+                        options.columns.as_deref(),
+                        self.json_kind.is_some(),
+                    )?;
                     if !is_array {
                         w.write_all(b"\n").map_err(err)?;
                     }
@@ -1422,7 +1553,7 @@ impl Document {
                 let mut row = ByteRecord::new();
                 for pos in 0..count {
                     if pos.is_multiple_of(4096) {
-                        self.active(token)?;
+                        check_save()?;
                         self.work.store(pos, Relaxed);
                     }
                     let id = ids.as_ref().map_or(pos, |v| v[pos as usize]);
@@ -1437,9 +1568,9 @@ impl Document {
                 w.flush().map_err(err)?;
             }
         }
-        self.active(token)?;
+        check_save()?;
         tmp.as_file().sync_all().map_err(err)?;
-        self.active(token)?;
+        check_save()?;
         self.check_source()?;
         recovery::publish(tmp, path, destination)?;
         Ok(count)
@@ -1458,8 +1589,8 @@ impl KeyPart {
         let n = if numeric { number(s) } else { None };
         let text = if n.is_some() {
             String::new()
-        } else if filter::parse_dmy_date(s).is_some() {
-            format!("{}-{}-{}", &s[6..], &s[3..5], &s[..2])
+        } else if let Some(ts) = filter::parse_date(s) {
+            format!("\0{:032x}", (ts as u128) ^ (1u128 << 127))
         } else {
             s.to_lowercase()
         };
@@ -1470,6 +1601,11 @@ impl KeyPart {
         }
     }
     fn cmp_part(&self, other: &Self) -> std::cmp::Ordering {
+        let blank = self.numeric.is_none() && self.text.is_empty();
+        let other_blank = other.numeric.is_none() && other.text.is_empty();
+        if blank != other_blank {
+            return blank.cmp(&other_blank);
+        }
         let o = match (self.numeric, other.numeric) {
             (Some(a), Some(b)) => a.total_cmp(&b),
             (Some(_), None) => std::cmp::Ordering::Less,
@@ -1520,19 +1656,29 @@ impl Ord for Key {
         self.id.cmp(&other.id)
     }
 }
+// Keep closed spill paths between merge passes to bound open descriptors.
 struct Run {
+    path: tempfile::TempPath,
+    remain: usize,
+    descs: Vec<bool>,
+}
+
+struct OpenRun {
     file: std::io::BufReader<File>,
     remain: usize,
     descs: Vec<bool>,
 }
-fn spill(keys: &mut Vec<Key>) -> Result<Run> {
-    keys.sort_unstable();
-    let descs: Vec<bool> = keys[0].parts.iter().map(|p| p.desc).collect();
-    let remain = keys.len();
-    let mut file = tempfile::tempfile().map_err(err)?;
-    {
-        let mut w = BufWriter::with_capacity(128 * 1024, &mut file);
-        for k in keys.drain(..) {
+impl Run {
+    fn open(&self) -> Result<OpenRun> {
+        Ok(OpenRun {
+            file: std::io::BufReader::new(File::open(&self.path).map_err(err)?),
+            remain: self.remain,
+            descs: self.descs.clone(),
+        })
+    }
+}
+
+fn write_key(w: &mut impl Write, k: Key) -> Result<()> {
             w.write_all(&k.id.to_le_bytes()).map_err(err)?;
             for p in k.parts {
                 if let Some(n) = p.numeric {
@@ -1544,17 +1690,28 @@ fn spill(keys: &mut Vec<Key>) -> Result<Run> {
                     w.write_all(p.text.as_bytes()).map_err(err)?;
                 }
             }
+    Ok(())
+}
+
+fn spill(keys: &mut Vec<Key>) -> Result<Run> {
+    keys.sort_unstable();
+    let descs = keys[0].parts.iter().map(|p| p.desc).collect();
+    let remain = keys.len();
+    let mut tmp = tempfile::NamedTempFile::new().map_err(err)?;
+    {
+        let mut w = BufWriter::with_capacity(128 * 1024, tmp.as_file_mut());
+        for key in keys.drain(..) {
+            write_key(&mut w, key)?;
         }
         w.flush().map_err(err)?;
     }
-    file.rewind().map_err(err)?;
     Ok(Run {
-        file: std::io::BufReader::new(file),
+        path: tmp.into_temp_path(),
         remain,
         descs,
     })
 }
-impl Run {
+impl OpenRun {
     fn read(&mut self) -> Result<Option<Key>> {
         if self.remain == 0 {
             return Ok(None);

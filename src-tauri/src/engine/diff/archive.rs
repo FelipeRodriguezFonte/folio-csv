@@ -49,10 +49,11 @@ impl ArchiveWriter {
         Ok(())
     }
 
-    pub(super) fn finish(self, summary: DiffResult) -> Result<DiffArchive> {
+    pub(super) fn finish(self, summary: DiffResult, other_path: Option<PathBuf>) -> Result<DiffArchive> {
         let [all, added, removed, modified] = self.offsets;
         Ok(DiffArchive {
             summary,
+            other_path,
             rows: self.rows.into_inner().map_err(err)?,
             offsets: [
                 all.into_inner().map_err(err)?,
@@ -66,6 +67,7 @@ impl ArchiveWriter {
 
 pub struct DiffArchive {
     pub summary: DiffResult,
+    other_path: Option<PathBuf>,
     rows: NamedTempFile,
     offsets: [NamedTempFile; 4],
 }
@@ -121,6 +123,8 @@ impl DiffArchive {
     }
 
     pub(crate) fn patch(&self, path: &Path, owner: &Document) -> Result<u64> {
+        let sources = [owner.path(), self.other_path.as_deref()].into_iter().flatten();
+        let destination = crate::engine::recovery::export_stamp(path, sources)?;
         let token = owner.start();
         let parent = output_parent(path)?;
         let mut tmp = NamedTempFile::new_in(parent).map_err(err)?;
@@ -152,7 +156,7 @@ impl DiffArchive {
         drop(out);
         tmp.as_file_mut().sync_all().map_err(err)?;
         owner.active(token)?;
-        tmp.persist(path).map_err(err)?;
+        crate::engine::recovery::publish(tmp, path, destination)?;
         owner.work.store(count, Relaxed);
         Ok(count)
     }
@@ -166,6 +170,8 @@ impl DiffArchive {
     }
 
     pub(crate) fn export_delimited(&self, path: &Path, filter: &str, owner: &Document, delimiter: u8) -> Result<u64> {
+        let sources = [owner.path(), self.other_path.as_deref()].into_iter().flatten();
+        let destination = crate::engine::recovery::export_stamp(path, sources)?;
         let token = owner.start();
         let parent = output_parent(path)?;
         let mut tmp = NamedTempFile::new_in(parent).map_err(err)?;
@@ -199,7 +205,7 @@ impl DiffArchive {
         drop(out);
         tmp.as_file_mut().sync_all().map_err(err)?;
         owner.active(token)?;
-        tmp.persist(path).map_err(err)?;
+        crate::engine::recovery::publish(tmp, path, destination)?;
         owner.work.store(count, Relaxed);
         Ok(count)
     }

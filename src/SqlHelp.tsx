@@ -188,7 +188,7 @@ export function SqlHelp({
             filas.{' '}
             {op === 'empty' ? (
               <>
-                Usa <b>IS NULL</b> para buscar celdas vacías.
+                Las celdas vacías del CSV se leen como <b>NULL</b>. Para buscarlas usa <b>IS NULL</b> en lugar de <code>= ''</code>.
               </>
             ) : op === 'contains' ? (
               <>

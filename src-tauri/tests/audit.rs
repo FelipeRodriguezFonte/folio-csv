@@ -525,7 +525,7 @@ fn structure_export_writes_every_issue_and_protects_input() {
     let saved = std::fs::read(&path).unwrap();
     assert!(ws
         .export_audit(id, AuditRequest { filtered: true }, "structure-csv", &path)
-        .is_err());
+        .is_ok()); // no active filtered view
     std::fs::write(&input, "changed").unwrap();
     assert!(export(&path).is_err());
     assert_eq!(std::fs::read(path).unwrap(), saved);
@@ -553,4 +553,31 @@ fn cli_structure_csv_handles_clean_and_unsupported_sources() {
     assert_eq!(saved.lines().count(), 1);
     assert!(!run("source.json", r#"[{"id":1}]"#));
     assert_eq!(std::fs::read_to_string(out).unwrap(), saved);
+}
+
+#[test]
+fn public_structure_export_protects_hard_link_to_input() {
+    use folio_csv::engine::{export_audit, Document};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("input.csv");
+    let dest = dir.path().join("alias.csv");
+    let original = "id,value\n1,x\n2\n";
+    std::fs::write(&path, original).unwrap();
+    std::fs::hard_link(&path, &dest).unwrap();
+    let doc = Document::open(Some(path.clone()), Format::default()).unwrap();
+    for fmt in ["structure-csv", "csv", "json"] {
+        assert!(export_audit(&doc, &AuditRequest::default(), fmt, &dest).is_err());
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), original);
+    }
+}
+
+#[test]
+fn unique_count_trims_both_lookup_and_insertion() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::default();
+    for (name, data) in [("a.csv", "v\n foo\nfoo \n foo \n"), ("b.csv", "v\nfoo\n foo\nfoo \n")] {
+        let id = open_doc(&ws, dir.path(), name, data);
+        let report = ws.dispatch(Action::Audit { id, options: AuditRequest { filtered: false } }).unwrap();
+        assert_eq!(report["columns"][0]["unique"], 1);
+    }
 }

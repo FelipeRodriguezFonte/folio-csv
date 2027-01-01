@@ -810,3 +810,17 @@ fn preview_reports_conflicting_delimiters_only_in_automatic_mode() {
     assert_eq!(report.confidence, "high");
     assert!(report.alternative.is_none());
 }
+
+#[test]
+fn doubled_separator_warns_and_literal_header_is_reserved() {
+    let f = file(b"a||c\n1||2\n3||4\n5||6\n");
+    let p = Document::preview(Some(f.path().into()), Format::default()).unwrap();
+    let detection = p.detection.unwrap();
+    assert_eq!(detection.confidence, "low");
+    assert_eq!(detection.alternative.as_deref(), Some("|"));
+    let f = file(b"id,,Columna 2\n1,val,text\n");
+    let doc = load(&f, explicit(","));
+    let cols = doc.info().columns;
+    assert_ne!(cols[1].name, cols[2].name);
+    assert_eq!(cols[2].name, "Columna 2");
+}

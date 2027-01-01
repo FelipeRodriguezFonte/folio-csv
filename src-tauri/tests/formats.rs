@@ -464,3 +464,40 @@ fn io4_par1_text_and_explicit_csv() {
         assert_eq!(doc.row_values(0).unwrap(), ["10", "20", "30"]);
     }
 }
+
+#[test]
+fn xlsx_preserves_decimal_and_grouped_columns_after_projection() {
+    let mut f = Builder::new().suffix(".csv").tempfile().unwrap();
+    f.write_all(b"fraction,amount\n\"0,125\",\"1,000\"\n\"3,142\",\"1,000,000\"\n").unwrap();
+    let doc = open_path(f.path(), Format::default());
+    let out = Builder::new().suffix(".xlsx").tempfile().unwrap().into_temp_path();
+    doc.save_with(&out, SaveOptions {
+        columns: Some(vec![1, 0]),
+        format: Some("xlsx".into()),
+        ..Default::default()
+    }).unwrap();
+    let back = open_path(&out, Format::default());
+    assert_eq!(back.row_values(0).unwrap(), ["1000", "0.125"]);
+    assert_eq!(back.row_values(1).unwrap(), ["1000000", "3.142"]);
+}
+
+#[test]
+fn xlsx_handles_irregular_rows_wider_than_header_without_panic() {
+    let mut f = Builder::new().suffix(".csv").tempfile().unwrap();
+    f.write_all(b"a;b\n1;2\n3;4;0,125;3,142\n").unwrap();
+    let doc = open_path(f.path(), Format::default());
+    let out = Builder::new().suffix(".xlsx").tempfile().unwrap().into_temp_path();
+    assert_eq!(
+        doc.save_with(
+            &out,
+            SaveOptions {
+                format: Some("xlsx".into()),
+                ..Default::default()
+            }
+        )
+        .unwrap(),
+        2
+    );
+    let back = open_path(&out, Format::default());
+    assert_eq!(back.row_values(1).unwrap(), ["3", "4", "0.125", "3.142"]);
+}

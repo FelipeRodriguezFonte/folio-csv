@@ -50,10 +50,20 @@ fn norm_component<'a>(raw: &'a str, case_sensitive: bool, trim_keys: bool) -> st
     }
 }
 
-fn frame_key(row: &ByteRecord, keys: &[usize], case_sensitive: bool, trim_keys: bool) -> String {
+fn frame_key(
+    row: &ByteRecord,
+    keys: &[usize],
+    case_sensitive: bool,
+    trim_keys: bool,
+    side: char,
+    index: u64,
+) -> String {
     let mut out = String::new();
     for &col in keys {
         let value = norm_component(text(row, col), case_sensitive, trim_keys);
+        if value.is_empty() {
+            return format!("!{side}{index}");
+        }
         // Length framing prevents collisions between ("a:b", "c") and ("a", "b:c").
         write!(out, "{}:{value}", value.len()).unwrap();
     }
@@ -65,7 +75,7 @@ struct Snapshot {
     total: u64,
     ids: Option<Arc<Vec<u64>>>,
     names: Vec<String>,
-    has_header: bool,
+
     layout: Arc<Layout>,
     edits: Arc<Edits>,
     reader: Reader,
@@ -103,7 +113,7 @@ impl Snapshot {
             total,
             ids,
             names,
-            has_header: doc.header.is_some(),
+
             layout,
             edits,
             reader: doc.new_reader()?,
@@ -261,7 +271,14 @@ fn sorted_projected(
             job.progress(base + i)?;
         }
         let src = snap.read(i)?;
-        let k = frame_key(src, keys, case_sensitive, trim_keys);
+        let k = frame_key(
+            src,
+            keys,
+            case_sensitive,
+            trim_keys,
+            if base == 0 { 'L' } else { 'R' },
+            i,
+        );
         let mut rec = ByteRecord::new();
         rec.push_field(k.as_bytes());
         for &c in cols {
@@ -474,7 +491,14 @@ fn run_join(
                 job.progress(i)?;
             }
             let row = b.read(i)?;
-            let key = frame_key(row, &req.right_keys, req.case_sensitive, req.trim_keys);
+            let key = frame_key(
+                row,
+                &req.right_keys,
+                req.case_sensitive,
+                req.trim_keys,
+                'R',
+                i,
+            );
             let row_bytes = if plan.kind == JoinKind::AntiLeft {
                 0
             } else {
@@ -503,7 +527,14 @@ fn run_join(
                     job.progress(b.total + i)?;
                 }
                 let row = a.read(i)?;
-                let key = frame_key(row, &req.left_keys, req.case_sensitive, req.trim_keys);
+                let key = frame_key(
+                    row,
+                    &req.left_keys,
+                    req.case_sensitive,
+                    req.trim_keys,
+                    'L',
+                    i,
+                );
                 if let Some((left_hits, right_count, matches)) = right_map.get_mut(&key) {
                     *left_hits += 1;
                     if *left_hits == 2 && *right_count > 1 {
@@ -919,6 +950,8 @@ pub fn join_export(
     req: &JoinRequest,
     path: &Path,
 ) -> Result<JoinResult> {
+    let destination =
+        crate::engine::recovery::export_stamp(path, a.path().into_iter().chain(b.path()))?;
     let token_a = a.start();
     let token_b = b.generation.load(Relaxed);
     let job = PairJob {
@@ -951,7 +984,7 @@ pub fn join_export(
     b.check_source()?;
     tmp.as_file().sync_all().map_err(err)?;
     job.check()?;
-    tmp.persist(path).map_err(err)?;
+    crate::engine::recovery::publish(tmp, path, destination)?;
     let (matched_rows, unmatched_a, unmatched_b, output_rows, many_to_many_keys, _) = stats;
     Ok(JoinResult {
         columns: plan.columns,
@@ -1320,6 +1353,8 @@ pub fn concat_export(
     req: &ConcatRequest,
     path: &Path,
 ) -> Result<ConcatResult> {
+    let destination =
+        crate::engine::recovery::export_stamp(path, docs.iter().filter_map(|d| d.path()))?;
     if docs.len() < 2 {
         return Err("Selecciona al menos dos archivos abiertos para unir.".into());
     }
@@ -1352,7 +1387,7 @@ pub fn concat_export(
     }
     tmp.as_file().sync_all().map_err(err)?;
     owner.active(token)?;
-    tmp.persist(path).map_err(err)?;
+    crate::engine::recovery::publish(tmp, path, destination)?;
     Ok(ConcatResult {
         columns: plan.columns,
         omitted_columns: plan.omitted_columns,
@@ -1751,9 +1786,14 @@ pub fn split_export(
     let delimiter = validate_split_request(&snap, req)?;
     let prefix = effective_prefix(doc, &req.prefix);
     let ext = extension(&req.format);
-    let header = (req.include_header && snap.has_header).then(|| snap.names.clone());
+    let header = req.include_header.then(|| snap.names.clone());
     let staging: TempDir = tempfile::tempdir_in(dir).map_err(err)?;
     let mut pool = WriterPool::new(staging.path(), delimiter, req.bom, header);
+    let mut stamps = Vec::new();
+    let mut create_part = |pool: &mut WriterPool, name: &str| {
+        stamps.push(recovery::export_stamp(&dir.join(name), doc.path())?);
+        pool.create(name)
+    };
     let mut used = HashSet::new();
     let mut entries: Vec<(String, u64)> = Vec::new();
     let mut row_buf: Vec<String> = Vec::with_capacity(snap.names.len());
@@ -1779,7 +1819,7 @@ pub fn split_export(
                         &format!("{:0digits$}", part + 1),
                         ext,
                     );
-                    let idx = pool.create(&name)?;
+                    let idx = create_part(&mut pool, &name)?;
                     entries.push((name, 0));
                     current_idx = Some(idx);
                     current_rows = 0;
@@ -1804,7 +1844,7 @@ pub fn split_export(
             let mut part_limit = base + u64::from(0 < rem);
             let name0 =
                 allocate_unique_name(&mut used, &prefix, &format!("{:0digits$}", 1), ext);
-            let mut current_idx = pool.create(&name0)?;
+            let mut current_idx = create_part(&mut pool, &name0)?;
             entries.push((name0, 0));
             for pos in 0..snap.total {
                 if pos.is_multiple_of(2048) {
@@ -1821,7 +1861,7 @@ pub fn split_export(
                         &format!("{:0digits$}", part + 1),
                         ext,
                     );
-                    current_idx = pool.create(&name)?;
+                    current_idx = create_part(&mut pool, &name)?;
                     entries.push((name, 0));
                 }
                 let raw = snap.read(pos)?;
@@ -1861,7 +1901,7 @@ pub fn split_export(
                     let owned = value.to_owned();
                     let seg = sanitize_filename_segment(&owned);
                     let name = allocate_unique_name(&mut used, &prefix, &seg, ext);
-                    let idx = pool.create(&name)?;
+                    let idx = create_part(&mut pool, &name)?;
                     groups.insert(owned, idx);
                     entries.push((name, 0));
                     idx
@@ -1892,14 +1932,15 @@ pub fn split_export(
                 "Ya existe «{name}» en la carpeta de destino. Activa «Sobrescribir» o elige otra carpeta."
             ));
         }
-        moves.push((pool.paths[idx].clone(), dest));
-    }
-    for (src, dest) in moves {
-        #[cfg(windows)]
-        if req.overwrite && dest.exists() {
-            std::fs::remove_file(&dest).map_err(err)?;
+        if recovery::destination_stamp(&dest)? != stamps[idx] {
+            return Err(format!("El destino «{name}» cambió durante la división."));
         }
-        std::fs::rename(&src, &dest).map_err(err)?;
+        moves.push((pool.paths[idx].clone(), dest, stamps[idx].clone()));
+    }
+    for (src, dest, stamp) in moves {
+        let file = File::open(&src).map_err(err)?;
+        let tmp = NamedTempFile::from_parts(file, TempPath::try_from_path(src).map_err(err)?);
+        recovery::publish(tmp, &dest, stamp)?;
     }
     Ok(split_summary(entries, snap.total))
 }

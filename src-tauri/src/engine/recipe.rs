@@ -15,6 +15,10 @@ const MAX_RECIPE_BYTES: u64 = 1_048_576;
 const MAX_BATCH_FILES: usize = 200;
 const FILTER_REMOVE_CAP: usize = 200_000;
 
+fn preserve_case() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Recipe {
@@ -53,7 +57,11 @@ pub enum RecipeStep {
         regex: bool,
     },
     #[serde(rename_all = "camelCase")]
-    Deduplicate { columns: Vec<String> },
+    Deduplicate {
+        columns: Vec<String>,
+        #[serde(default = "preserve_case")]
+        case_sensitive: bool,
+    },
     #[serde(rename_all = "camelCase")]
     Formula {
         expression: String,
@@ -261,6 +269,7 @@ impl Document {
             compressed: self.compressed,
             header: self.header.clone(),
             columns: self.columns.clone(),
+            grouped_columns: self.grouped_columns.clone(),
             index: self.index.clone(),
             history: Mutex::new(History {
                 edits: h.edits.clone(),
@@ -322,7 +331,7 @@ impl Document {
                     }
                     ("replace", format!("Reemplazar «{find}»"))
                 }
-                RecipeStep::Deduplicate { columns } => {
+                RecipeStep::Deduplicate { columns, .. } => {
                     if columns.is_empty() {
                         return Err(format!("Paso {num}: indica al menos una columna clave."));
                     }
@@ -657,7 +666,10 @@ impl Document {
                             format!("Reemplazadas {} coincidencias ({} celdas)", res.matches, res.cells),
                         ))
                     }
-                    RecipeStep::Deduplicate { columns } => {
+                    RecipeStep::Deduplicate {
+                        columns,
+                        case_sensitive,
+                    } => {
                         let cols = columns
                             .iter()
                             .map(|c| resolve_col(&names, c))
@@ -666,7 +678,7 @@ impl Document {
                             columns: cols,
                             mode: "remove".into(),
                             filtered_only: false,
-                            case_sensitive: false,
+                            case_sensitive: *case_sensitive,
                         })?;
                         Ok((
                             "deduplicate",
@@ -851,7 +863,11 @@ impl Document {
                             break;
                         }
                     }
-                    self.history.lock().unwrap().redo = prev_redo;
+                    self.history.lock().unwrap().redo = if rollback_err.is_none() {
+                        prev_redo
+                    } else {
+                        Default::default()
+                    };
                     return if let Some(re) = rollback_err {
                         Err(format!(
                             "Paso {}: {msg} (además, no se pudo revertir por completo: {re})",
@@ -890,6 +906,7 @@ impl Document {
 // ---------- JSON Import / Export ----------
 
 pub fn save_recipe(recipe: &Recipe, path: &Path) -> Result<()> {
+    let destination = crate::engine::recovery::export_stamp(path, [])?;
     validate_recipe_struct(recipe)?;
     let parent = output_parent(path)?;
     let mut tmp = NamedTempFile::new_in(parent).map_err(err)?;
@@ -899,7 +916,7 @@ pub fn save_recipe(recipe: &Recipe, path: &Path) -> Result<()> {
     out.flush().map_err(err)?;
     drop(out);
     tmp.as_file().sync_all().map_err(err)?;
-    tmp.persist(path).map_err(err)?;
+    crate::engine::recovery::publish(tmp, path, destination)?;
     Ok(())
 }
 

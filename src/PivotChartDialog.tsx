@@ -79,14 +79,23 @@ function ChartSvg({
   }
 
   if (data.kind === 'pie') {
-    const scale = Math.max(...data.series.map((p) => p.value)) || 1
-    const total = data.series.reduce((acc, p) => acc + Math.max(0, p.value) / scale, 0) || 1
+    const positive = data.series.filter((p) => p.value > 0)
+    if (positive.length === 0) {
+      return (
+        <div className="hint">
+          El gráfico circular requiere valores positivos. Cambia a gráfico de barras para mostrar valores negativos o cero.
+        </div>
+      )
+    }
+    const hasNegatives = data.series.some((p) => p.value < 0)
+    const scale = Math.max(...positive.map((p) => p.value))
+    const total = positive.reduce((acc, p) => acc + p.value / scale, 0) || 1
     const cx = 190
     const cy = 160
     const r = 115
     let angle = -Math.PI / 2
-    const slices = data.series.map((pt, i) => {
-      const frac = Math.max(0, pt.value) / scale / total
+    const slices = positive.map((pt, i) => {
+      const frac = pt.value / scale / total
       const start = angle
       const end = angle + frac * Math.PI * 2
       angle = end
@@ -103,6 +112,11 @@ function ChartSvg({
     })
     return (
       <div className="chartwrap">
+        {hasNegatives && (
+          <div className="hint">
+            Los valores negativos se omiten en el gráfico circular. Cambia a gráfico de barras para verlos.
+          </div>
+        )}
         <svg
           ref={svgRef}
           className="chartsvg"
@@ -837,7 +851,7 @@ export function PivotChartDialog({
               pivot.colsCapped) && (
               <div className="readwarning" role="status">
                 <AlertTriangle />
-                {pivot.omittedRows > 0 && `Se omiten ${n(pivot.omittedRows)} filas. `}
+                {pivot.omittedRows > 0 && `Grupos fuera del límite de vista previa: ${n(pivot.omittedRows)}. `}
                 {pivot.omittedCols > 0 &&
                   `${n(pivot.omittedCols)} columnas agrupadas en «Otros». `}
                 {pivot.rowsCapped && 'Se alcanzó el límite de 100.000 claves de fila. '}
@@ -891,7 +905,7 @@ export function PivotChartDialog({
                           disabled={busy}
                           onClick={() => {
                             const req = lastPivotReq.current
-                            if (req) onFilterCategory(req.rowColumn, r.label, req.filtered)
+                            if (req) onFilterCategory(req.rowColumn, r.sourceLabel ?? r.label, req.filtered)
                           }}
                         >
                           {r.label || '∅'}

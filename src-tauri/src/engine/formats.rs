@@ -294,7 +294,13 @@ pub(super) fn transcode_excel(
 
 /// Returns `Some(f64)` only for plain numbers without leading-zero identifiers like "08001"
 /// or explicit `+` prefixes, so postal codes and phone numbers stay strings in Excel.
-fn parse_exportable_number(raw: &str) -> Option<f64> {
+fn parse_exportable_number(raw: &str, grouped: bool) -> Option<f64> {
+    if raw != raw.trim()
+        || raw.contains(['E', 'e'])
+        || raw == "-0"
+    {
+        return None;
+    }
     let s = raw.trim();
     if s.is_empty() || s.starts_with('+') {
         return None;
@@ -323,13 +329,18 @@ fn parse_exportable_number(raw: &str) -> Option<f64> {
     {
         return None;
     }
-    let n = filter::decimal(s)?;
+    let n = if grouped && s.contains(',') {
+        filter::grouped_number(s)?
+    } else {
+        filter::decimal(s)?
+    };
     n.is_finite().then_some(n)
 }
 
 pub(super) fn export_xlsx(
     path: &Path,
     header: Option<&[String]>,
+    grouped: &[bool],
     rows: impl Iterator<Item = Result<Vec<String>>>,
 ) -> Result<u64> {
     let mut wb = Workbook::new();
@@ -370,7 +381,7 @@ pub(super) fn export_xlsx(
             ws.write_blank(excel_row, 0, &blank).map_err(err)?;
         }
         for (c, val) in cells.iter().enumerate() {
-            if let Some(num) = parse_exportable_number(val) {
+            if let Some(num) = parse_exportable_number(val, grouped.get(c).copied().unwrap_or(false)) {
                 ws.write_number(excel_row, c as u16, num).map_err(err)?;
             } else if !val.is_empty() {
                 ws.write_string(excel_row, c as u16, val).map_err(err)?;

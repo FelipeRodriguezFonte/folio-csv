@@ -1761,7 +1761,8 @@ fn accuracy_group_overflow_never_returns_nonfinite_totals() {
     let group = &result.groups[0];
     assert_eq!(group.numeric_count, 2);
     assert_eq!(group.sum, None);
-    assert_eq!(group.avg, None);
+    // The total overflows but its average is representable.
+    assert_eq!(group.avg, Some(1e308));
     assert_eq!(group.max, Some(1e308));
 }
 
@@ -1829,4 +1830,118 @@ fn grouped_decimal_totals_keep_cents_and_micro_units() {
     assert_eq!(group("Madrid").sum, Some(0.3));
     assert_eq!(group("Madrid").avg, Some(0.15));
     assert_eq!(group("Vigo").sum, Some(0.000001));
+}
+
+#[test]
+fn compensated_large_sum_grouped_commas_and_fractional_cancellation() {
+    let (_file, d) = open(b"id,n\n1,1e308\n2,1e308\n3,-1e308\n", Format::default());
+    assert_eq!(d.stats(1).unwrap().sum, Some(1e308));
+    let s = format!(
+        "id,n\n{}x,0.000001\ny,-20000000000\n",
+        "a,1000000000\n".repeat(20)
+    );
+    let (_file, d) = open(s.as_bytes(), Format::default());
+    assert_eq!(d.stats(1).unwrap().sum, Some(1e-6));
+    let (_file, d) = open(
+        b"id,n\n1,999\n2,\"1,000\"\n3,\"1,000,000\"\n4,2\n",
+        Format::default(),
+    );
+    assert_eq!(d.stats(1).unwrap().sum, Some(1002001.0));
+    let (_file, d) = open(b"id,n\n1,\"1,234\"\n2,\"1,5\"\n", Format::default());
+    assert_eq!(d.stats(1).unwrap().sum, Some(2.734));
+}
+
+#[test]
+fn sort_grouping_dates_blanks_and_filter_long_integers() {
+    let (_f, d) = open(
+        b"id,n\n1,999\n2,\"1,000\"\n3,\"1,000,000\"\n4,2\n5,\n",
+        Format::default(),
+    );
+    d.query(
+        Query::default(),
+        Some(Sort {
+            column: 1,
+            desc: true,
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        d.page(0, 5, 0, 2)
+            .unwrap()
+            .iter()
+            .map(|r| r.id)
+            .collect::<Vec<_>>(),
+        [2, 1, 0, 3, 4]
+    );
+    let (_f,d)=open(b"id,t\n9007199254740992,2024-03-01T00:00:00Z\n9007199254740993,2024-03-01T00:30:00+02:00\n",Format::default());
+    d.query(
+        Query::default(),
+        Some(Sort {
+            column: 1,
+            desc: false,
+        }),
+    )
+    .unwrap();
+    assert_eq!(d.page(0, 2, 0, 2).unwrap()[0].id, 1);
+    let st = d
+        .query(
+            q(r#"{"groups":[{"rules":[{"column":0,"op":"gt","value":"9007199254740992"}]}]}"#),
+            None,
+        )
+        .unwrap();
+    assert_eq!(st.count, 1);
+}
+
+#[test]
+fn save_while_reading_stats_preserves_every_row() {
+    let data = "id,value\n".to_string() + &"1,sample\n".repeat(150000);
+    let (_file, d) = open(data.as_bytes(), Format::default());
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("saved.csv");
+    std::thread::scope(|s| {
+        let handle = s.spawn(|| d.save(&dest, false));
+        while !handle.is_finished() && std::fs::read_dir(dir.path()).unwrap().next().is_none() {
+            std::thread::yield_now();
+        }
+        d.stats(0).unwrap();
+        handle.join().unwrap().unwrap();
+    });
+    assert_eq!(std::fs::read_to_string(dest).unwrap(), data);
+}
+
+#[test]
+fn grouping_uses_late_evidence_even_outside_the_view() {
+    for padding in [1, 1800] {
+        let data = format!("id,n,pad\n{}2,999,y\n3,\"1,000,000\",z\n",
+            format!("1,\"1,000\",{}\n", "x".repeat(padding)).repeat(2500));
+        let (_file, d) = open(data.as_bytes(), Format::default());
+        assert_eq!(d.stats(1).unwrap().sum, Some(3500999.0));
+        d.query(q(r#"{"groups":[{"rules":[{"column":0,"op":"lt","value":"3"}]}]}"#),
+            Some(Sort { column: 1, desc: false })).unwrap();
+        assert_eq!(d.page(0, 1, 0, 2).unwrap()[0].id, 2500);
+        assert_eq!(d.stats(1).unwrap().sum, Some(2500999.0));
+    }
+}
+
+#[test]
+fn cancellation_across_scaled_sums() {
+    let (_file, d) = open(b"x\n1e280\n1e280\n1e260\n-2e280\n", Format::default());
+    assert_eq!(d.stats(0).unwrap().sum, Some(1e260));
+}
+
+#[test]
+fn sequential_scan_rejects_nul_after_preview() {
+    let mut f = NamedTempFile::new().unwrap();
+    write!(f, "id,v\n{}2,bad\0value\n", "1,abcdefghijklmnopqrstuvwxyz0123456789\n".repeat(5000)).unwrap();
+    let doc = Document::open(Some(f.path().to_owned()), Format::default()).unwrap();
+    for _ in 0..500 {
+        let status = doc.status();
+        if let Some(error) = status.error {
+            assert!(error.contains("binario") || error.contains("nulos"));
+            return;
+        }
+        assert!(!status.ready);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("index timeout");
 }

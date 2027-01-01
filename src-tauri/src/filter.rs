@@ -97,6 +97,7 @@ enum CompareOp {
 }
 #[derive(Clone, Copy)]
 enum Scalar {
+    Integer(i128),
     Number(f64),
     Date(i128),
 }
@@ -468,6 +469,9 @@ fn parse_scalar(s: &str) -> Option<Scalar> {
     if let Some(date) = parse_date(s) {
         return Some(Scalar::Date(date));
     }
+    if let Ok(n) = s.parse::<i128>() {
+        return Some(Scalar::Integer(n));
+    }
     decimal(s).map(Scalar::Number)
 }
 
@@ -543,6 +547,23 @@ pub(crate) fn canonical_decimal(s: &str) -> Option<String> {
     })
 }
 
+// A single comma is ambiguous. Callers must also see an unambiguous
+// grouped value in the column before opting into this interpretation.
+pub(crate) fn grouped_number(raw: &str) -> Option<f64> {
+    let raw = raw.trim();
+    let mut chunks = raw.strip_prefix(['+', '-']).unwrap_or(raw).split(',');
+    let first = chunks.next()?;
+    if !raw.contains(',')
+        || !(1..=3).contains(&first.len())
+        || first.starts_with('0')
+        || !first.bytes().all(|b| b.is_ascii_digit())
+        || !chunks.all(|v| v.len() == 3 && v.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    decimal(&raw.replace(',', ""))
+}
+
 pub(crate) fn decimal(s: &str) -> Option<f64> {
     let s = s.trim();
     if let Some(i) = s.find(',') {
@@ -568,8 +589,22 @@ pub(crate) fn decimal(s: &str) -> Option<f64> {
     s.parse::<f64>().ok().filter(|n| n.is_finite())
 }
 
+pub(crate) fn cmp_int_float(a: i128, b: f64) -> Ordering {
+    if b >= 2.0_f64.powi(127) {
+        return Ordering::Less;
+    }
+    if b < -2.0_f64.powi(127) {
+        return Ordering::Greater;
+    }
+    a.cmp(&(b as i128))
+        .then_with(|| 0.0f64.partial_cmp(&b.fract()).unwrap_or(Ordering::Equal))
+}
+
 fn compare_scalars(a: Scalar, b: Scalar) -> Option<Ordering> {
     match (a, b) {
+        (Scalar::Integer(a), Scalar::Integer(b)) => Some(a.cmp(&b)),
+        (Scalar::Integer(a), Scalar::Number(b)) => Some(cmp_int_float(a, b)),
+        (Scalar::Number(a), Scalar::Integer(b)) => Some(cmp_int_float(b, a).reverse()),
         (Scalar::Number(a), Scalar::Number(b)) => a.partial_cmp(&b),
         (Scalar::Date(a), Scalar::Date(b)) => Some(a.cmp(&b)),
         _ => None,
@@ -588,7 +623,7 @@ fn parse_iso_date(s: &str) -> Option<i128> {
     if b.len() == 10 {
         return Some(i128::from(seconds) * 1_000_000_000);
     }
-    if b.len() < 19 || !b[10].eq_ignore_ascii_case(&b'T') || b[13] != b':' || b[16] != b':' {
+    if b.len() < 19 || !matches!(b[10], b'T' | b't' | b' ') || b[13] != b':' || b[16] != b':' {
         return None;
     }
     let h = digits(&b[11..13])? as i64;

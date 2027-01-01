@@ -130,6 +130,8 @@ pub struct PivotRequest {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PivotRow {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
     pub label: String,
     pub cells: Vec<Option<f64>>,
     pub total: Option<f64>,
@@ -189,6 +191,10 @@ fn snapshot(doc: &Arc<Document>, filtered: bool) -> Result<PivotSnapshot> {
 }
 
 pub fn pivot_table(doc: &Arc<Document>, req: &PivotRequest) -> Result<PivotResult> {
+    build_pivot(doc, req, false)
+}
+
+fn build_pivot(doc: &Arc<Document>, req: &PivotRequest, full: bool) -> Result<PivotResult> {
     let token = doc.start();
     let snap = snapshot(doc, req.filtered)?;
     if req.row_column >= snap.width {
@@ -198,12 +204,16 @@ pub fn pivot_table(doc: &Arc<Document>, req: &PivotRequest) -> Result<PivotResul
         return Err("Columna de columnas no válida.".into());
     }
     let agg = check_agg(&req.agg, req.value_column, snap.width)?;
-    let top_rows = if req.top_rows == 0 {
+    let top_rows = if full {
+        PIVOT_ROW_CAP
+    } else if req.top_rows == 0 {
         50
     } else {
         req.top_rows.clamp(1, MAX_TOP_ROWS)
     };
-    let top_cols = if req.top_cols == 0 {
+    let top_cols = if full {
+        PIVOT_COL_CAP
+    } else if req.top_cols == 0 {
         15
     } else {
         req.top_cols.clamp(1, MAX_TOP_COLS)
@@ -257,6 +267,9 @@ pub fn pivot_table(doc: &Arc<Document>, req: &PivotRequest) -> Result<PivotResul
                 }
             } else {
                 group_entry(&mut col_totals, ck).observe(val);
+                if full && row_totals.len().saturating_mul(col_totals.len()) > 10_000_000 {
+                    return Err("La tabla completa supera el límite de exportación. Filtra los datos antes de exportar.".into());
+                }
                 if r_exists {
                     let cells = group_entry(&mut matrix, rk);
                     group_entry(cells, ck).observe(val);
@@ -326,9 +339,45 @@ pub fn pivot_table(doc: &Arc<Document>, req: &PivotRequest) -> Result<PivotResul
             .then_with(|| a.0.cmp(&b.0)),
     });
     let omitted_rows = ranked_rows.len().saturating_sub(top_rows);
-    ranked_rows.truncate(top_rows);
+    if full
+        && (rows_capped
+            || cols_capped
+            || ranked_rows.len().saturating_mul(final_col_keys.len()) > 10_000_000)
+    {
+        return Err("La tabla completa supera el límite de exportación. Filtra los datos antes de exportar.".into());
+    }
+    if omitted_rows > 0 && !rows_capped {
+        // Merge accumulators (not displayed averages) for the preview remainder.
+        let label = unique_label(
+            &ranked_rows.iter().map(|r| r.0.clone()).collect::<Vec<_>>(),
+            "Otros",
+        );
+        let mut total = AggAcc::default();
+        for (key, acc) in ranked_rows.drain(top_rows..) {
+            total.merge(&acc);
+            if let Some(cells) = matrix.remove(&key) {
+                for (col, value) in cells {
+                    matrix
+                        .entry(label.clone())
+                        .or_default()
+                        .entry(col)
+                        .or_default()
+                        .merge(&value);
+                }
+            }
+            if let Some(value) = capped_other_by_row.remove(&key) {
+                capped_other_by_row
+                    .entry(label.clone())
+                    .or_default()
+                    .merge(&value);
+            }
+        }
+        ranked_rows.push((label, total));
+    } else {
+        ranked_rows.truncate(top_rows);
+    }
 
-    let rows: Vec<PivotRow> = ranked_rows
+    let mut rows: Vec<PivotRow> = ranked_rows
         .into_iter()
         .map(|(rk, r_acc)| {
             let mut cells = Vec::with_capacity(final_col_keys.len());
@@ -356,6 +405,7 @@ pub fn pivot_table(doc: &Arc<Document>, req: &PivotRequest) -> Result<PivotResul
                 }
             }
             PivotRow {
+                source_label: None,
                 label: rk,
                 cells,
                 total: r_acc.eval(agg),
@@ -363,8 +413,21 @@ pub fn pivot_table(doc: &Arc<Document>, req: &PivotRequest) -> Result<PivotResul
         })
         .collect();
 
+    // Rename only display labels, after all lookups by the original keys.
+    if let Some(i) = final_col_keys.iter().position(|k| k == "Total") {
+        final_col_keys[i] = unique_label(&final_col_keys, "Total (dato)");
+    }
+    if let Some(i) = rows.iter().position(|r| r.label == "Total") {
+        let labels = rows.iter().map(|r| r.label.clone()).collect::<Vec<_>>();
+        rows[i].source_label = Some(rows[i].label.clone());
+        rows[i].label = unique_label(&labels, "Total (dato)");
+    }
+    let mut row_header = snap.names[req.row_column].clone();
+    if row_header == "Total" || final_col_keys.contains(&row_header) {
+        row_header = unique_label(&final_col_keys, &format!("{row_header} (fila)"));
+    }
     Ok(PivotResult {
-        row_header: snap.names[req.row_column].clone(),
+        row_header,
         col_header: req.col_column.map(|c| snap.names[c].clone()),
         value_header: req.value_column.map(|c| snap.names[c].clone()),
         agg: agg.into(),
@@ -388,12 +451,13 @@ pub fn export_pivot(
     format: &str,
     path: &Path,
 ) -> Result<u64> {
+    let destination = crate::engine::recovery::export_stamp(path, doc.path())?;
     let delim = match format {
         "" | "csv" => b',',
         "tsv" => b'\t',
         _ => return Err("Formato no válido. Elige CSV o TSV.".into()),
     };
-    let result = pivot_table(doc, req)?;
+    let result = build_pivot(doc, req, true)?;
     let parent = output_parent(path)?;
     let mut tmp = NamedTempFile::new_in(parent).map_err(err)?;
     {
@@ -441,7 +505,7 @@ pub fn export_pivot(
     }
     tmp.as_file().sync_all().map_err(err)?;
     doc.check_source()?;
-    tmp.persist(path).map_err(err)?;
+    crate::engine::recovery::publish(tmp, path, destination)?;
     Ok(result.rows.len() as u64)
 }
 
@@ -642,6 +706,7 @@ pub fn chart_data(doc: &Arc<Document>, req: &ChartRequest) -> Result<ChartData> 
             let mut skipped_rows = 0u64;
             // Online Welford/Pebay covariance (numerically stable for large-mean data).
             let mut n = 0u64;
+            let (mut sx, mut sy) = (0.0f64, 0.0f64);
             let (mut mean_x, mut mean_y, mut m2x, mut m2y, mut cxy) = (0.0, 0.0, 0.0, 0.0, 0.0);
             let mut rng_state: u64 = 0x9E37_79B9_7F4A_7C15;
             for pos in 0..snap.total {
@@ -658,12 +723,29 @@ pub fn chart_data(doc: &Arc<Document>, req: &ChartRequest) -> Result<ChartData> 
                     (Some(x), Some(y)) => {
                         n += 1;
                         let nf = n as f64;
-                        let dx = x - mean_x;
-                        let dy = y - mean_y;
+                        // Rescale the accumulated moments before squaring large deltas.
+                        if x.abs() > sx {
+                            let ratio = sx / x.abs();
+                            mean_x *= ratio;
+                            m2x *= ratio * ratio;
+                            cxy *= ratio;
+                            sx = x.abs();
+                        }
+                        if y.abs() > sy {
+                            let ratio = sy / y.abs();
+                            mean_y *= ratio;
+                            m2y *= ratio * ratio;
+                            cxy *= ratio;
+                            sy = y.abs();
+                        }
+                        let nx = if sx == 0.0 { 0.0 } else { x / sx };
+                        let ny = if sy == 0.0 { 0.0 } else { y / sy };
+                        let dx = nx - mean_x;
+                        let dy = ny - mean_y;
                         mean_x += dx / nf;
                         mean_y += dy / nf;
-                        let dx2 = x - mean_x;
-                        let dy2 = y - mean_y;
+                        let dx2 = nx - mean_x;
+                        let dy2 = ny - mean_y;
                         m2x += dx * dx2;
                         m2y += dy * dy2;
                         cxy += dx * dy2;
@@ -925,6 +1007,7 @@ fn validate_chart_svg(svg: &str) -> Result<()> {
 }
 
 pub fn export_svg(svg: &str, path: &Path) -> Result<()> {
+    let destination = crate::engine::recovery::export_stamp(path, [])?;
     if svg.len() > MAX_SVG_BYTES {
         return Err("El gráfico SVG supera el tamaño máximo permitido (10 MiB).".into());
     }
@@ -937,6 +1020,6 @@ pub fn export_svg(svg: &str, path: &Path) -> Result<()> {
         .write_all(trimmed.as_bytes())
         .map_err(err)?;
     tmp.as_file().sync_all().map_err(err)?;
-    tmp.persist(path).map_err(err)?;
+    crate::engine::recovery::publish(tmp, path, destination)?;
     Ok(())
 }

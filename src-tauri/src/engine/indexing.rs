@@ -10,6 +10,7 @@ struct Block {
     bytes: Vec<u8>,
 }
 struct Parsed {
+    possible_groups: bool,
     bytes: Vec<u8>,
     start: u64,
     ends: Vec<u32>,
@@ -49,9 +50,19 @@ impl Document {
         // The extra LF guards against csv-core stripping an in-field U+FEFF.
         // A block ends between complete records. Validate the entire byte slice
         // once, before parsing, instead of rechecking every decoded field.
+        if self.source_kind.is_none() && self.json_kind.is_none() && block.bytes.contains(&0) {
+            return Err("El archivo contiene bytes nulos.".into());
+        }
         if !self.latin && std::str::from_utf8(&block.bytes).is_err() {
             return Err("Hay texto que no es UTF-8. Reabre el archivo con Windows-1252.".into());
         }
+        // A grouped field must contain at least two commas four bytes apart.
+        // Blocks never split a record. With comma delimiters it must also be quoted.
+        let possible_groups = (self.delimiter.raw != b"," || memchr::memchr(b'"', &block.bytes).is_some())
+            && memchr_iter(b',', &block.bytes).any(|i| {
+                block.bytes.get(i + 4) == Some(&b',')
+                    && block.bytes[i + 1..i + 4].iter().all(u8::is_ascii_digit)
+            });
         let (ends, width) = if self.delimiter.simple() {
             let mut row = ByteRecord::new();
             let mut ends = Vec::with_capacity(block.bytes.len() / 100);
@@ -69,6 +80,7 @@ impl Document {
             delimited::index_sequence_block(&block.bytes, &self.delimiter)
         };
         Ok(Parsed {
+            possible_groups,
             bytes: block.bytes,
             start: block.start,
             ends,
@@ -78,6 +90,8 @@ impl Document {
     fn publish_block(&self, rx: &Receiver<Result<Parsed>>) -> Result<Vec<u8>> {
         let block = rx.recv().map_err(err)??;
         let mut ix = self.index.write().unwrap();
+        ix.has_blocks = true;
+        ix.possible_groups |= block.possible_groups;
         ix.width = ix.width.max(block.width);
         let mut previous = ix.bytes;
         let mut total = ix.total;
@@ -108,6 +122,7 @@ impl Document {
         seek_record(reader, previous)?;
         let mut width = 0usize;
         let mut offsets = Vec::new();
+        let mut grouping = Grouping::default();
         let mut new_lengths = Vec::new();
         let mut eof = false;
         let max_len_slots = MAX_LENGTH_BYTES.saturating_sub(self.index.read().unwrap().lengths.len());
@@ -119,6 +134,10 @@ impl Document {
                 eof = true;
                 break;
             }
+            if self.source_kind.is_none() && self.json_kind.is_none() && row.as_slice().contains(&0)
+            {
+                return Err("El archivo contiene bytes nulos.".into());
+            }
             if n.is_multiple_of(STEP) {
                 offsets.push(previous);
             }
@@ -128,6 +147,7 @@ impl Document {
             }
             previous = end;
             n += 1;
+            grouping.observe(&row);
             width = width.max(row.len());
             if !self.latin && std::str::from_utf8(row.as_slice()).is_err() {
                 return Err(
@@ -139,6 +159,7 @@ impl Document {
             }
         }
         let mut ix = self.index.write().unwrap();
+        ix.grouping.merge(grouping);
         ix.total = n;
         ix.width = ix.width.max(width);
         ix.offsets.append(&mut offsets);

@@ -37,7 +37,7 @@ fn parse_num_flex(s: &str) -> Option<f64> {
         Some(parts) => parts,
         None => (unsigned, ""),
     };
-    if whole.is_empty()
+    if (whole.is_empty() && frac.is_empty())
         || !whole
             .bytes()
             .chain(frac.bytes())
@@ -364,6 +364,7 @@ enum BinOp {
 
 #[derive(Clone, Debug)]
 enum Expr {
+    Comparisons(Box<Expr>, Vec<(BinOp, Expr)>),
     Lit(Value),
     Col(usize),
     Unary {
@@ -508,7 +509,8 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_cmp(&mut self, depth: usize) -> Result<Expr> {
-        let mut left = self.parse_concat(depth)?;
+        let left = self.parse_concat(depth)?;
+        let mut comparisons = Vec::new();
         loop {
             let op = match self.peek() {
                 Some(Token::Eq) => BinOp::Eq,
@@ -521,14 +523,9 @@ impl<'a> Parser<'a> {
             };
             self.add_node()?;
             self.next();
-            let right = self.parse_concat(depth)?;
-            left = Expr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
+            comparisons.push((op, self.parse_concat(depth)?));
         }
-        Ok(left)
+        Ok(if comparisons.is_empty() { left } else { Expr::Comparisons(Box::new(left), comparisons) })
     }
 
     fn parse_concat(&mut self, depth: usize) -> Result<Expr> {
@@ -707,7 +704,7 @@ fn compile_formula(expr: &str, names: &[String]) -> Result<Expr> {
 
 // ---------- Date helpers ----------
 
-fn days_to_ymd(days: i128) -> (i64, u32, u32) {
+pub(super) fn days_to_ymd(days: i128) -> (i64, u32, u32) {
     // Howard Hinnant's civil_from_days algorithm (inverse of days_from_civil).
     let z = days as i64 + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -817,6 +814,29 @@ fn eval_expr(expr: &Expr, ctx: &mut EvalCtx) -> Result<Value> {
     match expr {
         Expr::Lit(v) => Ok(v.clone()),
         Expr::Col(idx) => Ok(Value::from_cell(text(ctx.row, *idx))),
+        Expr::Comparisons(first, steps) => {
+            // Each middle operand is evaluated once, with short-circuiting.
+            let mut left = eval_expr(first, ctx)?;
+            for (op, expr) in steps {
+                let right = eval_expr(expr, ctx)?;
+                if !matches!(op, BinOp::Eq | BinOp::Neq) && (left.is_blank() || right.is_blank()) {
+                    return Ok(Value::Bool(false));
+                }
+                let ord = cmp_values(&left, &right);
+                let matched = match op {
+                    BinOp::Eq => ord.is_eq(),
+                    BinOp::Neq => ord.is_ne(),
+                    BinOp::Lt => ord.is_lt(),
+                    BinOp::Lte => ord.is_le(),
+                    BinOp::Gt => ord.is_gt(),
+                    BinOp::Gte => ord.is_ge(),
+                    _ => unreachable!(),
+                };
+                if !matched { return Ok(Value::Bool(false)); }
+                left = right;
+            }
+            Ok(Value::Bool(true))
+        }
         Expr::Unary { op, expr } => {
             let v = eval_expr(expr, ctx)?;
             match op {
@@ -848,21 +868,7 @@ fn eval_expr(expr: &Expr, ctx: &mut EvalCtx) -> Result<Value> {
                 let r = eval_expr(right, ctx)?;
                 Ok(Value::Text(format!("{}{}", l.as_text(), r.as_text())))
             }
-            BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Lte | BinOp::Gt | BinOp::Gte => {
-                let l = eval_expr(left, ctx)?;
-                let r = eval_expr(right, ctx)?;
-                let ord = cmp_values(&l, &r);
-                let res = match op {
-                    BinOp::Eq => ord.is_eq(),
-                    BinOp::Neq => ord.is_ne(),
-                    BinOp::Lt => ord.is_lt(),
-                    BinOp::Lte => ord.is_le(),
-                    BinOp::Gt => ord.is_gt(),
-                    BinOp::Gte => ord.is_ge(),
-                    _ => unreachable!(),
-                };
-                Ok(Value::Bool(res))
-            }
+            BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Lte | BinOp::Gt | BinOp::Gte => unreachable!("comparison chain"),
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
                 let a = eval_expr(left, ctx)?.as_number()?;
                 let b = eval_expr(right, ctx)?.as_number()?;
@@ -969,7 +975,10 @@ fn eval_call(
             require_args(name, args, 1, 2)?;
             let x = eval_expr(&args[0], ctx)?.as_number()?;
             let d = if args.len() == 2 {
-                eval_expr(&args[1], ctx)?.as_number()?.round().clamp(0.0, 10.0) as i32
+                eval_expr(&args[1], ctx)?
+                    .as_number()?
+                    .round()
+                    .clamp(-10.0, 10.0) as i32
             } else {
                 0
             };
@@ -1012,12 +1021,16 @@ fn eval_call(
         }
         "MIN" | "MAX" => {
             require_args(name, args, 1, 64)?;
-            let mut acc = eval_expr(&args[0], ctx)?.as_number()?;
-            for arg in &args[1..] {
-                let v = eval_expr(arg, ctx)?.as_number()?;
-                acc = if name == "MIN" { acc.min(v) } else { acc.max(v) };
+            let mut acc: Option<f64> = None;
+            for arg in args {
+                let value = eval_expr(arg, ctx)?;
+                if value.is_blank() {
+                    continue;
+                }
+                let v = value.as_number()?;
+                acc = Some(acc.map_or(v, |n| if name == "MIN" { n.min(v) } else { n.max(v) }));
             }
-            Ok(Value::Number(acc))
+            Ok(acc.map_or(Value::Empty, Value::Number))
         }
         "NUM" => {
             require_args(name, args, 1, 1)?;
@@ -1073,7 +1086,11 @@ fn eval_call(
         "MID" => {
             require_args(name, args, 3, 3)?;
             let s = eval_expr(&args[0], ctx)?.as_text();
-            let start = eval_expr(&args[1], ctx)?.as_number()?.max(1.0) as usize - 1;
+            let start = eval_expr(&args[1], ctx)?.as_number()?;
+            if start < 1.0 || start.fract() != 0.0 {
+                return Ok(Value::Empty);
+            }
+            let start = start as usize - 1;
             let len = eval_expr(&args[2], ctx)?.as_number()?.max(0.0) as usize;
             Ok(Value::Text(s.chars().skip(start).take(len).collect()))
         }
@@ -1082,6 +1099,9 @@ fn eval_call(
             let s = eval_expr(&args[0], ctx)?.as_text();
             let old = eval_expr(&args[1], ctx)?.as_text();
             let new = eval_expr(&args[2], ctx)?.as_text();
+            if old.is_empty() {
+                return Ok(Value::Text(s));
+            }
             Ok(Value::Text(s.replace(&old, &new)))
         }
         "CONTAINS" => {
@@ -1106,7 +1126,11 @@ fn eval_call(
             require_args(name, args, 3, 3)?;
             let s = eval_expr(&args[0], ctx)?.as_text();
             let sep = eval_expr(&args[1], ctx)?.as_text();
-            let idx = eval_expr(&args[2], ctx)?.as_number()?.max(1.0) as usize - 1;
+            let idx = eval_expr(&args[2], ctx)?.as_number()?;
+            if idx < 1.0 || idx.fract() != 0.0 {
+                return Ok(Value::Empty);
+            }
+            let idx = idx as usize - 1;
             Ok(Value::Text(
                 s.split(&sep).nth(idx).unwrap_or("").to_owned(),
             ))
@@ -2049,7 +2073,7 @@ impl Document {
                         );
                     }
                     processed += 1;
-                    if current.is_empty() {
+                    if current.trim().is_empty() {
                         if !last.is_empty() {
                             cells_changed += 1;
                             if preview_rows.len() < FORMULA_PREVIEW_ROWS {
@@ -2099,12 +2123,12 @@ impl Document {
                 self.read_logical(&mut reader, &mut next, id, &mut row, &layout, &edits)?;
                 let current = text(&row, column);
                 let replacement = if mode == "constant" {
-                    if current.is_empty() && !value.is_empty() {
+                    if current.trim().is_empty() && !value.is_empty() {
                         Some(value.to_owned())
                     } else {
                         None
                     }
-                } else if current.is_empty() {
+                } else if current.trim().is_empty() {
                     if !last.is_empty() {
                         Some(last.clone())
                     } else {

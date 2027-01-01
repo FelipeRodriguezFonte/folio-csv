@@ -61,7 +61,7 @@ Folio abre archivos `.json` (arrays de objetos, contenedores de API como `{"tota
 - En **Abrir con vista previa**, elige una **Profundidad del JSON** de 1 a 8 niveles. Con los 3 niveles predeterminados, `envio.direccion.detalle` ocupa una sola celda. Con 4, puedes filtrar por `envio.direccion.detalle.planta` y `envio.direccion.detalle.puerta` por separado. Con 1, solo se muestran las claves del primer nivel. Las listas y los objetos más profundos se conservan como texto JSON compacto.
 - Si un registro de JSON Lines es incorrecto, Folio indica la línea y la columna del error en el archivo, contando también las líneas en blanco.
 - La lectura en streaming descubre todas las columnas presentes en el archivo (incluidas claves tardías) y reutiliza el mismo motor paralelo de filtros, ordenación, edición y estadísticas.
-- Al exportar a JSON o JSON Lines, las celdas vacías se convierten en null. Se reconocen números JSON válidos, booleanos, objetos y arrays. Los códigos con ceros iniciales se mantienen como texto. Las cabeceras repetidas reciben sufijos únicos. Si al aplanar coinciden una ruta anidada y una clave literal con puntos, se usa una barra inversa para distinguir el punto literal.
+- Al exportar a JSON o JSON Lines, las celdas vacías se convierten en null. Se conservan como texto los valores CSV que parecen booleanos, objetos o listas, la notación científica y los decimales que perderían precisión. Al reexportar una fuente JSON se interpretan los booleanos, objetos y listas. Los códigos con ceros iniciales se mantienen como texto. Las cabeceras repetidas reciben sufijos únicos. Si al aplanar coinciden una ruta anidada y una clave literal con puntos, se usa una barra inversa para distinguir el punto literal.
 
 ## Límites de selección y análisis
 
@@ -154,6 +154,14 @@ Desde el menú **Analizar** puedes combinar y dividir archivos abiertos sin sali
 - **Combinar (JOIN)…**: admite `INNER`, `LEFT`, `RIGHT`, `FULL` y `Anti-JOIN` (solo filas de A sin coincidencia) por una o varias columnas clave con framing por longitud para evitar colisiones. Incluye recorte de espacios, distinción de mayúsculas, selección de columnas de B, sufijo único en colisiones y exportación atómica en CSV o TSV (con BOM opcional). Usa índice hash en memoria cuando B tiene hasta 100.000 filas en `INNER`/`LEFT`/`Anti-JOIN`, y ordenación externa en disco para `RIGHT`/`FULL` o tablas mayores (límite de seguridad de 50.000 filas repetidas por clave en B).
 - **Unir archivos…**: apila verticalmente dos o más archivos abiertos en el orden elegido. Modos **Unión** (todas las columnas), **Intersección** (solo columnas comunes, listando explícitamente las columnas omitidas) y **Por posición**. Permite añadir una columna de archivo origen (desambiguada si colisiona), deduplicar filas exactas (hasta 500.000 claves únicas) y respetar solo las filas visibles.
 - **Dividir archivo…**: divide un archivo (completo o vista filtrada) **por número de filas**, **en N partes iguales** (hasta 1.000 archivos) o **por valor de columna** (hasta 500 valores distintos, con pool acotado de 64 descriptores). Sanitiza nombres en una sola pasada (traversal, caracteres reservados, nombres reservados de Windows, longitud máxima de 64 caracteres y desambiguación insensible a mayúsculas para macOS/Windows), rechaza enlaces simbólicos y valida todos los destinos antes de mover ningún archivo desde la carpeta temporal de staging.
+
+## Integridad de los datos en 2.0.26
+
+- Una conversión a JSON, JSONL, TSV o Excel y una exportación parcial conservan la recuperación de las ediciones del original. Solo la copia CSV completa sin filtros ni selección de columnas la da por guardada.
+- La vista previa de tabla dinámica agrupa el resto en «Otros» cuando dispone de todos los grupos. La exportación incluye todos los grupos individuales y se detiene si supera los límites de 100.000 grupos de filas, 2.000 de columnas o 10 millones de celdas de la matriz.
+- La evidencia de separador de millares por coma pertenece a la columna de origen y se comparte de forma coherente entre estadísticas, ordenación y exportación XLSX, con independencia de los filtros activos. Una coma aislada sigue siendo decimal.
+- Las claves vacías de una unión no emparejan filas. SQL distingue identificadores con ceros iniciales de números y extrae las fechas con zona en UTC. Las recetas distinguen mayúsculas al eliminar duplicados, también las recetas v1 sin el campo `caseSensitive` (ahora se interpreta como `true`). Desmarca la casilla para recuperar la comparación anterior.
+- Si el separador doble podría representar columnas vacías, la vista previa también propone el separador sencillo. Selecciona manualmente el formato que corresponde a tus datos.
 
 ## Auditoría y calidad de datos
 

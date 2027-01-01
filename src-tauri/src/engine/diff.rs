@@ -563,23 +563,37 @@ impl Comparison {
                 .push_back(row);
         }
         let mut row = ByteRecord::new();
+        // B-only keys never need a row queue. After the sample fills, keep
+        // only a bounded set for duplicate detection, independent of A.
+        let mut extra = std::collections::HashSet::<String>::new();
+        let mut extra_bytes = 0usize;
         for i in 0..b.total {
             if i.is_multiple_of(2048) {
                 job.progress(a.total + i)?;
             }
             b.read(i, self.sensitive, &mut row)?;
             let key = text(&row, 0);
-            let entry = if self.summary.samples.len() < DIFF_SAMPLE_CAP {
-                Some(pending.entry(key.into()).or_default())
+            let (count, queue) = if let Some(entry) = pending.get_mut(key) {
+                entry
+            } else if self.summary.samples.len() < DIFF_SAMPLE_CAP {
+                pending.entry(key.into()).or_default()
             } else {
-                pending.get_mut(key)
+                if !self.summary.repeated_key {
+                    if extra.contains(key) {
+                        self.summary.repeated_key = true;
+                    } else if extra.len() < 8192 && extra_bytes + key.len() <= 1024 * 1024 {
+                        extra.insert(key.into());
+                        extra_bytes += key.len();
+                    } else {
+                        self.summary.key_capped = true;
+                    }
+                }
+                self.summary.added += 1;
+                self.summary.samples_capped = true;
+                continue;
             };
-            let (before, ordinal) = if let Some((count, queue)) = entry {
-                *count += 1;
-                (queue.pop_front(), *count)
-            } else {
-                (None, 1)
-            };
+            *count += 1;
+            let (before, ordinal) = (queue.pop_front(), *count);
             self.compare(before.as_ref(), Some(&row), ordinal)?;
         }
         let mut remaining: Vec<_> = pending
@@ -707,6 +721,8 @@ impl Document {
         rules: DiffRules,
     ) -> Result<DiffArchive> {
         let cmp = self.compare_files(other, req, rules, true)?;
-        cmp.archive.unwrap().finish(cmp.summary)
+        cmp.archive
+            .unwrap()
+            .finish(cmp.summary, other.path().map(Path::to_path_buf))
     }
 }

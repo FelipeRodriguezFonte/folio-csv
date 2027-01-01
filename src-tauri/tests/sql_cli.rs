@@ -672,7 +672,8 @@ fn integrity_sql_hash_join_matches_nested_loop_for_mixed_keys() {
         query("SELECT b.id FROM a JOIN b ON a.id + 0 = b.id AND a.k = b.k")
             .unwrap()
             .rows,
-        [vec!["01"], vec!["+1"], vec!["1e0"], vec!["0"], vec![".5"]]
+        // The leading-zero identifier "01" is distinct from numeric 1.
+        [vec!["+1"], vec!["1e0"], vec!["0"], vec![".5"]]
     );
 }
 
@@ -1186,4 +1187,61 @@ fn cli_diff_autodetects_multiline_and_supports_explicit_separators() {
         .unwrap();
     assert!(!overwrite.status.success());
     assert_eq!(fs::read_to_string(&n0).unwrap(), s0);
+}
+
+#[test]
+fn sql_ids_utc_and_cli_extension_guard() {
+    let dir = tempdir().unwrap();
+    let (path,doc)=write_and_open(dir.path(),"ids.csv","id,code,d\n9007199254740992,001,2024-03-01T00:30:00+02:00\n9007199254740993,1,2024-03-02\n");
+    let src = [SqlSource {
+        id: 1,
+        name: "ids.csv".into(),
+        doc,
+    }];
+    assert_eq!(
+        execute_sql(&src, "SELECT code FROM ids WHERE id = 9007199254740993")
+            .unwrap()
+            .rows,
+        [vec!["1"]]
+    );
+    assert_eq!(
+        execute_sql(&src, "SELECT id FROM ids WHERE code = 1")
+            .unwrap()
+            .rows,
+        [vec!["9007199254740993"]]
+    );
+    assert_eq!(
+        execute_sql(
+            &src,
+            "SELECT MONTH(d), DAY(d) FROM ids WHERE d < '2024-03-01T00:00:00Z'"
+        )
+        .unwrap()
+        .rows,
+        [vec!["2", "29"]]
+    );
+    let out = dir.path().join("invalid.txt");
+    assert!(!Command::new(env!("CARGO_BIN_EXE_folio-cli"))
+        .arg("diff")
+        .arg(&path)
+        .arg(&path)
+        .arg("-o")
+        .arg(&out)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(!out.exists());
+}
+
+#[test]
+fn signed_integer_decimal_order_and_distinct_text() {
+    let dir = tempdir().unwrap();
+    let (_, doc) = write_and_open(dir.path(), "nums.csv",
+        "id,v,d\n-9007199254740992,1,3.141592653589793238\n-9007199254740993,1.0,1000\n3, 1 ,2\n");
+    let src = [SqlSource { id: 1, name: "nums.csv".into(), doc }];
+    let query = |sql| execute_sql(&src, sql).unwrap().rows;
+    assert_eq!(query("SELECT id FROM nums WHERE id = -9007199254740993"), [vec!["-9007199254740993"]]);
+    assert_eq!(query("SELECT d FROM nums WHERE d > 999"), [vec!["1000"]]);
+    assert_eq!(query("SELECT DISTINCT v FROM nums").len(), 3);
+    assert_eq!(query("SELECT COUNT(DISTINCT v) FROM nums"), [vec!["3"]]);
 }

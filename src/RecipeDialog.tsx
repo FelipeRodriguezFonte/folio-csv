@@ -42,7 +42,7 @@ function makeDefaultStep(kind: StepKind, firstCol: string, secondCol: string): R
     case 'replace':
       return { kind, column: null, find: '', replace: '', caseSensitive: false, regex: false }
     case 'deduplicate':
-      return { kind, columns: firstCol ? [firstCol] : [] }
+      return { kind, columns: firstCol ? [firstCol] : [], caseSensitive: true }
     case 'formula':
       return { kind, expression: '', targetColumn: null, newColumnName: 'Resultado' }
     case 'split_column':
@@ -507,9 +507,7 @@ export function RecipeDialog({
                         <select
                           aria-label={'Operación paso ' + (idx + 1)}
                           value={step.op}
-                          onChange={(e) =>
-                            updateStep(idx, { ...step, op: e.target.value as TransformOp })
-                          }
+                          onChange={(e) => updateStep(idx, { ...step, op: e.target.value as TransformOp })}
                         >
                           <option value="trim">Recortar espacios</option>
                           <option value="collapse_spaces">Normalizar espacios</option>
@@ -527,9 +525,7 @@ export function RecipeDialog({
                           list={colListId}
                           placeholder="Columna (vacío = todas)"
                           value={step.column ?? ''}
-                          onChange={(e) =>
-                            updateStep(idx, { ...step, column: e.target.value || null })
-                          }
+                          onChange={(e) => updateStep(idx, { ...step, column: e.target.value || null })}
                         />
                         <input
                           placeholder="Buscar"
@@ -552,11 +548,21 @@ export function RecipeDialog({
                       </>
                     )}
                     {step.kind === 'deduplicate' && (
-                      <ColumnList
-                        placeholder="Columnas clave separadas por coma"
-                        columns={step.columns}
-                        onChange={(columns) => updateStep(idx, { ...step, columns })}
-                      />
+                      <>
+                        <label>
+                          <input
+                            type="checkbox"
+                            checked={step.caseSensitive !== false}
+                            onChange={(e) => updateStep(idx, { ...step, caseSensitive: e.target.checked })}
+                          />
+                          Distinguir mayúsculas
+                        </label>
+                        <ColumnList
+                          placeholder="Columnas clave separadas por coma"
+                          columns={step.columns}
+                          onChange={(columns) => updateStep(idx, { ...step, columns })}
+                        />
+                      </>
                     )}
                     {step.kind === 'formula' && (
                       <>
@@ -564,9 +570,7 @@ export function RecipeDialog({
                           aria-label={'Expresión paso ' + (idx + 1)}
                           placeholder="Ej.: [Precio] * 2"
                           value={step.expression}
-                          onChange={(e) =>
-                            updateStep(idx, { ...step, expression: e.target.value })
-                          }
+                          onChange={(e) => updateStep(idx, { ...step, expression: e.target.value })}
                         />
                         <input
                           aria-label={'Nueva columna paso ' + (idx + 1)}
@@ -742,12 +746,7 @@ export function RecipeDialog({
         ) : (
           <>
             <div className="profiletools">
-              <button
-                type="button"
-                className="btn"
-                disabled={!!busy}
-                onClick={() => void pickBatchFiles()}
-              >
+              <button type="button" className="btn" disabled={!!busy} onClick={() => void pickBatchFiles()}>
                 Seleccionar archivos…
               </button>
               {openFilePaths.length > 0 && (

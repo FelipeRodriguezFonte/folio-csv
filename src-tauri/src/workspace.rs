@@ -314,7 +314,9 @@ impl Workspace {
         self.validate_destination(path)?;
         let doc = self.get(id)?;
         let status = doc.status();
-        let complete = options.columns.is_none() && (!options.filtered || status.count == status.total);
+        let complete = matches!(options.format.as_deref(), None | Some("csv"))
+            && options.columns.is_none()
+            && !options.filtered;
         let count = doc.save_with(path, options)?;
         if complete {
             let files = self.snapshots.lock().unwrap();
@@ -431,6 +433,7 @@ impl Workspace {
         })
     }
     pub fn export_groups(&self, rows: Vec<Vec<String>>, path: &Path) -> Result<()> {
+        let destination = crate::engine::recovery::export_stamp(path, [])?;
         self.validate_destination(path)?;
         let mut tmp = tempfile::NamedTempFile::new_in(crate::engine::output_parent(path)?)
             .map_err(|e| e.to_string())?;
@@ -442,7 +445,7 @@ impl Workspace {
             writer.flush().map_err(|e| e.to_string())?;
         }
         tmp.as_file().sync_all().map_err(|e| e.to_string())?;
-        tmp.persist(path).map_err(|e| e.to_string())?;
+        crate::engine::recovery::publish(tmp, path, destination)?;
         Ok(())
     }
     pub fn export_pivot(
@@ -559,16 +562,17 @@ impl Workspace {
                 if let Some(token) = token {
                     let file = self.snapshot_path(&token)?;
                     if restore {
-                        doc.restore_checkpoint(&file).map_err(|e| format!(
-                            "{e} Copia conservada en {}", file.display()
-                        ))?;
+                        doc.wait_for_recovery()?;
                     }
                     let mut files = self.snapshots.lock().unwrap();
                     self.get(id)?;
                     if files.iter().any(|(other, path)| *other != id && path == &file) {
                         return Err("La copia ya está en uso.".into());
                     }
-                    if !restore && doc.status().changes > 0 {
+                    if restore {
+                        doc.restore_checkpoint(&file)
+                            .map_err(|e| format!("{e} Copia conservada en {}", file.display()))?;
+                    } else if doc.status().changes > 0 {
                         doc.checkpoint(&file)?;
                     }
                     files.insert(id, file);
@@ -590,7 +594,10 @@ impl Workspace {
                     let open: Vec<_> = self.docs.lock().unwrap().iter()
                         .map(|(&id, d)| (id, d.clone())).collect();
                     open.into_iter().find(|(_, d)| {
-                        d.path().and_then(|p| p.canonicalize().ok()).as_ref() == Some(target)
+                        d.path().is_some_and(|p| {
+                            same_file::is_same_file(p, target).unwrap_or(false)
+                                || p.canonicalize().ok().as_ref() == Some(target)
+                        })
                     })
                 };
                 if replace.is_none() {
@@ -638,7 +645,11 @@ impl Workspace {
                 Value::Null
             }
             Action::Close { id } => {
-                self.forget(id)?;
+                let mut files = self.snapshots.lock().unwrap();
+                if let Some(path) = files.get(&id) {
+                    crate::engine::recovery::remove(path)?;
+                    files.remove(&id);
+                }
                 if let Some(d) = self.docs.lock().unwrap().remove(&id) {
                     d.close();
                 }

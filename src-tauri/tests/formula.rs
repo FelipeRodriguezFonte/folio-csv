@@ -429,3 +429,34 @@ fn accuracy_formula_numbers_flags_and_text_ids() {
         assert_eq!(res["preview"][0]["value"], expected, "{expr}");
     }
 }
+
+#[test]
+fn empty_numeric_comparison_and_argument_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::default();
+    let id = open_doc(&ws, dir.path(), "f.csv", "id,bal\n1,\n2,-5\n");
+    let run = |expression: &str| {
+        ws.dispatch(Action::Formula {
+            id,
+            options: FormulaRequest {
+                expression: expression.into(),
+                new_column_name: Some("Result".into()),
+                dry_run: true,
+                ..Default::default()
+            },
+        })
+    };
+    for (expr, want) in [
+        (r#"IF([bal]<0,"Debt","OK")"#, "OK"),
+        (r#"MIN("",50)"#, "50"),
+        ("ROUND(123,-1)", "120"),
+        ("1 < 2 < 3", "true"),
+        ("3 < 2 < 1", "false"),
+        (r#"MID("a",0,1)"#, ""),
+        (r#"SPLIT_PART("a,b",",",0)"#, ""),
+        (r#"ISNUMBER(".5")"#, "true"),
+        (r#"REPLACE("abc","","x")"#, "abc"),
+    ] {
+        assert_eq!(run(expr).unwrap()["preview"][0]["value"], want, "{expr}");
+    }
+}

@@ -399,7 +399,7 @@ export type RecipeStep =
       caseSensitive: boolean
       regex: boolean
     }
-  | { kind: 'deduplicate'; columns: string[] }
+  | { kind: 'deduplicate'; columns: string[]; caseSensitive?: boolean }
   | {
       kind: 'formula'
       expression: string
@@ -495,7 +495,7 @@ export type PivotRequest = {
   topCols: number
   sortBy: PivotSort
 }
-export type PivotRow = { label: string; cells: (number | null)[]; total: number | null }
+export type PivotRow = { label: string; sourceLabel?: string; cells: (number | null)[]; total: number | null }
 export type PivotResult = {
   rowHeader: string
   colHeader: string | null
@@ -560,26 +560,20 @@ export type SqlResult = {
 }
 
 function parseExportNumber(raw: string): number | null {
-  const s = raw.trim()
-  if (!s || s.startsWith('+')) return null
-  const unsigned = s.startsWith('-') ? s.slice(1) : s
-  if (
-    unsigned.length > 1 &&
-    unsigned.startsWith('0') &&
-    !unsigned.startsWith('0.') &&
-    !unsigned.startsWith('0,')
-  ) {
-    return null
-  }
-  const n = parseCellNumber(s)
-  if (n === null || (Number.isInteger(n) && !Number.isSafeInteger(n))) return null
+  if (!/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(raw) || raw === '-0') return null
+  const n = Number(raw)
+  if (!Number.isFinite(n) || (Number.isInteger(n) && !Number.isSafeInteger(n))) return null
+  const canonical = raw.replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '')
+  // JS switches to exponent notation below 1e-6. Compare the same digits as Rust.
+  const rendered = String(n).replace(/^(-?)(\d)\.?(\d*)e-(\d+)$/, (_, sign, first, rest, places) =>
+    sign + '0.' + '0'.repeat(Number(places) - 1) + first + rest,
+  )
+  if (rendered !== canonical && !(canonical === '-0' && n === 0)) return null
   return n
 }
 
 function toTypedJsonValue(raw: string): unknown {
   if (raw === '') return null
-  if (raw === 'true') return true
-  if (raw === 'false') return false
   const num = parseExportNumber(raw)
   if (num !== null) return num
   return raw
@@ -668,7 +662,9 @@ function escapeSqlIdent(raw: string): string {
 
 function toSqlLiteral(raw: string): string {
   if (raw === '') return 'NULL'
-  const num = parseExportNumber(raw)
+  // SQL INSERT accepts unambiguous local decimals as numeric literals.
+  const decimal = /^-?\d+,\d+$/.test(raw) && !/^-?[1-9]\d*,\d{3}$/.test(raw) ? raw.replace(',', '.') : raw
+  const num = parseExportNumber(decimal)
   if (num !== null) return String(num)
   // Single-pass quote doubling for SQL string literals.
   return "'" + raw.replaceAll("'", "''") + "'"

@@ -26,27 +26,61 @@ pub struct DiffRules {
 
 impl Normalization {
     fn normalized<'a>(&self, raw: &'a str, sensitive: bool) -> Cow<'a, str> {
+        // Preserve the separator between the date and time before stripping spaces.
+        if self.formats && self.ignore_spaces {
+            if let Some(date) = filter::parse_date(raw.trim()) {
+                return Cow::Owned(format!("D{date}"));
+            }
+        }
         let mut s = Cow::Borrowed(raw);
         if self.ignore_spaces && raw.chars().any(char::is_whitespace) {
             s = Cow::Owned(raw.chars().filter(|c| !c.is_whitespace()).collect());
         }
         if !sensitive && !s.is_ascii() {
-            s = Cow::Owned(s.to_lowercase());
+            s = Cow::Owned(s.to_lowercase().replace('ß', "ss").replace('ς', "σ"));
         } else if !sensitive && s.bytes().any(|b| b.is_ascii_uppercase()) {
             s = Cow::Owned(s.to_ascii_lowercase());
         }
-        if self.ignore_accents && !s.is_ascii() {
+        if !s.is_ascii() {
             let category = CodePointMapData::<GeneralCategory>::new();
             let nfd = DecomposingNormalizerBorrowed::new_nfd();
             s = Cow::Owned(
                 nfd.normalize_iter(s.chars())
-                    .filter(|&c| category.get(c) != GeneralCategory::NonspacingMark)
+                    .filter(|&c| {
+                        !self.ignore_accents || category.get(c) != GeneralCategory::NonspacingMark
+                    })
                     .collect(),
             );
         }
         if self.formats {
             if let Some(date) = filter::parse_date(&s) {
                 return Cow::Owned(format!("D{date}"));
+            }
+            if let Some((mantissa, power)) = s.split_once(['e', 'E']) {
+                if let (Some(m), Ok(exp)) =
+                    (filter::canonical_decimal(mantissa), power.parse::<i32>())
+                {
+                    if exp.unsigned_abs() <= 308 {
+                        let unsigned = m.trim_start_matches('-');
+                        let pos = unsigned.find('.').unwrap_or(unsigned.len()) as i32 + exp;
+                        let mut digits = unsigned.replace('.', "");
+                        if pos <= 0 {
+                            digits = format!("0.{}{digits}", "0".repeat((-pos) as usize));
+                        } else if pos as usize >= digits.len() {
+                            digits.push_str(&"0".repeat(pos as usize - digits.len()));
+                        } else {
+                            digits.insert(pos as usize, '.');
+                        }
+                        let digits = digits.trim_start_matches('0');
+                        let digits = if digits.is_empty() { "0" } else { digits };
+                        if let Some(num) = filter::canonical_decimal(&format!(
+                            "{}{digits}",
+                            if m.starts_with('-') { "-" } else { "" }
+                        )) {
+                            return Cow::Owned(format!("N{num}"));
+                        }
+                    }
+                }
             }
             if let Some(num) = filter::canonical_decimal(&s) {
                 return Cow::Owned(format!("N{num}"));
@@ -76,13 +110,23 @@ impl Normalization {
     }
 }
 
+fn decimal_units(s: &str, exponent: i32) -> Option<(num_bigint::BigInt, i32)> {
+    let places = s.split_once('.').map_or(0, |p| p.1.len());
+    Some((s.replace('.', "").parse().ok()?, exponent - places as i32))
+}
+
 impl DiffRules {
     pub(super) fn equal(&self, before: &str, after: &str, sensitive: bool, is_key: bool) -> bool {
         if before == after || (!sensitive && before.eq_ignore_ascii_case(after)) {
             return true;
         }
         let norm = &self.normalization;
-        if (norm.ignore_accents || norm.ignore_spaces || norm.formats || !sensitive)
+        if (!before.is_ascii()
+            || !after.is_ascii()
+            || norm.ignore_accents
+            || norm.ignore_spaces
+            || norm.formats
+            || !sensitive)
             && norm.normalized(before, sensitive) == norm.normalized(after, sensitive)
         {
             return true;
@@ -90,30 +134,45 @@ impl DiffRules {
         if is_key || (self.absolute == 0.0 && self.percent == 0.0) {
             return false;
         }
+        // Compare decimal quantities in integer units. Never scale the error
+        // allowance by the magnitude of the operands (large adjacent IDs).
         let parse = |v: &str| {
             let cleaned = if norm.ignore_spaces {
                 v.chars().filter(|c| !c.is_whitespace()).collect::<String>()
             } else {
                 v.trim().to_owned()
             };
-            let canonical = filter::canonical_decimal(&cleaned)?;
-            // Keep long integer IDs exact. Longer fractional values are safe
-            // only if conversion to f64 and back preserves the decimal.
-            let n = filter::decimal(&canonical)?;
-            let digits = canonical.trim_start_matches('-');
-            if digits.len() > 15 && (!digits.contains('.') || n.to_string() != canonical) {
+            let (mantissa, exponent) = match cleaned.split_once(['e', 'E']) {
+                Some((m, e)) => (m, e.parse::<i32>().ok()?),
+                None => (cleaned.as_str(), 0),
+            };
+            // Bound work for malformed or unusually large fields.
+            if exponent.unsigned_abs() > 1024 || mantissa.len() > 4096 {
                 return None;
             }
-            Some(n)
+            let s = filter::canonical_decimal(mantissa)?;
+            if s.trim_start_matches('-').len() > 15 && !cleaned.contains(['.', ',', 'e', 'E']) {
+                return None;
+            }
+            decimal_units(&s, exponent)
         };
-        let (Some(a), Some(b)) = (parse(before), parse(after)) else {
+        let (Some((a, ea)), Some((b, eb))) = (parse(before), parse(after)) else {
             return false;
         };
-        let tolerance = self.absolute.max(a.abs() * (self.percent / 100.0));
-        let delta = (a - b).abs();
-        delta <= tolerance
-            || (tolerance > 0.0
-                && (delta - tolerance).abs() <= 2.0 * f64::EPSILON * a.abs().max(b.abs()))
+        let (absolute, ex) = decimal_units(&self.absolute.to_string(), 0).unwrap();
+        let base = ea.min(eb).min(ex);
+        let scale = |n: num_bigint::BigInt, e: i32| n * num_bigint::BigInt::from(10).pow((e - base) as u32);
+        let a = scale(a, ea);
+        let delta = &a - scale(b, eb);
+        if delta.magnitude() <= scale(absolute, ex).magnitude() {
+            return true;
+        }
+        if self.percent == 0.0 {
+            return false;
+        }
+        let (percent, power) = decimal_units(&self.percent.to_string(), 0).unwrap();
+        delta.magnitude() * num_bigint::BigUint::from(10u8).pow((2 - power) as u32)
+            <= a.magnitude() * percent.magnitude()
     }
 
     pub(super) fn configure(

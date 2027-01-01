@@ -144,10 +144,14 @@ pub(super) fn apply_transform(value: &str, op: &str) -> Result<String> {
         "upper" => value.to_uppercase(),
         "lower" => value.to_lowercase(),
         "title" => {
+            let category =
+                icu_properties::CodePointMapData::<icu_properties::props::GeneralCategory>::new();
             let mut out = String::with_capacity(value.len());
             let mut start_word = true;
             for c in value.chars() {
-                if !c.is_alphanumeric() {
+                if category.get(c) == icu_properties::props::GeneralCategory::NonspacingMark {
+                    out.push(c);
+                } else if !c.is_alphanumeric() {
                     out.push(c);
                     start_word = true;
                 } else if start_word {
@@ -165,7 +169,11 @@ pub(super) fn apply_transform(value: &str, op: &str) -> Result<String> {
         }
         "comma_to_dot" => {
             let t = value.trim();
-            if t.contains(',') && !t.contains('.') && filter::decimal(t).is_some() {
+            if t.contains(',')
+                && !t.contains('.')
+                && !t.contains(['e', 'E'])
+                && filter::decimal(t).is_some()
+            {
                 t.replace(',', ".")
             } else {
                 value.to_owned()
@@ -173,7 +181,11 @@ pub(super) fn apply_transform(value: &str, op: &str) -> Result<String> {
         }
         "dot_to_comma" => {
             let t = value.trim();
-            if t.contains('.') && !t.contains(',') && filter::decimal(t).is_some() {
+            if t.contains('.')
+                && !t.contains(',')
+                && !t.contains(['e', 'E'])
+                && filter::decimal(t).is_some()
+            {
                 t.replace('.', ",")
             } else {
                 value.to_owned()
@@ -427,7 +439,7 @@ impl Document {
                 duplicate_rows,
                 redundant_rows,
                 duplicate_groups,
-                capped,
+                capped: capped || redundant_rows > REMOVE_CAP as u64,
                 status: None,
             }),
             "filter" => {

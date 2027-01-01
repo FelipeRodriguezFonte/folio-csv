@@ -2,7 +2,7 @@
 use super::*;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(super) struct Stamp {
+pub(crate) struct Stamp {
     len: u64,
     modified: Option<SystemTime>,
     created: Option<SystemTime>,
@@ -24,6 +24,21 @@ impl Stamp {
     }
 }
 
+pub(crate) fn export_stamp<'a>(
+    path: &Path,
+    sources: impl IntoIterator<Item = &'a Path>,
+) -> Result<Option<Stamp>> {
+    let stamp = destination_stamp(path)?;
+    if stamp.is_some() {
+        for src in sources {
+            if same_file::is_same_file(path, src).map_err(err)? {
+                return Err("El destino coincide con el original.".into());
+            }
+        }
+    }
+    Ok(stamp)
+}
+
 pub(super) fn destination_stamp(path: &Path) -> Result<Option<Stamp>> {
     match path.symlink_metadata() {
         Ok(meta) if meta.is_file() => Ok(Some(Stamp::new(&meta))),
@@ -33,7 +48,7 @@ pub(super) fn destination_stamp(path: &Path) -> Result<Option<Stamp>> {
     }
 }
 
-pub(super) fn publish(
+pub(crate) fn publish(
     tmp: tempfile::NamedTempFile,
     path: &Path,
     before: Option<Stamp>,
@@ -85,7 +100,9 @@ impl Document {
             if h.changes == 0 && h.structural == 0 {
                 return remove(dest);
             }
-            (h.edits.clone(), h.layout.clone(), h.structural)
+            // Undo may leave an identity layout allocated for redo.
+            let layout = if h.structural == 0 { Arc::default() } else { h.layout.clone() };
+            (h.edits.clone(), layout, h.structural)
         };
         let snapshot = Snapshot {
             version: 1,
@@ -98,6 +115,7 @@ impl Document {
         };
         let dir = dest.parent().ok_or("Carpeta de recuperación no válida")?;
         std::fs::create_dir_all(dir).map_err(err)?;
+        let before = destination_stamp(dest)?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(err)?;
         {
             let mut writer = BufWriter::new(tmp.as_file_mut());
@@ -105,27 +123,11 @@ impl Document {
             writer.flush().map_err(err)?;
         }
         tmp.as_file().sync_all().map_err(err)?;
-        tmp.persist(dest).map_err(err)?;
+        publish(tmp, dest, before)?;
         Ok(())
     }
 
-    pub(crate) fn restore_checkpoint(&self, src: &Path) -> Result<()> {
-        let f = match File::open(src) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(err(e)),
-        };
-        let saved: Snapshot = serde_json::from_reader(std::io::BufReader::new(f)).map_err(err)?;
-        if saved.version != 1
-            || self.path.as_ref() != Some(&saved.path)
-            || self.stamp.as_ref() != Some(&saved.stamp)
-            || serde_json::to_value(self.info().format).map_err(err)?
-                != serde_json::to_value(saved.format).map_err(err)?
-        {
-            return Err(
-                "El original o su formato ha cambiado. No se aplicaron las ediciones.".into(),
-            );
-        }
+    pub(crate) fn wait_for_recovery(&self) -> Result<()> {
         while !self.status().ready {
             if let Some(e) = self.status().error {
                 return Err(e);
@@ -135,12 +137,40 @@ impl Document {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        Ok(())
+    }
+
+    pub(crate) fn restore_checkpoint(&self, src: &Path) -> Result<()> {
+        let f = File::open(src).map_err(err)?;
+        let saved: Snapshot = serde_json::from_reader(std::io::BufReader::new(f)).map_err(err)?;
+        if saved.version != 1
+            || !self
+                .path()
+                .is_some_and(|p| same_file::is_same_file(p, &saved.path).unwrap_or(false))
+            || self.stamp.as_ref() != Some(&saved.stamp)
+            || serde_json::to_value(self.info().format).map_err(err)?
+                != serde_json::to_value(saved.format).map_err(err)?
+        {
+            return Err(
+                "El original o su formato ha cambiado. No se aplicaron las ediciones.".into(),
+            );
+        }
         let mut h = self.history.lock().unwrap();
         let (rows, width) = self.ready(&h)?;
         let mut v = self.view.write().unwrap();
-        if v.revision != 0
+        let changes = saved
+            .edits
+            .values()
+            .try_fold(0usize, |n, row| n.checked_add(row.len()))
+            .ok_or("Contador de cambios inválido.")?;
+        if changes
+            .checked_add(saved.structural)
+            .is_none_or(|n| n > isize::MAX as usize)
+            || h.changes != 0
+            || h.structural != 0
             || !h.undo.is_empty()
             || !h.redo.is_empty()
+            || saved.layout.live() != (saved.structural > 0)
             || !saved.layout.valid_snapshot(rows, width, &saved.edits)
         {
             return Err("La copia de recuperación no es compatible con el documento.".into());
@@ -148,14 +178,14 @@ impl Document {
         self.check_source()?;
         self.generation.fetch_add(1, Relaxed);
         *h = History {
-            changes: saved.edits.values().map(|row| row.len()).sum(),
+            changes,
             edits: saved.edits,
             layout: saved.layout,
             structural: saved.structural,
             ..Default::default()
         };
         *v = View {
-            revision: 1,
+            revision: v.revision.wrapping_add(1),
             ..Default::default()
         };
         Ok(())

@@ -27,8 +27,13 @@ pub(super) struct Layout {
 impl Layout {
     pub(super) fn valid_snapshot(&self, rows: u64, width: usize, edits: &Edits) -> bool {
         let (max_row, max_col) = if self.live() {
-            if self.original != rows || self.base_width != width || self.next_row < rows
-                || self.next_col < width || self.total > self.next_row
+            if self.next_col > isize::MAX as usize
+                || self.next_row > i64::MAX as u64
+                || self.original != rows
+                || self.base_width != width
+                || self.next_row < rows
+                || self.next_col < width
+                || self.total > self.next_row
                 || self.columns.iter().any(|c| c.key >= self.next_col)
                 || (self.total > 0 && self.spans.first().map(|s| s.start) != Some(0))
                 || self.inserted.iter().any(|(r, v)| *r < rows || *r >= self.next_row
@@ -36,6 +41,11 @@ impl Layout {
             {
                 return false;
             }
+            let mut keys = std::collections::HashSet::new();
+            if self.columns.iter().any(|c| !keys.insert(c.key)) {
+                return false;
+            }
+            let mut ranges = Vec::new();
             for (i, span) in self.spans.iter().enumerate() {
                 let end = self.spans.get(i + 1).map_or(self.total, |s| s.start);
                 if end <= span.start || end > self.total
@@ -43,9 +53,25 @@ impl Layout {
                 {
                     return false;
                 }
+                let stop = span.source + (end - span.start);
+                if stop > rows
+                    && (stop - span.source.max(rows) > self.inserted.len() as u64
+                        || !(span.source.max(rows)..stop).all(|k| self.inserted.contains_key(&k)))
+                {
+                    return false;
+                }
+                ranges.push((span.source, stop));
+            }
+            ranges.sort_unstable();
+            if ranges.windows(2).any(|w| w[0].1 > w[1].0) {
+                return false;
             }
             (self.next_row, self.next_col)
         } else {
+            if !self.spans.is_empty() || !self.inserted.is_empty() || self.original != 0
+                || self.total != 0 || self.base_width != 0 || self.next_row != 0 || self.next_col != 0 {
+                return false;
+            }
             (rows, width)
         };
         edits.iter().all(|(r, values)| *r < max_row && values.keys().all(|k| *k < max_col))

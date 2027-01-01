@@ -181,3 +181,92 @@ fn confirmed_edit_survives_process_exit_without_shutdown() {
     ws.clear_recovery().unwrap();
     assert!(!dir.path().join(format!("recovery/{TOKEN}.json")).exists());
 }
+
+#[test]
+fn conversions_keep_checkpoint_and_corrupt_counts_never_restore() {
+    let dir = fixture();
+    let root = dir.path();
+    let ws = open(root);
+    assert!(bind(&ws, true).is_err());
+    bind(&ws, false).unwrap();
+    edit(&ws);
+    let file = root.join(format!("recovery/{TOKEN}.json"));
+    for fmt in ["json", "xlsx", "jsonl", "tsv"] {
+        ws.save(
+            1,
+            &root.join(format!("out.{fmt}")),
+            SaveOptions {
+                format: Some(fmt.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(file.is_file());
+    }
+    let mut snapshot: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    snapshot["structural"] = json!(usize::MAX);
+    fs::write(file, snapshot.to_string()).unwrap();
+    let other = open(root);
+    assert!(bind(&other, true).is_err());
+    assert_eq!(row(&other, 0)[1], "uno");
+}
+
+#[test]
+fn rejects_duplicate_column_keys_and_overlapping_spans_before_mutation() {
+    let dir = fixture();
+    let root = dir.path();
+    let ws = open(root);
+    bind(&ws, false).unwrap();
+    call(&ws,json!({"action":"structure","id":1,"change":{"kind":"add_row","at":1,"values":["3","three"]}})).unwrap();
+    let path = root.join(format!("recovery/{TOKEN}.json"));
+    let snap: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for field in ["columns", "spans"] {
+        let mut bad = snap.clone();
+        let key = if field == "columns" { "key" } else { "source" };
+        bad["layout"][field][1][key] = json!(0);
+        fs::write(&path, bad.to_string()).unwrap();
+        let other = open(root);
+        assert!(bind(&other, true).is_err());
+        assert_eq!(row(&other, 1)[1], "dos");
+    }
+}
+
+#[test]
+fn read_only_query_and_equivalent_file_identity_allow_restore() {
+    let dir = fixture();
+    let root = dir.path();
+    let ws = open(root);
+    bind(&ws, false).unwrap();
+    edit(&ws);
+    let other = open(root);
+    call(
+        &other,
+        json!({"action":"query","id":1,"query":{"search":"uno"},"sorts":[]}),
+    )
+    .unwrap();
+    bind(&other, true).unwrap();
+    assert_eq!(row(&other, 0)[1], "Á;B\nC");
+}
+
+#[test]
+fn reject_hidden_layout_data_and_restore_after_structural_undo() {
+    let dir = fixture();
+    let root = dir.path();
+    let snap = root.join(format!("recovery/{TOKEN}.json"));
+    let ws = open(root);
+    bind(&ws, false).unwrap();
+    edit(&ws);
+    call(&ws, json!({"action":"structure","id":1,"change":{"kind":"add_row","at":1,"values":["3","tres"]}})).unwrap();
+    let mut invalid: Value = serde_json::from_slice(&fs::read(&snap).unwrap()).unwrap();
+    invalid["structural"] = json!(0);
+    fs::write(&snap, invalid.to_string()).unwrap();
+    assert!(bind(&open(root), true).is_err());
+    call(&ws, json!({"action":"history","id":1,"redo":false})).unwrap();
+    let restored = open(root);
+    bind(&restored, true).unwrap();
+    assert_eq!(row(&restored, 0), json!(["1","Á;B\nC"]));
+    let mut invalid: Value = serde_json::from_slice(&fs::read(&snap).unwrap()).unwrap();
+    invalid["layout"]["inserted"] = json!({"999":{"0":"hidden"}});
+    fs::write(&snap, invalid.to_string()).unwrap();
+    assert!(bind(&open(root), true).is_err());
+}

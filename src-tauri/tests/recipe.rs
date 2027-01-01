@@ -72,6 +72,7 @@ fn recipe_pipeline_collapses_into_single_undo_and_rolls_back_on_error() {
                 case_sensitive: false,
             },
             RecipeStep::Deduplicate {
+                case_sensitive: false,
                 columns: vec!["Cliente".into(), "Total".into()],
             },
             RecipeStep::MergeColumns {

@@ -195,13 +195,13 @@ fn export_json_and_jsonl_parses_typed_values_safely_and_roundtrips() {
     let first = &parsed[0];
     assert_eq!(first["id"], serde_json::json!(42));
     assert_eq!(first["zip"], serde_json::json!("08001")); // leading zero stays string
-    assert_eq!(first["ok"], serde_json::json!(true));
-    assert_eq!(first["no"], serde_json::json!(false));
+    assert_eq!(first["ok"], serde_json::json!("true"));
+    assert_eq!(first["no"], serde_json::json!("false"));
     assert!(first["empty"].is_null());
     assert_eq!(first["neg"], serde_json::json!(-3.5));
     assert_eq!(first["comma"], serde_json::json!("500,00"));
-    assert_eq!(first["tags"], serde_json::json!(["vip", "web"])); // no double encoding
-    assert_eq!(first["obj"], serde_json::json!({"d": 4}));
+    assert_eq!(first["tags"], serde_json::json!(r#"["vip","web"]"#));
+    assert_eq!(first["obj"], serde_json::json!(r#"{"d":4}"#));
     assert_eq!(first["broken"], serde_json::json!("{roto"));
 
     // Filtered + column subset export to JSONL + reopen round-trip.
@@ -500,4 +500,66 @@ fn jsonl_errors_report_physical_lines_and_character_columns() {
             assert!(error.contains("línea 3, columna 8"), "{error}");
         }
     }
+}
+
+#[test]
+fn invalid_json_before_preview_boundary_is_not_incomplete() {
+    let data = format!("[{{\"bad\": ???}},{{\"long\":\"{}\"}}]", "x".repeat(200000));
+    let f = temp_with_ext(".json", data.as_bytes());
+    assert!(Document::preview(Some(f.path().to_owned()), Format::default()).is_err());
+}
+
+#[test]
+fn preserve_non_roundtripping_csv_literals() {
+    let raw = [
+        "1E2",
+        " 42 ",
+        "-0",
+        "true",
+        "[1,2]",
+        "1e-400",
+        "900719925474099.99",
+        "1,234",
+    ];
+    let data = format!(
+        "k;v\n{}",
+        raw.iter().map(|s| format!("1;{s}\n")).collect::<String>()
+    );
+    let f = temp_with_ext(".csv", data.as_bytes());
+    let doc = load(
+        f.path(),
+        Format {
+            separator: Some(";".into()),
+            ..Default::default()
+        },
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.json");
+    doc.save_with(
+        &path,
+        SaveOptions {
+            format: Some("json".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let rows: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    for (i, s) in raw.iter().enumerate() {
+        assert_eq!(rows[i]["v"].as_str(), Some(*s));
+    }
+}
+
+#[test]
+fn structured_scientific_numbers_remain_numbers() {
+    let input = temp_with_ext(".json", br#"[{"x":1e20,"y":1e-6}]"#);
+    let doc = load(input.path(), Format::default());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("numbers.json");
+    doc.save_with(&path, SaveOptions {
+        format: Some("json".into()),
+        ..Default::default()
+    }).unwrap();
+    let rows: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(rows[0]["x"].as_f64(), Some(1e20));
+    assert_eq!(rows[0]["y"].as_f64(), Some(1e-6));
 }

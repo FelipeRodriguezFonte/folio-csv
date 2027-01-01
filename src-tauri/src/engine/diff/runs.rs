@@ -85,6 +85,8 @@ impl Merge {
 fn write_run(write: impl FnOnce(&mut csv::Writer<&mut File>) -> Result<()>) -> Result<TempPath> {
     let mut tmp = NamedTempFile::new().map_err(err)?;
     {
+        // A blank line is ignored by csv-core and protects a literal leading U+FEFF.
+        std::io::Write::write_all(tmp.as_file_mut(), b"\n").map_err(err)?;
         let mut writer = csv::WriterBuilder::new()
             .buffer_capacity(128 * 1024)
             .from_writer(tmp.as_file_mut());
